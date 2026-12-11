@@ -1,0 +1,28 @@
+[package]
+name = "dgx-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal", "io-util"] }
+tokio-stream = { version = "=0.1.18", features = ["sync"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+minijinja = { version = "=3.0.1", features = ["serde", "json", "preserve_order", "loop_controls", "builtins", "macros", "unicode"] }
+minijinja-contrib = { version = "=3.0.1", features = ["pycompat"] }
+llguidance = { version = "=1.9.1", default-features = false, features = ["lark"] }
+toktrie = "=1.9.1"
+regex = "1"
+# Image data: URIs (vision input); the version already in Cargo.lock.
+base64 = "=0.13.1"
+dgx-model.workspace = true
+
+[dev-dependencies]
+tower = { version = "=0.5.3", features = ["util"] }
+http-body-util = "=0.1.5"

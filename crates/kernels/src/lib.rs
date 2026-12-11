@@ -1,0 +1,377 @@
+//! The engine's CUDA kernels, compiled by `build.rs` into one sm_121a fatbin
+//! and embedded in the binary. Load [`FATBIN`] with `cuModuleLoadData` and
+//! resolve kernels by the `extern "C"` names in [`names`].
+
+#[repr(C, align(64))]
+struct Aligned<T: ?Sized>(T);
+
+static FATBIN_ALIGNED: &Aligned<[u8]> =
+    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/dgx_kernels.fatbin")));
+
+/// The fatbin image, 64-byte aligned as `cuModuleLoadData` expects.
+pub static FATBIN: &[u8] = &FATBIN_ALIGNED.0;
+
+/// Dynamic shared memory of `gdn_step`, above the 48 KB default: set it with
+/// `Function::set_max_dynamic_shared_mem` once after loading.
+pub const GDN_STEP_SMEM: u32 = 74752;
+/// Dynamic shared memory of the QSA prefill kernels (qsa_prefill.cu: SC_SMEM, AttLayout<KV>::SMEM).
+pub const QSA_PF_SCORE_SMEM: u32 = 52224;
+/// Dynamic shared bytes of `qsa_pf_topk_sb`, checked by a static_assert in qsa_prefill.cu.
+pub const QSA_PF_TOPK_SB_SMEM: u32 = 31856;
+pub const QSA_PF_ATTEND_KV8_SMEM: u32 = 92672;
+pub const QSA_PF_ATTEND_KV16_SMEM: u32 = 100096;
+/// Dynamic shared memory of `ple_pf_kv` (ple_pf::SMEM in ple_prefill.cu).
+pub const PLE_PF_KV_SMEM: u32 = 67584;
+/// Dynamic shared memory of `gdn_chunk_fwd` (SMEM in gdn_chunk.cu).
+pub const GDN_CHUNK_SMEM: u32 = 89856;
+/// Dynamic shared memory of `qsa_attend_kv8` and `qsa_attend_kv16`; set like [`GDN_STEP_SMEM`].
+pub const QSA_ATTEND_KV8_SMEM: u32 = 90140;
+pub const QSA_ATTEND_KV16_SMEM: u32 = 99820;
+/// Ints of `qsa_select_topk` scratch per row; zero it once, each launch leaves it zeroed.
+pub const QSA_TOPK_SCRATCH_PER_ROW: usize = 4096 + 2 * 8 + 1 + 8192;
+/// Floats of `qsa_attend_*` scratch per sequence: 2 kv heads x 24 splits x 108 query rows x (128 + 2).
+pub const QSA_ATTEND_PART_PER_SEQ: usize = 2 * 24 * 108 * 130;
+/// Verify rows of one sequence that `qsa_attend_*` serves in one piece (qsa::ATT_ROWS).
+pub const QSA_ATTEND_ROWS: usize = 9;
+
+/// Attention pieces per sequence for forwards of up to `seq_rows` rows of one sequence:
+/// 1 (the plain `qsa_attend_*`), 2 (`_p2`, up to 18 rows) or 4 (`_p4`, up to 36 rows).
+pub const fn qsa_pieces(seq_rows: usize) -> usize {
+    if seq_rows > 2 * QSA_ATTEND_ROWS {
+        4
+    } else if seq_rows > QSA_ATTEND_ROWS {
+        2
+    } else {
+        1
+    }
+}
+/// Dynamic shared memory of `qsa_select_score_ix8` and `qsa_select_score_ix16`.
+pub const QSA_SELECT_SCORE_IX8_SMEM: u32 = 62464;
+pub const QSA_SELECT_SCORE_IX16_SMEM: u32 = 95232;
+
+/// Kernel symbol names, as NUL-terminated strings for `cuModuleGetFunction`.
+pub mod names {
+    use std::ffi::CStr;
+
+    /// `dgx_fill_iota_u32(uint32_t* out, uint32_t value, uint32_t n)`
+    pub const FILL_IOTA_U32: &CStr = c"dgx_fill_iota_u32";
+    /// `dgx_affine_u32(const uint32_t* in, uint32_t* out, uint32_t mul, uint32_t add, uint32_t n)`
+    pub const AFFINE_U32: &CStr = c"dgx_affine_u32";
+    /// `dgx_stream_read(const uint4* src, uint64_t n_vec, uint32_t* sink)`; sink holds one u32 per block.
+    pub const STREAM_READ: &CStr = c"dgx_stream_read";
+    /// Conditional-node toys (kernels/graphcond.cu): `dgx_cond_set(u64 handle, const u32* value)`;
+    /// `dgx_cond_while_step(u64 handle, u32* counter, u32* log, const u32* limit, f32* cum, f32 factor, const f32* stop)`;
+    /// `dgx_cond_mark(u32* out, u32 idx, u32 val)`; `dgx_cond_store(u32* out, u32 val)`.
+    /// One block of 32 threads each.
+    pub const COND_SET: &CStr = c"dgx_cond_set";
+    pub const COND_WHILE_STEP: &CStr = c"dgx_cond_while_step";
+    pub const COND_MARK: &CStr = c"dgx_cond_mark";
+    pub const COND_STORE: &CStr = c"dgx_cond_store";
+
+    // FP8 weight-streaming GEMVs and hc_pre (kernels/gemv.cu, kernels/hc.cu); launch
+    // shapes, variants and scratch sizes in [`crate::dense`]; weight layout in kernels/stream.cuh.
+    /// `gemv_pack_fp8(const bf16* src, int rows, int K, i64 lds, uint4* dst, f32* scales, int strip0)`;
+    /// grid (ceil(rows/128), ceil(K/128)) x 256.
+    pub const GEMV_PACK_FP8: &CStr = c"gemv_pack_fp8";
+    /// `gemv_pack_fp8_pow2`: as `gemv_pack_fp8` with power-of-two block scales (MXFP8 sources).
+    pub const GEMV_PACK_FP8_POW2: &CStr = c"gemv_pack_fp8_pow2";
+    /// `mxfp8_to_bf16(const u8* w, const u8* scales, i64 n, bf16* out)`: E4M3 values with one
+    /// UE8M0 scale per 32 elements, expanded exactly to BF16.
+    pub const MXFP8_TO_BF16: &CStr = c"mxfp8_to_bf16";
+    /// `gemv_in_m{8,16,32}(w, scales, int strips, const bf16* x, int ldx, int M, bf16* out, int ldo)`; K = 2560.
+    pub const GEMV_IN: [&CStr; 3] = [c"gemv_in_m8", c"gemv_in_m16", c"gemv_in_m32"];
+    /// `gemv_in_m64g8`: [`GEMV_IN`] for M <= 64 rows in one weight pass (the two 32-row halves of each group of 8
+    /// strips back to back, the second reading the weight from L2); each row bit-identical to `gemv_in_m32`. FP8 only.
+    pub const GEMV_IN_M64G8: &CStr = c"gemv_in_m64g8";
+    /// `gemv_proj_out_m{8,16,32}(w, scales, const bf16* x, int ldx, int M, bf16* X, int ldX, const bf16* inj,
+    /// int ldinj, f32* partial, u32* counters)`; K = 6144, N = 2560.
+    pub const GEMV_PROJ_OUT: [&CStr; 3] = [c"gemv_proj_out_m8", c"gemv_proj_out_m16", c"gemv_proj_out_m32"];
+    /// `gemv_lm_head_m{8,16,32}(w, scales, int vocab, const bf16* x, int ldx, int M, f32* logits, int ldl,
+    /// u32* cand_key, u32* cand_idx, float2* stats, u32* counter, f32* top_logit, u32* top_idx, f32* lse)`.
+    pub const GEMV_LM_HEAD: [&CStr; 3] = [c"gemv_lm_head_m8", c"gemv_lm_head_m16", c"gemv_lm_head_m32"];
+    /// `hc_pre_m{8,16,32}(const bf16* X, int ldX, int M, const bf16* norm_w, wd, sd, int down_strips, wu, su,
+    /// bf16* block_in, int ldb, bf16* inj, f32 eps, f32* P, f32* rrms, bf16* act, u32* barrier)`.
+    pub const HC_PRE: [&CStr; 3] = [c"hc_pre_m8", c"hc_pre_m16", c"hc_pre_m32"];
+
+    // FP8x2 weights, the BF16-dense option (layout in kernels/stream.cuh and
+    // [`crate::dense::x2`]): the lo term follows the hi term in the same buffers.
+    /// `gemv_pack_fp8x2(const bf16* src, int rows, int K, i64 lds, uint4* dst, f32* scales, uint4* dst_lo,
+    /// f32* scales_lo, int strip0)`; grid and block as `gemv_pack_fp8`.
+    pub const GEMV_PACK_FP8X2: &CStr = c"gemv_pack_fp8x2";
+    /// The FP8x2 variants of [`GEMV_IN`], [`GEMV_PROJ_OUT`], [`GEMV_LM_HEAD`] and [`HC_PRE`]: the same
+    /// arguments and launch shapes; `hc_pre_x2_*` takes
+    /// [`HC_PRE_X2_SMEM_BYTES`](crate::dense::HC_PRE_X2_SMEM_BYTES) of dynamic shared memory.
+    pub const GEMV_IN_X2: [&CStr; 3] = [c"gemv_in_x2_m8", c"gemv_in_x2_m16", c"gemv_in_x2_m32"];
+    pub const GEMV_PROJ_OUT_X2: [&CStr; 3] = [c"gemv_proj_out_x2_m8", c"gemv_proj_out_x2_m16", c"gemv_proj_out_x2_m32"];
+    pub const GEMV_LM_HEAD_X2: [&CStr; 3] = [c"gemv_lm_head_x2_m8", c"gemv_lm_head_x2_m16", c"gemv_lm_head_x2_m32"];
+    pub const HC_PRE_X2: [&CStr; 3] = [c"hc_pre_x2_m8", c"hc_pre_x2_m16", c"hc_pre_x2_m32"];
+
+    // FP8 prefill GEMMs (kernels/prefill.cu); shapes, sizes and tensor maps in [`crate::prefill`].
+    /// `pf_quant(const bf16* x, int ldx, int M, int K, u8* q, f32* sx, int ldsx)`; grid ceil(M * ceil(K/128) / 8) x 256.
+    pub const PF_QUANT: &CStr = c"pf_quant";
+    /// `pf_scales_t(const f32* scales /*[S][KSB]*/, int S, int KSB, f32* swT /*[2][KSB][ldsw]*/, int ldsw)`.
+    pub const PF_SCALES_T: &CStr = c"pf_scales_t";
+    /// `pf_gemm_bf16(CUtensorMap a, CUtensorMap b, sx, ldsx, M, K, swT, ldsw, S, bf16* out, ldo, band)`.
+    pub const PF_GEMM_BF16: &CStr = c"pf_gemm_bf16";
+    /// `pf_proj_out(a, b, sx, ldsx, M, K, swT, ldsw, S, bf16* X, ldX, const bf16* inj, ldinj, band)`.
+    pub const PF_PROJ_OUT: &CStr = c"pf_proj_out";
+    /// `pf_hc_norm_quant(const bf16* X, ldX, M, const bf16* norm_w, f32 eps, u8* q, f32* sx, ldsx, f32* rrms)`; grid M x 256.
+    pub const PF_HC_NORM_QUANT: &CStr = c"pf_hc_norm_quant";
+    /// `pf_hc_combine_norm_quant(bf16* X, ldX, M, const bf16* b /*[M][2560]*/, ldb, const bf16* inj /*[M][4] or null*/,
+    /// const bf16* norm_w, f32 eps, u8* q, f32* sx, ldsx, f32* rrms)`: X += b * 2 sigmoid(inj / 4), then as PF_HC_NORM_QUANT.
+    pub const PF_HC_COMBINE_NORM_QUANT: &CStr = c"pf_hc_combine_norm_quant";
+    /// `pf_moe_finalize_hc(const bf16* y, const i32* pos_of, const f32* w, const bf16* shared_y, ld_shared,
+    /// const f32* shared_w, bf16* X, ldX, M, const bf16* inj, const bf16* norm_w, f32 eps, u8* q, f32* sx, ldsx,
+    /// f32* rrms)`: moe_pf_finalize's y_moe computed per row in shared memory, then as PF_HC_COMBINE_NORM_QUANT
+    /// in the same launch. Grid M blocks of 256.
+    pub const PF_MOE_FINALIZE_HC: &CStr = c"pf_moe_finalize_hc";
+    /// `pf_hc_down(a, b, sx, ldsx, M, swT, ldsw, S, bf16* act, ldact, bf16* inj, band)`.
+    pub const PF_HC_DOWN: &CStr = c"pf_hc_down";
+    /// `pf_hc_up(a, b, sx, ldsx, M, swT, ldsw, const bf16* X, ldX, const f32* rrms, const bf16* norm_w, bf16* block_in, ldb, band)`.
+    pub const PF_HC_UP: &CStr = c"pf_hc_up";
+    /// `pf_gemm_swiglu(a, b /*box 16 strips*/, sx, ldsx, M, K, swT, ldsw, S, bf16* h, ldh, band)`: shared expert;
+    /// the weight is gate_proj (S/2 strips) then up_proj; h = bf16(silu(g) * u) [M][S/2 * 8]; grid `prefill::swiglu_grid`.
+    pub const PF_GEMM_SWIGLU: &CStr = c"pf_gemm_swiglu";
+    /// Experimental, off by default: `pf_hc_up_q(a, b, sx, ldsx, M, swT, ldsw, const u8* qx /*FP8 xn [M][10240]*/,
+    /// const f32* sxx /*its scales, stride ldsx*/, bf16* block_in, ldb, band)`: the mix uses the FP8 xn.
+    pub const PF_HC_UP_Q: &CStr = c"pf_hc_up_q";
+
+    // PLE layer (kernels/ple.cu). Rows R <= 32; C = 10240, H = 2560; BF16 as u16.
+    /// `ple_gather(const uint4* cache, const u32* slots /*[R][16]*/, uint4* e8 /*[R][2560] fp8*/)`; grid R x 160 threads.
+    pub const PLE_GATHER: &CStr = c"ple_gather";
+    /// `ple_gather_nvfp4(cache, slots, uint4* e4 /*[R][1536] NVFP4 rows*/)`; grid R x 96 threads.
+    pub const PLE_GATHER_NVFP4: &CStr = c"ple_gather_nvfp4";
+    /// `ple_kv_nvfp4`: as `ple_kv` on `ple_gather_nvfp4` output, `scale` = weight_scale_2;
+    /// dynamic shared memory ceil(R/8) * 8 * 1552 bytes.
+    pub const PLE_KV_NVFP4: &CStr = c"ple_kv_nvfp4";
+    /// `ple_kv(const u8* e8, float scale, const uint4* w_tiled, bf16* key /*[R][C]*/, bf16* value /*[R][H]*/, u32 rows)`;
+    /// weights tiled by `dgx_ple::kv_weights::tile`; grid 48 x 544 threads, dynamic smem `ceil(R/8) * 8 * 2624` bytes.
+    pub const PLE_KV: &CStr = c"ple_kv";
+    /// `ple_gate(key, value, x, norm_key, norm_query, norm_conv, bf16* gated, bf16* normed, float eps)`; grid (R, 4) x 256.
+    pub const PLE_GATE: &CStr = c"ple_gate";
+    /// `ple_conv(normed, gated, hist /*[slots][9][C]*/, conv_w /*[C][4]*/, const u32* row_seq, const u32* seq_row_start,
+    /// const u32* seq_hist_slot, bf16* x)`; grid (R, 20) x 256. Adds the layer output to x in place.
+    pub const PLE_CONV: &CStr = c"ple_conv";
+    /// `ple_commit(normed, const u32* seq_row_start, const u32* seq_hist_slot, const u32* commit_rows, bf16* hist)`; grid (S, 20) x 256.
+    pub const PLE_COMMIT: &CStr = c"ple_commit";
+    /// `ple_round_done(u32* table /*mapped round table*/, u32 expected_n)`; grid 1 x 32, after ple_gather.
+    /// Resets the ready counter and publishes the consumed round (crates/ple/src/round.rs).
+    pub const PLE_ROUND_DONE: &CStr = c"ple_round_done";
+
+    // Sampling and acceptance (kernels/sample.cu); struct layouts in dgx_spec::sample.
+    /// `sample_prep(const SampleSeq* seqs, const u32* row_seq, const f32* cand_logit, const i32* cand_id, i32 nc,
+    /// const f32* full_logits, i32 vocab, const u32* mask, SampleRow* out)`; grid R x 512 threads.
+    pub const SAMPLE_PREP: &CStr = c"sample_prep";
+    /// `sample_accept(const SampleSeq* seqs, const SampleRow* rows, SampleDraft q, const f32* full_logits, i32 vocab,
+    /// const u32* mask, u32* n_emitted, i32* last_token, SampleOut* ring, const u32* tag, u32 ring_depth)`; grid S x 512
+    /// threads; round *tag goes to ring entries [(*tag % ring_depth) * S + s].
+    pub const SAMPLE_ACCEPT: &CStr = c"sample_accept";
+
+    // MTP head (kernels/mtp.cu); see dgx_spec::mtp for the draft vocabulary and buffers.
+    /// `mtp_pre_fc(const i32* tokens, embed, w_e, hidden /*[M][10240]*/, w_h, float eps, bf16* out_e /*[M][2560]*/,
+    /// bf16* out_h /*[4M][2560]*/)`; grid M x 256.
+    pub const MTP_PRE_FC: &CStr = c"mtp_pre_fc";
+    /// `mtp_combine(fe /*[M][2560]*/, fh /*[4M][2560]*/, bf16* x /*[M][10240]*/)`; grid (M, 10) x 256.
+    pub const MTP_COMBINE: &CStr = c"mtp_combine";
+    /// `mtp_pack_experts(uint4* dst, const u8* src, int n_experts, long long stride)`: checkpoint FP8 experts stored
+    /// back to back (gate, up, down weights, then their scales) -> T8, `dgx_moe::SHARED_BYTES` each.
+    pub const MTP_PACK_EXPERTS: &CStr = c"mtp_pack_experts";
+    /// `mtp_pack_expert(uint4* dst, const u8* gate, const u8* up, const u8* down, const bf16* s_gate,
+    /// const bf16* s_up, const bf16* s_down)`: one expert from separate tensors -> T8.
+    pub const MTP_PACK_EXPERT: &CStr = c"mtp_pack_expert";
+    /// `mtp_head_amax(const bf16* rows /*[65569][2560], draft order*/, u32* amax)`, then
+    /// `mtp_head_quant(rows, amax, u8* w4, u8* s4, f32* gscale)`; then `moe_pack_nvfp4` into 2050 slices.
+    pub const MTP_HEAD_AMAX: &CStr = c"mtp_head_amax";
+    pub const MTP_HEAD_QUANT: &CStr = c"mtp_head_quant";
+    /// `mtp_head_m{16,32}(w, const f32* gscale, x, int M, f32* logits, u32* cand_key, u32* cand_idx, u32* counter,
+    /// f32* top_logit, i32* top_id)`; grid 48 x 256.
+    pub const MTP_HEAD: [&CStr; 2] = [c"mtp_head_m16", c"mtp_head_m32"];
+    /// `mtp_draft_pick(seqs, rows, const i32* step, i32* tokens, i32* q_ids, f32* q_p, i32* next_tok, f32* cum_q,
+    /// i32* ring, int ring_stride, const u32* skip /*null: none; skip[s] != 0: no draft (copied)*/)`; grid S x 64.
+    pub const MTP_DRAFT_PICK: &CStr = c"mtp_draft_pick";
+
+    // Copy drafts (kernels/copy.cu, copy.cuh; host side dgx_engine::copy_index).
+    /// `copy_index_clear(u32* table, i64 words)`; any grid.
+    pub const COPY_INDEX_CLEAR: &CStr = c"copy_index_clear";
+    /// `copy_index_build(const u32* hist, u32* table, u32* hlen, int lane, int n, int ctx_max, int k, int nb_log2)`:
+    /// indexes a lane's first n history tokens and sets `hlen[lane] = n`; any grid (grid-stride).
+    pub const COPY_INDEX_BUILD: &CStr = c"copy_index_build";
+    /// `copy_append(u32* hist, u32* table, u32* hlen, const i32* toks, const u32* n_new, int tok_stride, int lanes,
+    /// int ctx_max, int k, int nb_log2)`; grid 1 x 32.
+    pub const COPY_APPEND: &CStr = c"copy_append";
+    /// `copy_propose(const u32* hist, const u32* table, const u32* hlen, const u32* width, int lanes, int ctx_max,
+    /// int k, int nb_log2, u32 c_min, i32* out_tok /*[lanes][32]*/, u32* out_n, u32* out_pos, u32* out_len)`;
+    /// grid 1 x 32.
+    pub const COPY_PROPOSE: &CStr = c"copy_propose";
+
+    // Speculative round glue (kernels/round.cu); state layout in dgx_spec::round::RoundState.
+    pub const ROUND_LAYOUT: &CStr = c"round_layout";
+    /// `round_prep(RoundState*, const SampleSeq* params, u64 switch_a, u64 switch_b)`; grid 1 x 32.
+    pub const ROUND_PREP: &CStr = c"round_prep";
+    pub const ROUND_LANES: &CStr = c"round_lanes";
+    pub const ROUND_DRAFT_CONF: &CStr = c"round_draft_conf";
+    pub const ROUND_MASK_ROWS: &CStr = c"round_mask_rows";
+    pub const ROUND_LOGPROBS: &CStr = c"round_logprobs";
+    pub const ROUND_PLE_COMMIT_INPUTS: &CStr = c"round_ple_commit_inputs";
+    /// `round_commit(RoundState*, u64 while_handle, i32* draft_ring /*mapped [n][32] + header*/, const u32* caps /*mapped*/)`;
+    /// grid 1 x 32.
+    pub const ROUND_COMMIT: &CStr = c"round_commit";
+    /// `round_copy(RoundState*, u64 while_handle, i32* draft_ring, u32* hist, u32* table, u32* hlen, int ctx_max,
+    /// int k, int nb_log2, u32 width, u32 wide, u32 c_min, u32 seq_max, const u32* room /*mapped [32]*/)`: copy
+    /// drafts after the commit; grid 1 x 32.
+    pub const ROUND_COPY: &CStr = c"round_copy";
+    /// `round_draft_continue(RoundState*, u64 while_handle)`; grid 1 x 32.
+    pub const ROUND_DRAFT_CONTINUE: &CStr = c"round_draft_continue";
+    /// `round_draft_inputs(const RoundState*, i32* tokens, int4* seqs)`; grid 1 x 32 (each draft step).
+    pub const ROUND_DRAFT_INPUTS: &CStr = c"round_draft_inputs";
+    /// `round_gather_x(const RoundState*, const bf16* x_src, int ld_src, bf16* x_dst)`; grid (S, 40) x 256.
+    pub const ROUND_GATHER_X: &CStr = c"round_gather_x";
+    /// MTP catch-up: `round_catchup_inputs(RoundState*, i32* tokens, int4* seqs, u64 switch_handle)` (1 x 32);
+    /// `round_catchup_x(const RoundState*, const bf16* x_src, int ld_src, bf16* x_dst)` ((max(32, max_rows), 40) x 256);
+    /// `round_catchup_out(const RoundState*, const f32* top_logit, const i32* top_id, f32* dcand_l, i32* dcand_i,
+    /// const bf16* x, bf16* x_tmp)` ((S, 40) x 256); `round_catchup_x_back(const bf16* x_tmp, bf16* x)` ((S, 40) x 256);
+    /// `round_if_step(const RoundState*, u64 if_handle)` (1 x 32).
+    pub const ROUND_CATCHUP_INPUTS: &CStr = c"round_catchup_inputs";
+    pub const ROUND_CATCHUP_X: &CStr = c"round_catchup_x";
+    pub const ROUND_CATCHUP_OUT: &CStr = c"round_catchup_out";
+    pub const ROUND_CATCHUP_X_BACK: &CStr = c"round_catchup_x_back";
+    pub const ROUND_IF_STEP: &CStr = c"round_if_step";
+    /// Compacted draft rows (MultiRound's draft loop runs the MTP head over the running lanes only; lane s at row
+    /// k = its rank among them): `round_catchup_out_rows`, with `round_catchup_out`'s arguments ((S, 40) x 256);
+    /// `round_draft_inputs_rows(const RoundState*, i32* tokens, int4* seqs, u64 switch_handle /*= K running lanes*/)`
+    /// (1 x 32); `round_draft_out_rows(RoundState*, const f32* logits, int ld, const f32* top_logit,
+    /// const i32* top_id, f32* dcand_l, i32* dcand_i)` (S x 256).
+    pub const ROUND_CATCHUP_OUT_ROWS: &CStr = c"round_catchup_out_rows";
+    pub const ROUND_DRAFT_INPUTS_ROWS: &CStr = c"round_draft_inputs_rows";
+    pub const ROUND_DRAFT_OUT_ROWS: &CStr = c"round_draft_out_rows";
+    /// `round_engine_inputs(const RoundState*, i32* tokens, i32* gdn_seqs, i32* qsa_seqs, u32* ple_seq)`: the engine
+    /// forward's per-step inputs (one sequence) from the round state; grid 1 x 32.
+    pub const ROUND_ENGINE_INPUTS: &CStr = c"round_engine_inputs";
+    /// `round_publish(const RoundState*, NextRound* out /*mapped*/)`; grid 1 x 32.
+    pub const ROUND_PUBLISH: &CStr = c"round_publish";
+    /// `round_stamp(const RoundState*, u64* log, u32 idx, u32 depth)`; grid 1 x 32.
+    pub const ROUND_STAMP: &CStr = c"round_stamp";
+    /// Toy models: `round_stub_target(const RoundState*, f32* cand_logit, i32* cand_id, int vocab)`, grid R x 64;
+    /// `round_stub_draft(const RoundState*, f32*, i32*, int vocab, int wrong_pct, u64 spin_ns)`, grid S x 64.
+    pub const ROUND_STUB_TARGET: &CStr = c"round_stub_target";
+    pub const ROUND_STUB_DRAFT: &CStr = c"round_stub_draft";
+    /// `round_stub_draft_periodic(const RoundState*, f32*, i32*, int vocab, int n_periodic, int period, int base)`, grid
+    /// S x 64: on periodic sequences the draft is round_stub_target_periodic's next token (copy shadow-probe tests).
+    pub const ROUND_STUB_DRAFT_PERIODIC: &CStr = c"round_stub_draft_periodic";
+    /// `round_stub_target_periodic(const RoundState*, f32*, i32*, int vocab, int n_periodic, int period, int base)`:
+    /// the first n_periodic sequences' greedy token at position q is base + q % period; grid R x 64.
+    pub const ROUND_STUB_TARGET_PERIODIC: &CStr = c"round_stub_target_periodic";
+
+    // Gated DeltaNet (kernels/gdn.cu). BF16 as u16. Per sequence `int4 {row_start, n_rows, slot, n_replay}`;
+    // n_replay <= 16, n_rows <= 16 (<= 32 - n_replay with commit).
+    /// `gdn_step(const bf16* proj, int proj_stride, const int4* seqs, int commit, bf16* state /*[slots][48][128][128]*/,
+    /// bf16* conv /*[slots][3][10240]*/, bf16* pend /*[slots][32][10336]*/, const bf16* conv_w /*[10240][4]*/,
+    /// const bf16* A_log, const bf16* dt_bias, const bf16* norm_w, bf16* out /*[rows][6144]*/)`;
+    /// grid (48, n_seq) x 256 threads, cluster (3, 1, 1) compiled in, [`GDN_STEP_SMEM`](super::GDN_STEP_SMEM) bytes
+    /// of dynamic shared memory. `proj` columns: x 0..10240 | z | a | b.
+    pub const GDN_STEP: &CStr = c"gdn_step";
+    /// [`GDN_STEP`] with a trailing `int n_seq`: grid (48, G) for any 1 <= G <= n_seq, block row y runs
+    /// sequences y, y + G, ... < n_seq in turn (rc48-l64w: the round's few-row forwards launch G = min(rows,
+    /// lanes) instead of one block row per configured lane).
+    pub const GDN_STEP_GS: &CStr = c"gdn_step_gs";
+    /// Chunked GDN prefill of one sequence (gdn_chunk.cu): grid 48 x 256 threads, cluster (3, 1, 1)
+    /// compiled in, [`GDN_CHUNK_SMEM`](super::GDN_CHUNK_SMEM) bytes
+    pub const GDN_CHUNK_FWD: &CStr = c"gdn_chunk_fwd";
+    /// PLE key/value projection for prefill (ple_prefill.cu): `(e8, scale, rows, w_tiled, key, value)`,
+    /// grid (ceil(rows / 256), 100) x 256, [`PLE_PF_KV_SMEM`](super::PLE_PF_KV_SMEM) bytes
+    pub const PLE_PF_KV: &CStr = c"ple_pf_kv";
+    /// `ple_pf_kv_nvfp4`: as `ple_pf_kv` on `ple_gather_nvfp4` output, `scale` = weight_scale_2.
+    pub const PLE_PF_KV_NVFP4: &CStr = c"ple_pf_kv_nvfp4";
+    /// QSA prefill (qsa_prefill.cu), one sequence: grid (ceil(T / 16), ceil(vis_max / 128)) x 256,
+    /// [`QSA_PF_SCORE_SMEM`](super::QSA_PF_SCORE_SMEM) bytes
+    pub const QSA_PF_SCORE_IX16: &CStr = c"qsa_pf_score_ix16";
+    pub const QSA_PF_SCORE_IX8: &CStr = c"qsa_pf_score_ix8";
+    /// grid T x 256
+    pub const QSA_PF_TOPK: &CStr = c"qsa_pf_topk";
+    /// Opt-in one-pass variant of `qsa_pf_topk`: the same masks from one pass; grid T x 256,
+    /// [`QSA_PF_TOPK_SB_SMEM`](super::QSA_PF_TOPK_SB_SMEM) bytes
+    pub const QSA_PF_TOPK_SB: &CStr = c"qsa_pf_topk_sb";
+    /// grid (ceil(T / 8), 2) x 256, [`QSA_PF_ATTEND_KV8_SMEM`](super::QSA_PF_ATTEND_KV8_SMEM) bytes
+    pub const QSA_PF_ATTEND_KV8: &CStr = c"qsa_pf_attend_kv8";
+    /// grid (ceil(T / 4), 2) x 256, [`QSA_PF_ATTEND_KV16_SMEM`](super::QSA_PF_ATTEND_KV16_SMEM) bytes
+    pub const QSA_PF_ATTEND_KV16: &CStr = c"qsa_pf_attend_kv16";
+
+    // QSA sparse attention (kernels/qsa.cu); layouts in the file header. Per sequence
+    // `int4 {row_start, n_rows, pos0, ring_slot}`. `kv8`/`kv16`: FP8 E4M3 / BF16 KV cache;
+    // `ix8`/`ix16`: FP8 / BF16 indexer query and compressed keys.
+    /// `qsa_prep_*(const bf16* proj, int stride, const int4* seqs, int n_seq, const int* table, int table_width,
+    /// const bf16* cos_sin /*[pos][64]*/, q_norm, k_norm, iq_norm, ik_norm, float k_scale, float v_scale,
+    /// bf16* q_out /*[rows][24][256]*/, IX* iq_out /*[rows][4][128]*/, KV* kv, IX* ck, bf16* ring)`;
+    /// grid n_seq + rows x 256 threads.
+    pub const QSA_PREP_KV8_IX8: &CStr = c"qsa_prep_kv8_ix8";
+    pub const QSA_PREP_KV8_IX16: &CStr = c"qsa_prep_kv8_ix16";
+    pub const QSA_PREP_KV16_IX8: &CStr = c"qsa_prep_kv16_ix8";
+    pub const QSA_PREP_KV16_IX16: &CStr = c"qsa_prep_kv16_ix16";
+    /// `qsa_select_score_*(const IX* iq, const int4* seqs, int n_seq, const int* table, int table_width,
+    /// const IX* ck, float* scores /*[rows][score_stride]*/, int score_stride)`; any grid (multiple of 48) x 256,
+    /// [`QSA_SELECT_SCORE_IX8_SMEM`](super::QSA_SELECT_SCORE_IX8_SMEM) / `_IX16_SMEM` bytes of dynamic shared memory.
+    pub const QSA_SELECT_SCORE_IX8: &CStr = c"qsa_select_score_ix8";
+    pub const QSA_SELECT_SCORE_IX16: &CStr = c"qsa_select_score_ix16";
+    /// `qsa_select_topk(const float* scores, int score_stride, const int4* seqs, int n_seq, int* sel /*[rows][512]*/,
+    /// int* n_sel, int* scratch /*[rows][QSA_TOPK_SCRATCH_PER_ROW], zeroed once*/)`; grid (8, rows) x 256,
+    /// cluster (8, 1, 1) compiled in. Selected blocks in ascending order.
+    pub const QSA_SELECT_TOPK: &CStr = c"qsa_select_topk";
+    /// `qsa_attend_*(const bf16* q, const bf16* proj /*gate*/, int stride, const int4* seqs, const int* table,
+    /// int table_width, const KV* kv, const int* sel, const int* n_sel, float k_scale, float v_scale,
+    /// float* part /*QSA_ATTEND_PART_PER_SEQ floats per sequence*/, bf16* out)`; grid (24, 2, n_seq) x 256,
+    /// [`QSA_ATTEND_KV8_SMEM`](super::QSA_ATTEND_KV8_SMEM) / [`QSA_ATTEND_KV16_SMEM`](super::QSA_ATTEND_KV16_SMEM)
+    /// bytes of dynamic shared memory. At most 9 rows per sequence; reads each block of the union of the rows'
+    /// selections once per kv head and writes 24 partial results; `qsa_attend_merge` finishes into `out`.
+    pub const QSA_ATTEND_KV8: &CStr = c"qsa_attend_kv8";
+    pub const QSA_ATTEND_KV16: &CStr = c"qsa_attend_kv16";
+    /// `qsa_attend_*` over [`FWD_QSA_PIECES`] descriptors: grid (24, 2, 2 n_seq), piece p of sequence p / 2
+    /// (whose page-table row it reads), `part` per piece; the merge runs on the same pieces. Up to 18 rows
+    /// per sequence (draft depth 9-15).
+    pub const QSA_ATTEND_KV8_P2: &CStr = c"qsa_attend_kv8_p2";
+    pub const QSA_ATTEND_KV16_P2: &CStr = c"qsa_attend_kv16_p2";
+    /// As the `_p2` entry points over four pieces per sequence: grid (24, 2, 4 n_seq). Up to 36 rows per
+    /// sequence (copy windows up to 31 drafts).
+    pub const QSA_ATTEND_KV8_P4: &CStr = c"qsa_attend_kv8_p4";
+    pub const QSA_ATTEND_KV16_P4: &CStr = c"qsa_attend_kv16_p4";
+    /// `qsa_attend_merge(const float* part, const bf16* proj /*gate*/, int stride, const int4* seqs, float v_scale,
+    /// bf16* out /*[rows][24][256]*/)`; grid (108, 2, n_seq) x 256. Runs after `qsa_attend_*` on the same `part`.
+    pub const QSA_ATTEND_MERGE: &CStr = c"qsa_attend_merge";
+    /// Grid-stride forms (rc48-l64w) of `qsa_attend_kv8`, `qsa_attend_kv16` and `qsa_attend_merge`, one descriptor per
+    /// sequence, with a trailing `int nz` (the descriptors): grid z = G for any 1 <= G <= nz, CTA z serves z, z + G, ...
+    pub const QSA_ATTEND_KV8_GS: &CStr = c"qsa_attend_kv8_gs";
+    pub const QSA_ATTEND_KV16_GS: &CStr = c"qsa_attend_kv16_gs";
+    pub const QSA_ATTEND_MERGE_GS: &CStr = c"qsa_attend_merge_gs";
+
+    // Forward-pass glue (kernels/fwd.cu).
+    /// `fwd_embed(const i32* tokens, const bf16* embed /*[vocab][2560]*/, bf16* X, int ldX)`; grid (rows, 4) x 160.
+    /// Writes the embedding of each token into all 4 hyper-connection streams.
+    pub const FWD_EMBED: &CStr = c"fwd_embed";
+    /// `fwd_combine(bf16* X, int ldX, const f32* y /*[rows][2560]*/, const bf16* inj, int ldinj)`; grid (rows, 10) x 256.
+    /// `X_s = bf16(X_s + bf16(y) * 2 sigmoid(inj_s / 4))`: the hyper-connection combine of the MoE output.
+    pub const FWD_COMBINE: &CStr = c"fwd_combine";
+    /// Debug: QSA descriptors expanded per row, `(const int4* seqs, int n_seq, int4* out)`, grid 1 x 32.
+    pub const FWD_QSA_ROWS: &CStr = c"fwd_qsa_rows";
+    /// QSA descriptors split in `pieces` (2 or 4) pieces of at most 9 rows each for `qsa_attend_*_p2` /
+    /// `_p4`, `(const int4* seqs, int n_seq, int pieces, int4* out /*[pieces n_seq]*/)`, grid 1 x 32.
+    pub const FWD_QSA_PIECES: &CStr = c"fwd_qsa_pieces";
+    /// Sets a 2-way SWITCH to 1 when some QSA sequence of the round has more than
+    /// `max_rows` rows (pieces), else 0 (fused): `(const int4* seqs, int n_seq, int max_rows,
+    /// cudaGraphConditionalHandle h)`, grid 1 x 32.
+    pub const FWD_QSA_CHOOSE: &CStr = c"fwd_qsa_choose";
+    /// Prefix-cache snapshot rows in a prefill pass (ring, PLE history):
+    /// `(src, ld, col0, width, pos0, snap_every, snap_slot, rows, ring_mod, dst, dst_stride)`,
+    /// grid (boundaries, rows) x 128.
+    pub const FWD_SNAP_ROWS: &CStr = c"fwd_snap_rows";
+}
+
+pub mod dense;
+pub mod prefill;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fatbin_is_embedded() {
+        // Fatbin wrapper magic 0xBA55ED50, little-endian.
+        assert_eq!(&super::FATBIN[..4], &[0x50, 0xED, 0x55, 0xBA]);
+    }
+}

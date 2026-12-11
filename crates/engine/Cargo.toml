@@ -1,0 +1,19 @@
+[package]
+name = "dgx-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dgx-gpu.workspace = true
+dgx-kernels.workspace = true
+dgx-loader.workspace = true
+dgx-model.workspace = true
+dgx-moe.workspace = true
+dgx-parity.workspace = true
+dgx-ple.workspace = true
+dgx-spec = { path = "../spec" }
+thiserror.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

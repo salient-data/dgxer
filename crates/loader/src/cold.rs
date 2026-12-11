@@ -1,0 +1,505 @@
+//! First boot: checkpoint safetensors -> packed device regions.
+//!
+//! Jobs are placed whole into pinned staging slots ([`SLOTS`] x [`SLOT_BYTES`]).
+//! A slot's sources become `O_DIRECT` reads (adjacent tensors in the same
+//! shard merge into one read, split into requests of at most
+//! [`uring::MAX_REQUEST`]). When a slot's reads complete, its jobs run on the
+//! stream: the packing kernels read the slot through its device mapping, and
+//! copies go straight from the slot to the region. A slot is refilled once the
+//! event recorded after its jobs has completed.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dgx_gpu::{Context, Event, Function, HostBuffer, LaunchConfig, Module, Stream, args, sys};
+use dgx_kernels::{dense, names as knames};
+use dgx_model::CheckpointIndex;
+use dgx_moe::{EXPERT_BYTES, EXPERT_GU_BYTES, HIDDEN, INTER, SHARED_BYTES, SHARED_GU_BYTES, names as mnames};
+
+use crate::plan::{DRAFT_ROWS, DRAFT_STAGE_BYTES, DraftHeadPlan, Plan, Work};
+use crate::uring::{self, Ring};
+use crate::{Error, Region, Result, Weights, cuda};
+
+pub const SLOTS: usize = 4;
+pub const SLOT_BYTES: u64 = 256 << 20;
+/// Sources in the same shard closer than this share one read.
+const MERGE_GAP: u64 = 1 << 20;
+const QUEUE_DEPTH: u32 = 64;
+
+/// Wall time of a load.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub bytes_read: u64,
+    pub seconds: f64,
+}
+
+impl Stats {
+    pub fn gb_per_s(&self) -> f64 {
+        self.bytes_read as f64 / self.seconds / 1e9
+    }
+}
+
+pub(crate) struct Packers {
+    fp8: Function,
+    fp8_pow2: Function,
+    fp8x2: Function,
+    mx_to_bf16: Function,
+    block_scales_pow2: Function,
+    nvfp4: Function,
+    block_scales: Function,
+    moe_fp8: Function,
+    mtp_expert: Function,
+    head_amax: Function,
+    head_quant: Function,
+}
+
+impl Packers {
+    pub(crate) fn load(module: &Arc<Module>) -> Result<Self> {
+        Ok(Self {
+            fp8: module.function(knames::GEMV_PACK_FP8)?,
+            fp8_pow2: module.function(knames::GEMV_PACK_FP8_POW2)?,
+            fp8x2: module.function(knames::GEMV_PACK_FP8X2)?,
+            mx_to_bf16: module.function(knames::MXFP8_TO_BF16)?,
+            block_scales_pow2: module.function(mnames::FP8_BLOCK_SCALES_POW2)?,
+            nvfp4: module.function(mnames::PACK_NVFP4)?,
+            block_scales: module.function(mnames::FP8_BLOCK_SCALES)?,
+            moe_fp8: module.function(mnames::PACK_FP8)?,
+            mtp_expert: module.function(knames::MTP_PACK_EXPERT)?,
+            head_amax: module.function(knames::MTP_HEAD_AMAX)?,
+            head_quant: module.function(knames::MTP_HEAD_QUANT)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Read {
+    shard: usize,
+    file_start: u64,
+    file_end: u64,
+    slot_pos: u64,
+}
+
+#[derive(PartialEq)]
+enum State {
+    Free,
+    Reading,
+    Busy,
+}
+
+struct Slot {
+    state: State,
+    jobs: Vec<(usize, Vec<u64>)>,
+    reads: Vec<Read>,
+    pending: usize,
+    event: Event,
+    seq: u64,
+}
+
+/// Places a job's sources after the slot's existing reads. Returns the new
+/// reads and each source's position, or None if the job does not fit.
+fn place(
+    index: &CheckpointIndex,
+    reads: &[Read],
+    srcs: &[crate::plan::Src],
+) -> Result<Option<(Vec<Read>, Vec<u64>)>> {
+    let mut reads = reads.to_vec();
+    let mut pos = Vec::with_capacity(srcs.len());
+    for s in srcs {
+        let t = index.get(&s.tensor).ok_or_else(|| Error::Tensor(s.tensor.clone(), "missing".into()))?;
+        let (off, end) = (t.offset + s.start, t.offset + s.start + s.len);
+        let used = reads.last().map_or(0, |r| r.slot_pos + r.file_end - r.file_start);
+        match reads.last_mut() {
+            Some(r) if r.shard == t.shard && off >= r.file_start && off <= r.file_end + MERGE_GAP => {
+                let new_end = r.file_end.max(uring::align_up(end));
+                if r.slot_pos + new_end - r.file_start > SLOT_BYTES {
+                    return Ok(None);
+                }
+                r.file_end = new_end;
+                pos.push(r.slot_pos + off - r.file_start);
+            }
+            _ => {
+                let (a0, a1) = (uring::align_down(off), uring::align_up(end));
+                let at = uring::align_up(used);
+                if at + a1 - a0 > SLOT_BYTES {
+                    return Ok(None);
+                }
+                reads.push(Read { shard: t.shard, file_start: a0, file_end: a1, slot_pos: at });
+                pos.push(at + off - a0);
+            }
+        }
+    }
+    Ok(Some((reads, pos)))
+}
+
+fn grid_for(items: usize) -> LaunchConfig {
+    LaunchConfig::linear((items.div_ceil(256) as u32).min(48 * 32), 256)
+}
+
+/// Loads `plan` from the checkpoint into newly allocated regions.
+pub fn load(
+    ctx: &Arc<Context>,
+    module: &Arc<Module>,
+    stream: &Stream,
+    index: &CheckpointIndex,
+    plan: &Plan,
+) -> Result<(Weights, Stats)> {
+    let t0 = Instant::now();
+    let packers = Packers::load(module)?;
+    // The draft head's rows, staged until every one is in, then its NVFP4 codes.
+    let head_scratch = if plan.draft_head.is_some() { DRAFT_STAGE_BYTES + DRAFT_ROWS as u64 * 2560 * 9 / 16 + 8 } else { 0 };
+    let mx_bytes = plan.mx_scratch_bytes();
+    let weights = Weights::alloc(ctx, plan.manifest.clone(), SLOTS as u64 * SLOT_BYTES + head_scratch + mx_bytes)?;
+    let draft_rows = match plan.draft_head {
+        Some(_) => Some(dgx_gpu::DeviceBuffer::<u8>::alloc(ctx, DRAFT_STAGE_BYTES as usize)?),
+        None => None,
+    };
+    // Padding rows of partial strips must be zero.
+    let dense = &weights.regions[Region::Dense as usize];
+    cuda(unsafe { sys::cuMemsetD8Async(dense.device_ptr(), 0, dense.bytes(), stream.raw()) }, "cuMemsetD8Async")?;
+    let staging = HostBuffer::<u8>::alloc_zeroed(ctx, SLOTS * SLOT_BYTES as usize)?;
+    let shared_scales = dgx_gpu::DeviceBuffer::<f32>::alloc(ctx, 3 * 100)?;
+    // BF16 expansion of the MXFP8 piece being packed (jobs run in order on one stream).
+    let mx_scratch = match mx_bytes {
+        0 => None,
+        n => Some(dgx_gpu::DeviceBuffer::<u8>::alloc(ctx, n as usize)?),
+    };
+
+    let files: Vec<File> = index.shards.iter().map(|s| uring::open_direct_read(&s.path)).collect::<Result<_>>()?;
+    let mut ring = Ring::new(QUEUE_DEPTH)?;
+    let mut slots: Vec<Slot> = (0..SLOTS)
+        .map(|_| Ok(Slot { state: State::Free, jobs: vec![], reads: vec![], pending: 0, event: Event::new(ctx)?, seq: 0 }))
+        .collect::<Result<_>>()?;
+    let mut scale2: HashMap<usize, Vec<f32>> = HashMap::new();
+    let mut next = 0usize;
+    let mut seq = 0u64;
+    let mut stats = Stats::default();
+    let host = staging.as_slice().as_ptr() as *mut u8;
+    let dev = staging.device_ptr();
+
+    loop {
+        // Fill every free slot.
+        for si in 0..SLOTS {
+            if slots[si].state != State::Free || next >= plan.jobs.len() {
+                continue;
+            }
+            let slot = &mut slots[si];
+            slot.jobs.clear();
+            slot.reads.clear();
+            while next < plan.jobs.len() {
+                match place(index, &slot.reads, &plan.jobs[next].srcs)? {
+                    Some((reads, pos)) => {
+                        slot.reads = reads;
+                        slot.jobs.push((next, pos));
+                        next += 1;
+                    }
+                    None if slot.jobs.is_empty() => {
+                        return Err(Error::Tensor(format!("job {next}"), "larger than a staging slot".into()));
+                    }
+                    None => break,
+                }
+            }
+            slot.pending = 0;
+            for (ri, r) in slot.reads.iter().enumerate() {
+                let mut o = r.file_start;
+                while o < r.file_end {
+                    let len = uring::MAX_REQUEST.min(r.file_end - o);
+                    let buf = unsafe { host.add(si * SLOT_BYTES as usize + (r.slot_pos + o - r.file_start) as usize) };
+                    let tag = ((si as u64) << 48) | ((ri as u64) << 24) | ((o - r.file_start) / uring::ALIGN);
+                    unsafe { ring.read(files[r.shard].as_raw_fd(), buf, len as u32, o, tag)? };
+                    slot.pending += 1;
+                    o += len;
+                }
+                stats.bytes_read += r.file_end - r.file_start;
+            }
+            slot.state = State::Reading;
+            seq += 1;
+            slot.seq = seq;
+        }
+        let reading = slots.iter().any(|s| s.state == State::Reading);
+        if !reading {
+            // Nothing in flight on the disk: wait for the oldest GPU slot, or finish.
+            match slots.iter_mut().filter(|s| s.state == State::Busy).min_by_key(|s| s.seq) {
+                Some(s) => {
+                    s.event.synchronize()?;
+                    s.state = State::Free;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        for d in ring.wait()? {
+            let si = (d.tag >> 48) as usize;
+            let ri = ((d.tag >> 24) & 0xff_ffff) as usize;
+            let o = slots[si].reads[ri].file_start + (d.tag & 0xff_ffff) * uring::ALIGN;
+            let r = slots[si].reads[ri];
+            let want = uring::MAX_REQUEST.min(r.file_end - o);
+            let file_len = index.shards[r.shard].file_len;
+            let need = want.min(file_len.saturating_sub(o));
+            if d.result < 0 || (d.result as u64) < need {
+                let path = index.shards[r.shard].path.display().to_string();
+                return Err(Error::Io(path, std::io::Error::other(format!("read at {o}: result {}", d.result))));
+            }
+            slots[si].pending -= 1;
+            if slots[si].pending == 0 {
+                let base_h = unsafe { host.add(si * SLOT_BYTES as usize) };
+                let base_d = dev + si as u64 * SLOT_BYTES;
+                for (j, pos) in &slots[si].jobs {
+                    let scratch = Scratch { shared_scales: &shared_scales, draft_rows: draft_rows.as_ref(), mx: mx_scratch.as_ref() };
+                    run_job(&weights, plan, &packers, stream, &scratch, &mut scale2, *j, pos, base_h, base_d)?;
+                }
+                slots[si].event.record(stream)?;
+                slots[si].state = State::Busy;
+            }
+        }
+        // A free slot may be needed next round: retire finished GPU work in order.
+        if slots.iter().all(|s| s.state != State::Free) && next < plan.jobs.len() {
+            if let Some(s) = slots.iter_mut().filter(|s| s.state == State::Busy).min_by_key(|s| s.seq) {
+                s.event.synchronize()?;
+                s.state = State::Free;
+            }
+        }
+    }
+    if let (Some(h), Some(rows)) = (plan.draft_head, draft_rows) {
+        build_draft_head(ctx, &weights, &packers, stream, h, &rows)?;
+    }
+    stream.synchronize()?;
+    for (entry, v) in scale2 {
+        let e = &weights.manifest.entries[entry];
+        let dst = weights.regions[e.region as usize].device_ptr() + e.offset;
+        cuda(unsafe { sys::cuMemcpyHtoD_v2(dst, v.as_ptr().cast(), v.len() * 4) }, "cuMemcpyHtoD")?;
+    }
+    stats.seconds = t0.elapsed().as_secs_f64();
+    Ok((weights, stats))
+}
+
+/// Device buffers the jobs work in.
+struct Scratch<'a> {
+    shared_scales: &'a dgx_gpu::DeviceBuffer<f32>,
+    draft_rows: Option<&'a dgx_gpu::DeviceBuffer<u8>>,
+    /// BF16 expansion of an MXFP8 piece (present when the plan has MXFP8 jobs).
+    mx: Option<&'a dgx_gpu::DeviceBuffer<u8>>,
+}
+
+/// `mxfp8_to_bf16` of `n` elements at `w` (scales at `sc`) into `out`.
+fn expand_mxfp8(p: &Packers, stream: &Stream, w: sys::CUdeviceptr, sc: sys::CUdeviceptr, n: usize, out: sys::CUdeviceptr) -> Result<()> {
+    let nn = n as i64;
+    let cfg = LaunchConfig::linear((n.div_ceil(256) as u32).min(48 * 32), 256);
+    unsafe { stream.launch(&p.mx_to_bf16, &cfg, &mut args![w, sc, nn, out])? };
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job(
+    w: &Weights,
+    plan: &Plan,
+    p: &Packers,
+    stream: &Stream,
+    scratch: &Scratch,
+    scale2: &mut HashMap<usize, Vec<f32>>,
+    j: usize,
+    pos: &[u64],
+    base_h: *mut u8,
+    base_d: sys::CUdeviceptr,
+) -> Result<()> {
+    let job = &plan.jobs[j];
+    let entry_ptr = |e: usize| {
+        let en = &w.manifest.entries[e];
+        w.regions[en.region as usize].device_ptr() + en.offset
+    };
+    let src_d = |i: usize| base_d + pos[i];
+    let src_h = |i: usize| unsafe { base_h.add(pos[i] as usize) };
+    let aligned = |i: usize, a: u64| {
+        if src_d(i) % a != 0 {
+            return Err(Error::Tensor(job.srcs[i].tensor.clone(), format!("not {a}-byte aligned in the file")));
+        }
+        Ok(())
+    };
+    match job.work {
+        Work::Fp8 { w: we, s, k, rows, strip0 } => {
+            aligned(0, 2)?;
+            let (src, n, kk, lds, dst, sc, s0) =
+                (src_d(0), rows as i32, k as i32, k as i64, entry_ptr(we), entry_ptr(s), strip0 as i32);
+            let cfg = LaunchConfig {
+                grid: dense::pack_grid(rows, k),
+                block: (dense::PACK_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+                pdl: false,
+            };
+            unsafe { stream.launch(&p.fp8, &cfg, &mut args![src, n, kk, lds, dst, sc, s0])? };
+        }
+        Work::Fp8x2 { w: we, s, k, rows, strip0, strips } => {
+            aligned(0, 2)?;
+            let (src, n, kk, lds, s0) = (src_d(0), rows as i32, k as i32, k as i64, strip0 as i32);
+            let (dst, sc) = (entry_ptr(we), entry_ptr(s));
+            // The lo term follows the hi term (dgx_kernels::dense::x2).
+            let (dst_lo, sc_lo) = (dst + dense::packed_bytes(strips, k) as u64, sc + (dense::scale_count(strips, k) * 4) as u64);
+            let cfg = LaunchConfig {
+                grid: dense::pack_grid(rows, k),
+                block: (dense::PACK_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+                pdl: false,
+            };
+            unsafe { stream.launch(&p.fp8x2, &cfg, &mut args![src, n, kk, lds, dst, sc, dst_lo, sc_lo, s0])? };
+        }
+        Work::Mxfp8 { w: we, s, k, rows, strip0 } => {
+            let mx = scratch.mx.expect("MXFP8 job without scratch").device_ptr();
+            expand_mxfp8(p, stream, src_d(0), src_d(1), rows * k, mx)?;
+            let (n, kk, lds, dst, sc, s0) = (rows as i32, k as i32, k as i64, entry_ptr(we), entry_ptr(s), strip0 as i32);
+            let cfg = LaunchConfig {
+                grid: dense::pack_grid(rows, k),
+                block: (dense::PACK_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+                pdl: false,
+            };
+            unsafe { stream.launch(&p.fp8_pow2, &cfg, &mut args![mx, n, kk, lds, dst, sc, s0])? };
+        }
+        Work::CopyF32Bf16 { entry, at } => {
+            let n = job.srcs[0].len as usize / 4;
+            let mut v = vec![0u16; n];
+            for (i, o) in v.iter_mut().enumerate() {
+                let mut b = [0u8; 4];
+                unsafe { std::ptr::copy_nonoverlapping(src_h(0).add(4 * i), b.as_mut_ptr(), 4) };
+                let u = f32::from_le_bytes(b).to_bits();
+                *o = if f32::from_bits(u).is_nan() { ((u >> 16) | 0x40) as u16 } else { ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) as u16 };
+            }
+            let dst = entry_ptr(entry) + at;
+            cuda(unsafe { sys::cuMemcpyHtoD_v2(dst, v.as_ptr().cast(), 2 * n) }, "cuMemcpyHtoD")?;
+        }
+        Work::Copy { entry, at } => {
+            let mut dst = entry_ptr(entry) + at;
+            for (i, s) in job.srcs.iter().enumerate() {
+                let len = s.len as usize;
+                cuda(unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src_h(i).cast(), len, stream.raw()) }, "cuMemcpyHtoDAsync")?;
+                dst += s.len;
+            }
+        }
+        Work::Experts { experts, scale2: s2e, slot0, n } => {
+            let total = w.manifest.entries[s2e].bytes as usize / 4;
+            let s2 = scale2.entry(s2e).or_insert_with(|| vec![0f32; total]);
+            for x in 0..n {
+                let i = 9 * x;
+                for t in [0, 1, 3, 4, 6, 7] {
+                    aligned(i + t, 4)?;
+                }
+                for (q, t) in [2, 5, 8].into_iter().enumerate() {
+                    let mut b = [0u8; 4];
+                    unsafe { std::ptr::copy_nonoverlapping(src_h(i + t), b.as_mut_ptr(), 4) };
+                    s2[(slot0 + x) * 3 + q] = f32::from_le_bytes(b);
+                }
+                let dst = entry_ptr(experts) + ((slot0 + x) * EXPERT_BYTES) as u64;
+                let dst_dn = dst + EXPERT_GU_BYTES as u64;
+                let (gw, gs, uw, us, dw, ds) = (src_d(i), src_d(i + 1), src_d(i + 3), src_d(i + 4), src_d(i + 6), src_d(i + 7));
+                let null: sys::CUdeviceptr = 0;
+                let (gu_slices, dn_slices, k_gu, k_dn) = (40i32, 80i32, HIDDEN as i32, INTER as i32);
+                unsafe {
+                    stream.launch(&p.nvfp4, &grid_for(EXPERT_GU_BYTES / 16), &mut args![dst, gw, gs, uw, us, gu_slices, k_gu])?;
+                    stream.launch(
+                        &p.nvfp4,
+                        &grid_for((EXPERT_BYTES - EXPERT_GU_BYTES) / 16),
+                        &mut args![dst_dn, dw, ds, null, null, dn_slices, k_dn],
+                    )?;
+                }
+            }
+        }
+        Work::Shared { .. } | Work::SharedMx { .. } => {
+            let (entry, mx) = match job.work {
+                Work::SharedMx { entry } => (entry, true),
+                Work::Shared { entry } => (entry, false),
+                _ => unreachable!(),
+            };
+            // BF16 gate, up, down: the sources, or their MXFP8 expansion in scratch.
+            let part = (HIDDEN * INTER * 2) as u64;
+            let wsrc = |i: usize| -> sys::CUdeviceptr {
+                if mx { scratch.mx.expect("MXFP8 job without scratch").device_ptr() + i as u64 * part } else { src_d(i) }
+            };
+            if mx {
+                for i in 0..3 {
+                    expand_mxfp8(p, stream, src_d(2 * i), src_d(2 * i + 1), HIDDEN * INTER, wsrc(i))?;
+                }
+            } else {
+                for i in 0..3 {
+                    aligned(i, 2)?;
+                }
+            }
+            let s = |i: usize| scratch.shared_scales.device_ptr() + (i * 100 * 4) as u64;
+            let (h32, i32_) = (HIDDEN as i32, INTER as i32);
+            let block_scales = if mx { &p.block_scales_pow2 } else { &p.block_scales };
+            unsafe {
+                for (i, (rows, cols)) in [(i32_, h32), (i32_, h32), (h32, i32_)].into_iter().enumerate() {
+                    let cfg = LaunchConfig { grid: ((cols / 128) as u32, (rows / 128) as u32, 1), ..LaunchConfig::linear(1, 256) };
+                    let (wp, sp) = (wsrc(i), s(i));
+                    stream.launch(block_scales, &cfg, &mut args![wp, rows, cols, sp])?;
+                }
+                let dst = entry_ptr(entry);
+                let dst_dn = dst + SHARED_GU_BYTES as u64;
+                let null: sys::CUdeviceptr = 0;
+                let (w0, s0, w1, s1, w2, s2p) = (wsrc(0), s(0), wsrc(1), s(1), wsrc(2), s(2));
+                let (gu_slices, dn_slices) = (40i32, 80i32);
+                stream.launch(&p.moe_fp8, &grid_for(SHARED_GU_BYTES / 16), &mut args![dst, w0, s0, w1, s1, gu_slices, h32])?;
+                stream.launch(
+                    &p.moe_fp8,
+                    &grid_for((SHARED_BYTES - SHARED_GU_BYTES) / 16),
+                    &mut args![dst_dn, w2, s2p, null, null, dn_slices, i32_],
+                )?;
+            }
+        }
+        Work::PleKv { entry } => {
+            let u16s = |i: usize| {
+                let n = job.srcs[i].len as usize / 2;
+                let mut v = vec![0u16; n];
+                unsafe { std::ptr::copy_nonoverlapping(src_h(i), v.as_mut_ptr().cast::<u8>(), 2 * n) };
+                v
+            };
+            let tiled = dgx_ple::kv_weights::tile(&u16s(0), &u16s(1));
+            cuda(unsafe { sys::cuMemcpyHtoD_v2(entry_ptr(entry), tiled.as_ptr().cast(), tiled.len() * 2) }, "cuMemcpyHtoD")?;
+        }
+        Work::MtpExpert { entry, slot } => {
+            for i in 3..6 {
+                aligned(i, 2)?;
+            }
+            let dst = entry_ptr(entry) + (slot * SHARED_BYTES) as u64;
+            let (g, u, d, sg, su, sd) = (src_d(0), src_d(1), src_d(2), src_d(3), src_d(4), src_d(5));
+            unsafe { stream.launch(&p.mtp_expert, &grid_for(SHARED_BYTES / 16), &mut args![dst, g, u, d, sg, su, sd])? };
+        }
+        Work::DraftRows { at } => {
+            let rows = scratch.draft_rows.expect("draft rows without a staging buffer");
+            let dst = rows.device_ptr() + at;
+            let len = job.srcs[0].len as usize;
+            cuda(unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src_h(0).cast(), len, stream.raw()) }, "cuMemcpyHtoDAsync")?;
+        }
+    }
+    Ok(())
+}
+
+/// The draft head from the staged rows: global amax, NVFP4 codes and scales,
+/// then the T4 tiles (as dgx_spec::draft::DraftHead::build_head).
+fn build_draft_head(
+    ctx: &Arc<Context>,
+    w: &Weights,
+    p: &Packers,
+    stream: &Stream,
+    h: DraftHeadPlan,
+    rows: &dgx_gpu::DeviceBuffer<u8>,
+) -> Result<()> {
+    let entry_ptr = |e: usize| {
+        let en = &w.manifest.entries[e];
+        w.regions[en.region as usize].device_ptr() + en.offset
+    };
+    let codes = DRAFT_ROWS * 2560;
+    let mut amax = dgx_gpu::DeviceBuffer::<u32>::alloc(ctx, 1)?;
+    amax.memset_u8(0)?;
+    let w4 = dgx_gpu::DeviceBuffer::<u8>::alloc(ctx, codes / 2)?;
+    let s4 = dgx_gpu::DeviceBuffer::<u8>::alloc(ctx, codes / 16)?;
+    let (r, a, wp, sp, gp, t) = (rows.device_ptr(), amax.device_ptr(), w4.device_ptr(), s4.device_ptr(), entry_ptr(h.gscale), entry_ptr(h.tiles));
+    let (null, ns, kk): (sys::CUdeviceptr, i32, i32) = (0, (DRAFT_ROWS / 32) as i32, 2560);
+    unsafe {
+        stream.launch(&p.head_amax, &LaunchConfig::linear(48 * 8, 256), &mut args![r, a])?;
+        stream.launch(&p.head_quant, &LaunchConfig::linear(48 * 16, 256), &mut args![r, a, wp, sp, gp])?;
+        stream.launch(&p.nvfp4, &LaunchConfig::linear(48 * 16, 256), &mut args![t, wp, sp, null, null, ns, kk])?;
+    }
+    stream.synchronize()?;
+    Ok(())
+}

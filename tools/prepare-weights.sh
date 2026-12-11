@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# Turns a Hub snapshot of one of two checkpoints into the files dgx-serve-cuda reads, in one command.
+#
+# --checkpoint fp4local (the default): nvidia/Qwen3.8-Flash-Next-FP4-Local at revision
+# b9ce18a6887e18c089fdea8509a33e63429a3300, in three steps:
+#   1. the CSF-decoded snapshot  (tools/csf_decode.py)          OUT/models--nvidia--Qwen3.8-Flash-Next-FP4-Local-csfdecoded/
+#   2. the PLE row table         (tools/ple_repack_nvfp4.py)    OUT/packed/ple-b9ce18a6-nvfp4.rows
+#   3. the packed weight file    (dgx-weights cold, on the GPU) OUT/packed/qwen38-flash-next-fp4local.dgxw
+# and writes OUT/weights.env, the MODEL_HOST, MODEL_REV, PACKED and DGX_PLE_ROWS settings for tools/serve-engine.sh.
+#
+# --checkpoint nvfp4: nvidia/Qwen3.8-Flash-Next-NVFP4 at revision fc694b54fb0174e0913e6adf86691ef85a4ead47. Nothing
+# is decoded or repacked, so there is one step:
+#   1. the packed weight file    (dgx-weights cold, on the GPU) OUT/packed/qwen38-flash-next-nvfp4.dgxw
+# and writes OUT/weights.env with MODEL_HOST (the Hub cache's repository directory), MODEL_REV, PACKED and an empty
+# DGX_PLE_ROWS. The server reads the PLE rows from the checkpoint's own shards, so keep the Hub snapshot. The empty
+# DGX_PLE_ROWS= clears a value left in the shell by an fp4local weights.env; the server treats empty as unset. The
+# snapshot must be a Hub-cache snapshot (from `hf download`), not a --local-dir copy, because the server opens it by
+# revision.
+#
+# One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for the other.
+#
+# Every step runs inside the dgxer prep image (docker/prep.Dockerfile: python3, NumPy, the decode and repack scripts
+# and the dgx-weights binary), so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit.
+#
+#   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4] [--hub SNAPSHOT_DIR] [--image IMAGE] [options]
+#
+#   --out DIR          where the outputs go (created if absent)
+#   --checkpoint NAME  fp4local (the default) or nvfp4; any other value is refused
+#   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
+#                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...
+#                      or .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...)
+#   --image IMAGE      the prep image (default $PREP_IMAGE; required one way or the other)
+#   --skip-hub-verify  do not hash the Hub snapshot (95 GiB read; 124 GiB for nvfp4); sizes are still checked
+#   --redo STEP        run STEP again even if it is marked done (fp4local: hub-verify, decode, ple, pack; nvfp4:
+#                      hub-verify, pack). For decode this re-hashes the decoded shards already there and decodes
+#                      only missing ones; delete OUT/models--*-csfdecoded to decode from scratch
+#   --jobs N           files hashed at once (default 4)
+#   --dry-run          print the plan, the disk budget and the docker commands; write nothing
+#
+# Resumable: each step leaves OUT/prepare/<step>.done when it has finished and its checks have passed, and is
+# skipped on the next run while that marker exists and its outputs still have their pinned sizes. Within the
+# decode step, finished shards are kept and only the missing ones are decoded. A step that fails leaves no
+# marker, so rerunning the same command continues from it.
+#
+# Checks (pinned sizes and sha256 in the checkpoint's manifest: tools/weights/fp4local-b9ce18a6.manifest or
+# tools/weights/nvfp4-fc694b54.manifest):
+#   - before anything runs: the Hub snapshot has every pinned file at its pinned size, and the output file system
+#     has room for every output still to be written plus a margin (2% + 4 GiB);
+#   - hub-verify: the sha256 of every Hub file;
+#   - decode (fp4local): each decoded shard's sha256, computed while it is written, and the sha256 of the other
+#     decoded files, against the manifest's `decoded` rows (the hashes of a reference decode of this revision);
+#   - ple (fp4local) and pack: the output's size (when the manifest does not pin it yet, that the file is not
+#     empty); its sha256 is recorded in OUT/packed/SHA256SUMS and compared with the manifest when the manifest pins
+#     one;
+#   - pack: the packed file's magic and checkpoint revision. dgx-serve-cuda checks its header hash at every boot.
+# The pack loads the whole model onto the GPU (about 75 GB plus an 8 GB reserve): it refuses to start with less
+# than 90 GiB MemAvailable (MIN_MEM_GIB) or while the dgxer-engine container runs, and warns when other processes
+# already use the GPU.
+#
+# Step times go to OUT/prepare/steps.tsv (step, status, start, end, seconds) and everything to
+# OUT/prepare/prepare-weights.log.
+set -euo pipefail
+
+REV=b9ce18a6887e18c089fdea8509a33e63429a3300
+REPO=nvidia/Qwen3.8-Flash-Next-FP4-Local
+DEC_REPO_NAME=models--nvidia--Qwen3.8-Flash-Next-FP4-Local-csfdecoded
+ROWS=ple-b9ce18a6-nvfp4.rows
+DGXW=qwen38-flash-next-fp4local.dgxw
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MANIFEST="$ROOT/tools/weights/fp4local-b9ce18a6.manifest"
+SECCOMP="$ROOT/docker/seccomp-io-uring.json"
+SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the server container (tools/serve-engine.sh's NAME)
+STEPS=(hub-verify decode ple pack)
+
+OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local
+MIN_MEM_GIB="${MIN_MEM_GIB:-90}"   # the pack step's MemAvailable floor
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
+while (( $# )); do
+  case "$1" in
+    --out) OUT="$2"; shift 2 ;;
+    --checkpoint) CHECKPOINT="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
+    --hub) HUB="$2"; shift 2 ;;
+    --image) IMAGE="$2"; shift 2 ;;
+    --skip-hub-verify) SKIP_HUB_VERIFY=1; shift ;;
+    --redo) REDO="$2"; shift 2 ;;
+    --jobs) JOBS="$2"; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) usage 0 ;;
+    *) echo "prepare-weights: unknown argument $1" >&2; usage 64 >&2 ;;
+  esac
+done
+# The checkpoint: fp4local keeps the settings above; nvfp4 replaces them. DGXW_EST budgets the disk while the
+# manifest does not pin the packed file's size: the size of an earlier pack of the same revision.
+DGXW_EST=0
+case "$CHECKPOINT" in
+  fp4local) ;;
+  nvfp4)
+    REV=fc694b54fb0174e0913e6adf86691ef85a4ead47
+    REPO=nvidia/Qwen3.8-Flash-Next-NVFP4
+    DGXW=qwen38-flash-next-nvfp4.dgxw
+    DGXW_EST=76620234752
+    MANIFEST="$ROOT/tools/weights/nvfp4-fc694b54.manifest"
+    STEPS=(hub-verify pack) ;;
+  *) echo "prepare-weights: --checkpoint takes fp4local or nvfp4, not '$CHECKPOINT'" >&2; exit 64 ;;
+esac
+[[ -n "$OUT" ]] || { echo "prepare-weights: --out DIR is required" >&2; exit 64; }
+[[ -n "$IMAGE" ]] || { echo "prepare-weights: --image IMAGE (or PREP_IMAGE) is required" >&2; exit 64; }
+[[ -z "$REDO" || " ${STEPS[*]} " == *" $REDO "* ]] || { echo "prepare-weights: --redo takes one of: ${STEPS[*]}" >&2; exit 64; }
+[[ -f "$MANIFEST" ]] || { echo "prepare-weights: no manifest at $MANIFEST" >&2; exit 3; }
+HUB="${HUB:-${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}/models--${REPO//\//--}/snapshots/$REV}"
+[[ -d "$HUB" ]] || { echo "prepare-weights: no Hub snapshot at $HUB (hf download $REPO --revision $REV)" >&2; exit 3; }
+HUB="$(cd "$HUB" && pwd)"
+[[ "$(basename "$HUB")" == "$REV" ]] || { echo "prepare-weights: $HUB is not a snapshot of revision $REV" >&2; exit 3; }
+[[ "$CHECKPOINT" != nvfp4 || "$(basename "$(dirname "$HUB")")" == snapshots ]] || {
+  echo "prepare-weights: --checkpoint nvfp4 needs a Hub-cache snapshot (models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/$REV, from hf download): the server reads the PLE rows from it" >&2; exit 3; }
+(( DRY )) || mkdir -p "$OUT" || { echo "prepare-weights: cannot create $OUT" >&2; exit 3; }
+OUT="$(realpath -m "$OUT")"
+DEC_REPO="$OUT/$DEC_REPO_NAME"; DEC="$DEC_REPO/snapshots/$REV"; PK="$OUT/packed"; ST="$OUT/prepare"
+
+# The container sees the Hub snapshot at /hub/snapshots/$REV. An HF-cache snapshot holds relative symlinks into
+# ../../blobs, so the whole repository directory is mounted; a plain directory (hf download --local-dir) is mounted
+# as the snapshot itself.
+if [[ "$(basename "$(dirname "$HUB")")" == snapshots ]]; then HUB_MOUNT=(-v "$(dirname "$(dirname "$HUB")"):/hub:ro")
+else HUB_MOUNT=(-v "$HUB:/hub/snapshots/$REV:ro"); fi
+C_DEC="/out/$DEC_REPO_NAME/snapshots/$REV"
+# What the pack reads: the decoded snapshot (fp4local), or the Hub snapshot itself (nvfp4).
+C_CKPT="$C_DEC"; [[ "$CHECKPOINT" == nvfp4 ]] && C_CKPT="/hub/snapshots/$REV"
+# One step at a time (the lock below), so one container name: `docker rm -f dgxer-prep` stops a step.
+RUN=(docker run --rm --name dgxer-prep --user "$(id -u):$(id -g)" -e HOME=/tmp "${HUB_MOUNT[@]}" -v "$OUT:/out")
+
+# --- manifest helpers --------------------------------------------------------------------------------------------
+mf() { awk -F'\t' -v k="$1" '!/^#/ && $1 == k' "$MANIFEST"; }              # rows of one kind
+msize() { mf "$1" | awk -F'\t' -v p="$2" '$2 == p {print $3}'; }
+msha() { mf "$1" | awk -F'\t' -v p="$2" '$2 == p {print $4}'; }
+sum_sizes() { awk '{s += $1} END {printf "%d\n", s}'; }
+gib() { awk -v b="$1" 'BEGIN {printf "%.1f GiB", b / 2^30}'; }
+fsize() { stat -Lc %s "$1" 2>/dev/null || echo -1; }
+# size_ok PATH NAME: PATH has the packed file NAME's pinned size or, while the manifest pins none ("-"), is not empty.
+size_ok() { local w; w=$(msize packed "$2"); if [[ "$w" == - ]]; then (( $(fsize "$1") > 0 )); else [[ "$(fsize "$1")" == "$w" ]]; fi; }
+# dgxw_bytes: the packed file's pinned size, or DGXW_EST while it is not pinned (for the disk budget).
+dgxw_bytes() { local w; w=$(msize packed "$DGXW"); [[ "$w" == - ]] && w=$DGXW_EST; echo "$w"; }
+
+# --- logging and step bookkeeping --------------------------------------------------------------------------------
+log() { local m="== $* $(date -Iseconds)"; echo "$m"; (( DRY )) || echo "$m" >> "$ST/prepare-weights.log"; }
+show() { printf '   '; printf '%q ' "$@"; echo; }
+run() { show "$@"; (( DRY )) && return 0; "$@" 2>&1 | tee -a "$ST/prepare-weights.log"; return "${PIPESTATUS[0]}"; }
+T0=0
+begin() { T0=$(date +%s); log "step $1: start"; }
+finish() {  # finish STEP STATUS [detail]
+  local t1; t1=$(date +%s)
+  log "step $1: $2 in $((t1 - T0)) s${3:+ ($3)}"
+  (( DRY )) || printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$(date -d "@$T0" -Iseconds)" "$(date -d "@$t1" -Iseconds)" "$((t1 - T0))" >> "$ST/steps.tsv"
+}
+mark() { (( DRY )) || printf 'done %s\nimage %s\n%s\n' "$(date -Iseconds)" "$IMAGE_ID" "${2:-}" > "$ST/$1.done"; }
+
+# outputs_ok STEP: the step's outputs exist at their pinned sizes (cheap; no hashing).
+outputs_ok() {
+  case "$1" in
+    hub-verify) return 0 ;;
+    decode) mf decoded | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DEC/$p")" == "$s" ]] || { echo "$DEC/$p"; exit 1; }; done >/dev/null ;;
+    ple) [[ "$(fsize "$PK/$ROWS")" == "$(msize packed "$ROWS")" ]] ;;
+    pack) size_ok "$PK/$DGXW" "$DGXW" ;;
+  esac
+}
+# is_done STEP [quiet]: marked done, outputs present, and (pack only) made by the same prep image.
+is_done() {
+  local say=log; [[ "${2:-}" == quiet ]] && say=:
+  [[ "$REDO" != "$1" && -f "$ST/$1.done" ]] || return 1
+  if ! outputs_ok "$1"; then $say "step $1: marked done but an output is missing or the wrong size; redoing it"; return 1; fi
+  if [[ "$1" == pack ]] && ! grep -qx "image $IMAGE_ID" "$ST/pack.done"; then
+    $say "step pack: the packed file was made by another prep image ($(sed -n 's/^image //p' "$ST/pack.done")); redoing it"; return 1
+  fi
+}
+
+# --- preflight ---------------------------------------------------------------------------------------------------
+command -v docker >/dev/null || { echo "prepare-weights: docker is not installed" >&2; exit 3; }
+IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" || {
+  (( DRY )) || { echo "prepare-weights: image $IMAGE is not present (build it: PREP=1 tools/build-engine-image.sh)" >&2; exit 3; }
+  IMAGE_ID="(not present)"; }
+(( DRY )) || { mkdir -p "$ST" "$PK"; exec 9>"$ST/lock"; flock -n 9 || { echo "prepare-weights: another run holds $ST/lock" >&2; exit 2; }; }
+log "prepare-weights: checkpoint $CHECKPOINT: $REPO @ $REV"
+log "hub snapshot $HUB; out $OUT; image $IMAGE ($IMAGE_ID)"
+# The image's apt packages are not pinned (docker/prep.Dockerfile), so log the two that the outputs depend on.
+(( DRY )) || log "image packages: $("${RUN[@]}" --network none "$IMAGE" grep -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
+# One checkpoint per --out directory. An nvfp4 preparation leaves prepare/checkpoint; an fp4local one leaves its
+# decode and ple markers or its decoded snapshot.
+if [[ "$CHECKPOINT" == nvfp4 ]]; then
+  if [[ -e "$ST/decode.done" || -e "$ST/ple.done" || -d "$DEC_REPO" ]]; then
+    log "$OUT holds an fp4local preparation; use another --out for nvfp4"; exit 3; fi
+  (( DRY )) || echo nvfp4 > "$ST/checkpoint"
+elif [[ "$(cat "$ST/checkpoint" 2>/dev/null)" == nvfp4 ]]; then
+  log "$OUT holds an nvfp4 preparation; use another --out for fp4local"; exit 3
+fi
+
+missing=$(mf hub | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$HUB/$p")" == "$s" ]] || echo "$p ($(fsize "$HUB/$p") bytes, want $s)"; done)
+[[ -z "$missing" ]] || { log "the Hub snapshot is incomplete or differs from the pinned sizes:"; echo "$missing" | sed 's/^/   /'; exit 4; }
+log "hub snapshot: $(mf hub | wc -l) files at their pinned sizes, $(gib "$(mf hub | cut -f3 | sum_sizes)")"
+
+# Disk: every output still to be written, plus 2% and 4 GiB. Decoded shards already in place count as written.
+need=0
+if [[ "$CHECKPOINT" == fp4local ]]; then
+  is_done decode quiet || need=$(( need + $(mf decoded | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DEC/$p")" == "$s" ]] || echo "$s"; done | sum_sizes) ))
+  is_done ple quiet || need=$(( need + $(msize packed "$ROWS") ))
+fi
+is_done pack quiet || need=$(( need + $(dgxw_bytes) ))
+want=$(( need + need / 50 + (4 << 30) ))
+probe="$OUT"; while [[ ! -d "$probe" ]]; do probe="$(dirname "$probe")"; done
+avail=$(df -B1 --output=avail "$probe" | tail -1 | tr -d ' ')
+if [[ "$CHECKPOINT" == fp4local ]]; then
+  log "disk: $(gib "$need") still to write (all outputs: $(gib "$(mf decoded | cut -f3 | sum_sizes)") decoded + $(gib "$(msize packed "$ROWS")") rows + $(gib "$(msize packed "$DGXW")") packed); $(gib "$want") wanted with margin, $(gib "$avail") free on $probe"
+else
+  log "disk: $(gib "$need") still to write (all outputs: $(gib "$(dgxw_bytes)") packed$([[ "$(msize packed "$DGXW")" == - ]] && echo ", estimated: not pinned yet")); $(gib "$want") wanted with margin, $(gib "$avail") free on $probe"
+fi
+(( need == 0 || avail >= want )) || { log "not enough free disk on $probe"; exit 4; }
+
+if (( ! DRY )); then
+  mf hub | awk -F'\t' '{print $4 "  " $2}' > "$ST/expected-hub.sha256"
+  mf decoded | awk -F'\t' '$2 ~ /^model-[0-9]+-of-[0-9]+\.safetensors$/ {print $4 "  " $2}' > "$ST/expected-decoded-shards.sha256"
+  mf decoded | awk -F'\t' '$2 !~ /^model-[0-9]+-of-[0-9]+\.safetensors$/ {print $4 "  " $2}' > "$ST/expected-decoded-other.sha256"
+fi
+
+# --- 1. hub-verify -----------------------------------------------------------------------------------------------
+if (( SKIP_HUB_VERIFY )); then log "step hub-verify: skipped (--skip-hub-verify)"
+elif is_done hub-verify; then log "step hub-verify: done earlier, skipped"
+else
+  begin hub-verify
+  if run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/csf_decode.py --verify "/hub/snapshots/$REV" \
+       /out/prepare/expected-hub.sha256 --jobs "$JOBS"; then
+    finish hub-verify done; mark hub-verify
+  else finish hub-verify failed; log "the Hub snapshot does not match the pinned sha256 (see above); download it again"; exit 5; fi
+fi
+
+# --- 2. decode ---------------------------------------------------------------------------------------------------
+if [[ "$CHECKPOINT" != fp4local ]]; then log "step decode: not needed for $CHECKPOINT"
+elif is_done decode; then log "step decode: done earlier, skipped"
+else
+  begin decode
+  (( DRY )) || mkdir -p "$DEC"
+  if run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/csf_decode.py "/hub/snapshots/$REV" "$C_DEC" \
+       --expect /out/prepare/expected-decoded-shards.sha256 --sums-out "/out/$DEC_REPO_NAME/SHA256SUMS.decoded" &&
+     run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/csf_decode.py --verify "$C_DEC" \
+       /out/prepare/expected-decoded-other.sha256 --jobs "$JOBS" &&
+     { (( DRY )) || outputs_ok decode; }; then
+    finish decode done; mark decode
+  else finish decode failed; exit 5; fi
+fi
+
+# --- 3. ple ------------------------------------------------------------------------------------------------------
+record_sha() {  # record_sha FILE: hash it, record it in packed/SHA256SUMS, compare with the manifest if pinned
+  local f="$1" got want; want=$(msha packed "$f")
+  (( DRY )) && { show sha256sum "$PK/$f"; return 0; }
+  got=$(nice -n 10 sha256sum "$PK/$f" | cut -d' ' -f1)
+  { grep -v "  $f\$" "$PK/SHA256SUMS" 2>/dev/null || true; echo "$got  $f"; } > "$PK/SHA256SUMS.tmp" && mv "$PK/SHA256SUMS.tmp" "$PK/SHA256SUMS"
+  if [[ "$want" == - ]]; then log "$f sha256 $got (not pinned in the manifest)"
+  elif [[ "$got" == "$want" ]]; then log "$f sha256 $got matches the manifest"
+  else log "$f sha256 $got differs from the manifest's $want"; return 1; fi
+}
+if [[ "$CHECKPOINT" != fp4local ]]; then log "step ple: not needed for $CHECKPOINT (the server reads the PLE rows from the checkpoint)"
+elif is_done ple; then log "step ple: done earlier, skipped"
+else
+  begin ple
+  if run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/ple_repack_nvfp4.py "$C_DEC" "/out/packed/$ROWS" &&
+     { (( DRY )) || outputs_ok ple || { log "$ROWS is $(fsize "$PK/$ROWS") bytes, want $(msize packed "$ROWS")"; false; }; } &&
+     record_sha "$ROWS"; then
+    finish ple done; mark ple "sha256 $(awk -v f="$ROWS" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
+  else finish ple failed; exit 5; fi
+fi
+
+# --- 4. pack (GPU) -----------------------------------------------------------------------------------------------
+if is_done pack; then log "step pack: done earlier, skipped"
+else
+  if (( ! DRY )); then
+    mem=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+    (( mem >= MIN_MEM_GIB )) || { log "step pack: MemAvailable is $mem GiB; the pack needs $MIN_MEM_GIB (stop other GPU or memory-heavy work)"; exit 2; }
+    # One GPU job at a time: the pack and the server do not fit in memory together.
+    if docker ps --format '{{.Names}}' | grep -qx "$SERVER_NAME"; then
+      log "step pack: container $SERVER_NAME is running; stop it first (docker rm -f $SERVER_NAME)"; exit 2
+    fi
+    if command -v nvidia-smi >/dev/null; then
+      gpu_users="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true)"
+      if [[ -n "$gpu_users" ]]; then
+        log "step pack: WARNING: other processes already use the GPU; the pack may run out of memory (stop them first):"
+        sed 's/^/   /' <<<"$gpu_users"
+      fi
+    else
+      log "step pack: WARNING: nvidia-smi not found; cannot check for other GPU processes"
+    fi
+  fi
+  begin pack
+  (( DRY )) || rm -f "$PK/$DGXW.partial"
+  if run "${RUN[@]}" --gpus all --ulimit memlock=-1:-1 --security-opt "seccomp=$SECCOMP" -e "DGX_CHECKPOINT=$C_CKPT" \
+       --entrypoint /usr/local/bin/dgx-weights "$IMAGE" cold "/out/packed/$DGXW.partial"; then
+    ok=1
+    if (( ! DRY )); then
+      [[ "$(head -c 8 "$PK/$DGXW.partial")" == DGXW0001 ]] || { log "$DGXW.partial: bad magic"; ok=0; }
+      [[ "$(head -c 80 "$PK/$DGXW.partial" | tail -c 64 | tr -d '\0')" == "$REV" ]] || { log "$DGXW.partial: header revision is not $REV"; ok=0; }
+      size_ok "$PK/$DGXW.partial" "$DGXW" || { log "$DGXW.partial is $(fsize "$PK/$DGXW.partial") bytes, want $(msize packed "$DGXW") (- = not pinned: any non-empty file)"; ok=0; }
+      (( ok )) && mv "$PK/$DGXW.partial" "$PK/$DGXW"
+    fi
+    if (( ok )) && record_sha "$DGXW"; then finish pack done; mark pack "sha256 $(awk -v f="$DGXW" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
+    else finish pack failed; exit 5; fi
+  else finish pack failed; exit 5; fi
+fi
+
+# --- weights.env -------------------------------------------------------------------------------------------------
+if (( DRY )); then log "would write $OUT/weights.env"
+elif [[ "$CHECKPOINT" == fp4local ]]; then
+  cat > "$OUT/weights.env" <<EOF
+# Written by tools/prepare-weights.sh $(date -Iseconds). Source it before tools/serve-engine.sh.
+MODEL_HOST=$DEC_REPO
+MODEL_REV=$REV
+PACKED=$PK/$DGXW
+DGX_PLE_ROWS=/packed/$ROWS
+EOF
+  log "wrote $OUT/weights.env"
+else
+  # The server reads the PLE rows from the checkpoint's shards under MODEL_HOST. DGX_PLE_ROWS is written empty so
+  # that sourcing this file clears a value an fp4local weights.env left in the shell (empty = unset to the server).
+  cat > "$OUT/weights.env" <<EOF
+# Written by tools/prepare-weights.sh --checkpoint $CHECKPOINT $(date -Iseconds). Source it before tools/serve-engine.sh.
+MODEL_HOST=$(dirname "$(dirname "$HUB")")
+MODEL_REV=$REV
+PACKED=$PK/$DGXW
+DGX_PLE_ROWS=
+EOF
+  log "wrote $OUT/weights.env"
+fi
+log "prepare-weights: finished"

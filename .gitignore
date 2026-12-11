@@ -1,0 +1,5 @@
+target/
+__pycache__/
+*.pyc
+# Test fixtures are generated locally from your own checkpoint (crates/TEST-FIXTURES.md); never commit them.
+crates/*/tests/data/

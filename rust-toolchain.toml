@@ -1,0 +1,5 @@
+# The Rust toolchain dgxer v1 was built and verified with. rustup installs it on the first cargo call if it is
+# missing. The build needs nothing beyond the minimal profile (no clippy or rustfmt).
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"

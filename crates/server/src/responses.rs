@@ -1,0 +1,914 @@
+//! OpenAI Responses API: `POST /v1/responses` (with `stream: true` as SSE),
+//! stateless, beside the chat API in [`crate::api`] and the Anthropic API in
+//! [`crate::anthropic`].
+//!
+//! A request is translated into the OpenAI chat form and goes through the
+//! same path as `/v1/chat/completions` ([`crate::api::submit_chat`]: template,
+//! sampling, tool-call grammar, engine, [`crate::parser::StreamParser`]); the
+//! parsed output is translated back into output items. The translation:
+//!
+//! * `instructions` becomes the system message. `input` is a string (one user
+//!   message) or a list of items:
+//!   - `message` items (an item with a `role` and no `type` is one). `user`
+//!     content becomes a user message. `system` and `developer` content
+//!     before any turn joins the system message; a later one becomes a user
+//!     message in place, because the chat template takes a system message
+//!     only first. `assistant` content becomes assistant text. Text parts are
+//!     `input_text`, `output_text` (and `text`); an `input_image`,
+//!     `input_file` or `input_audio` part is replaced by the note
+//!     [`crate::api::omitted`] writes, as on the chat and Anthropic routes,
+//!     because the model is served text-only. Parts are joined by a blank
+//!     line. With image input on (`--vision`, [`crate::vision`]), an
+//!     `input_image` in a user message or a function call output whose
+//!     `image_url` is a `data:` URI is kept as an image instead (a remote URL
+//!     or a `file_id` is a 400), and the request is answered 501 until the
+//!     vision tower is built.
+//!   - `function_call` items (`call_id`, `name`, `arguments`) become tool
+//!     calls of the assistant turn; `function_call_output` items become
+//!     `tool` messages.
+//!   - `reasoning` items become the assistant turn's `reasoning_content`
+//!     (their `content` text, else their `summary` text), which the template
+//!     renders inside `<think>`.
+//!
+//!   Consecutive reasoning, assistant message and function-call items form
+//!   one assistant turn. The input must not end with an assistant turn
+//!   (prefill is not supported).
+//! * `tools` of type `function` (the flat Responses shape: `name`,
+//!   `description`, `parameters`) become chat function tools; `strict` is
+//!   accepted and not enforced (a forced `tool_choice` is). Any other tool
+//!   type is rejected. `tool_choice` `auto`, `none`, `required` and
+//!   `{"type": "function", "name": ...}` map to their chat forms.
+//!   `parallel_tool_calls` passes through to the chat body.
+//! * `reasoning.effort` maps through [`crate::api::template_effort`], as the
+//!   chat `reasoning_effort` does: an effort turns thinking on, `none` turns
+//!   it off, and without one the server default applies.
+//!   `reasoning.summary` is ignored.
+//! * `text.format` `json_schema` and `json_object` become the chat
+//!   `response_format`; `text` is the default.
+//! * `max_output_tokens` becomes `max_tokens`, cut to the room left in the
+//!   context; `temperature` and `top_p` pass through. `metadata` is echoed.
+//!   `user`, `truncation`, `service_tier`, `prompt_cache_key`,
+//!   `stream_options` and other fields are ignored.
+//!
+//! Differences from OpenAI's hosted API:
+//!
+//! * Nothing is stored. `previous_response_id`, `conversation`, `prompt`
+//!   (a stored prompt template), `item_reference` input items, `store: true`
+//!   and `background: true` are rejected with HTTP 400; `store` is echoed as
+//!   false. A request that omits `store` is served.
+//! * `include` accepts only `reasoning.encrypted_content`. The server has no
+//!   key, so a reasoning item's `encrypted_content` is the reasoning text in
+//!   plain form behind the prefix [`PLAIN_REASONING_PREFIX`]; sent back, it
+//!   restores the reasoning when the item has no `content` or `summary` text.
+//!   Content with any other prefix (another server's ciphertext) is ignored.
+//! * Reasoning comes back as the model's own text, not a summary: a
+//!   `reasoning` item with `summary: []` and `content: [{"type":
+//!   "reasoning_text", ...}]`, streamed as `response.reasoning_text.delta`
+//!   and `.done` (the event shape for open-weight models), never as
+//!   `response.reasoning_summary_text.*`.
+//! * Tool calls are parsed when they close, so a streamed call arrives whole:
+//!   `response.output_item.added`, one `response.function_call_arguments.delta`
+//!   with all the arguments, `.done`, `response.output_item.done`.
+//! * `usage.input_tokens_details.cached_tokens` is the prefix/turn cache hit length. `reasoning_tokens`
+//!   counts the generated tokens before `</think>`.
+//! * Errors use the chat route's envelope `{"error": {"message", "type",
+//!   "param", "code"}}`. An engine error during a stream ends it with
+//!   `response.failed` (status `failed`, `error.code` `server_error`).
+//! * Hosted tools (web search, file search, computer use, MCP, custom
+//!   grammar tools) and the `output_text` convenience field are absent.
+//!
+//! Stream events, each an SSE frame whose `event:` name equals the data's
+//! `type`, with a `sequence_number` counting from 0: `response.created`,
+//! `response.in_progress`; per item `response.output_item.added`, then for a
+//! reasoning or message item `response.content_part.added`, its deltas
+//! (`response.reasoning_text.delta` or `response.output_text.delta`), its
+//! `.done`, `response.content_part.done`, and for a function call the
+//! arguments events above; then `response.output_item.done`; last
+//! `response.completed` or `response.incomplete` (with usage), or
+//! `response.failed`. SSE comments keep an idle connection open.
+//!
+//! The output holds, in order: a reasoning item (when the model reasoned), a
+//! message item (when it wrote text, or when it produced neither text nor a
+//! call), and a function-call item per call. The response is `incomplete`
+//! with `incomplete_details.reason` `max_output_tokens` when the length limit
+//! ended generation. Any `model` is served by the loaded model and echoed.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use crate::api::{ApiError, AppState, ChatPrep, ChatRun, Outcome, REASONING_EFFORTS, ToolChoice, drive, now, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
+use crate::engine::FinishReason;
+use crate::parser::{Delta, ParsedCall, StreamParser};
+use crate::vision::{self, ContentPiece};
+
+// The request body limit is router-wide: api::ServerConfig::max_body_bytes (default 64 MiB, DGX_MAX_BODY_BYTES).
+
+/// Prefix of the `encrypted_content` this server writes: the reasoning text
+/// follows in plain form (the server has no key to encrypt with).
+pub const PLAIN_REASONING_PREFIX: &str = "dgxer-plaintext:";
+
+/// The `include` values this server honours.
+const SUPPORTED_INCLUDES: [&str; 1] = ["reasoning.encrypted_content"];
+
+/// Interval of SSE comments on a stream, which keep a client's idle timer
+/// from firing during a long prefill or a long tool call (tool calls are sent
+/// whole when they close).
+/// `DGX_SSE_PING_S` seconds, default 10 ([`crate::api::sse_ping`]).
+fn keep_alive_every() -> Duration {
+    crate::api::sse_ping()
+}
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+fn bad(message: impl Into<String>, param: &str) -> ApiError {
+    ApiError::bad_param(message, param)
+}
+
+fn parse_body(body: &Bytes) -> Result<Map<String, Value>> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(o)) => Ok(o),
+        Ok(_) => Err(ApiError::bad("The request body must be a JSON object.")),
+        Err(e) => Err(ApiError::bad(format!("The request body is not valid JSON: {e}"))),
+    }
+}
+
+fn is_set(req: &Map<String, Value>, key: &str) -> bool {
+    req.get(key).is_some_and(|v| !v.is_null())
+}
+
+/// Rejects what a stateless server cannot do.
+fn reject_unsupported(req: &Map<String, Value>) -> Result<()> {
+    if is_set(req, "previous_response_id") {
+        return Err(bad("previous_response_id is not supported: this server stores no responses; send the whole conversation in `input`", "previous_response_id"));
+    }
+    if is_set(req, "conversation") {
+        return Err(bad("conversation is not supported: this server stores no conversations; send the whole conversation in `input`", "conversation"));
+    }
+    if is_set(req, "prompt") {
+        return Err(bad("prompt (a stored prompt template) is not supported: this server stores no prompts", "prompt"));
+    }
+    if req.get("store").and_then(Value::as_bool) == Some(true) {
+        return Err(bad("store=true is not supported: this server stores no responses; set store to false", "store"));
+    }
+    if req.get("background").and_then(Value::as_bool) == Some(true) {
+        return Err(bad("background=true is not supported: this server runs no background responses", "background"));
+    }
+    match req.get("include") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                match v.as_str() {
+                    Some(s) if SUPPORTED_INCLUDES.contains(&s) => {}
+                    _ => return Err(bad(format!("include: {v} is not supported; this server supports {SUPPORTED_INCLUDES:?}"), "include")),
+                }
+            }
+        }
+        Some(_) => return Err(bad("include must be a list of strings", "include")),
+    }
+    Ok(())
+}
+
+fn wants_encrypted_reasoning(req: &Map<String, Value>) -> bool {
+    req.get("include").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some("reasoning.encrypted_content")))
+}
+
+// ── request translation ──────────────────────────────────────────────────────
+
+/// The text of a content value (a string or a list of parts); `at` names it
+/// in errors. Media parts become [`omitted`] notes; `assistant` content also
+/// takes `refusal` parts and no media.
+fn parts_text(content: &Value, at: &str, assistant: bool) -> Result<String> {
+    match parts_content(content, at, assistant, false)? {
+        Value::String(s) => Ok(s),
+        v => Ok(v.to_string()), // unreachable: without vision the content is text
+    }
+}
+
+/// [`parts_text`] as a chat content value. With `images` (the server's image
+/// input), an `input_image` part is kept as a chat image part, and a content
+/// list holding one becomes a chat part list ([`vision::join_pieces`]); its
+/// `image_url` must be a `data:` URI, and a `file_id` is a 400 (no stored files).
+fn parts_content(content: &Value, at: &str, assistant: bool, images: bool) -> Result<Value> {
+    match content {
+        Value::String(s) => Ok(Value::String(s.clone())),
+        Value::Array(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for (j, p) in parts.iter().enumerate() {
+                let ty = p.get("type").and_then(Value::as_str).unwrap_or("");
+                match (ty, assistant) {
+                    ("input_text" | "output_text" | "text", _) => {
+                        let t = p.get("text").and_then(Value::as_str).ok_or_else(|| bad(format!("{at}.{j}.text: Field required"), "input"))?;
+                        out.push(ContentPiece::Text(t.to_string()));
+                    }
+                    ("refusal", true) => out.push(ContentPiece::Text(p.get("refusal").and_then(Value::as_str).unwrap_or_default().to_string())),
+                    ("input_image", false) if images => out.push(ContentPiece::Image(input_image(p, &format!("{at}.{j}"))?)),
+                    ("input_image", false) => out.push(ContentPiece::Text(omitted("image"))),
+                    ("input_file", false) => out.push(ContentPiece::Text(omitted("file"))),
+                    ("input_audio", false) => out.push(ContentPiece::Text(omitted("audio"))),
+                    (t, _) => return Err(bad(format!("{at}.{j}: unsupported content part type '{t}'"), "input")),
+                }
+            }
+            Ok(vision::join_pieces("", out))
+        }
+        _ => Err(bad(format!("{at}: must be a string or a list of content parts"), "input")),
+    }
+}
+
+/// An `input_image` part as a chat image part (vision on).
+fn input_image(p: &Value, at: &str) -> Result<Value> {
+    let url = match p.get("image_url") {
+        Some(Value::String(u)) => Some(u.as_str()),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+        _ => None,
+    };
+    match url {
+        Some(u) => {
+            vision::check_inline(u).map_err(|e| bad(format!("{at}.image_url: {e}"), "input"))?;
+            Ok(vision::image_url_part(u))
+        }
+        None if p.get("file_id").is_some_and(|f| !f.is_null()) => Err(bad(
+            format!("{at}.file_id: file_id is not supported: this server stores no files; send the image inline as image_url, a data:image/<type>;base64,<data> URI"),
+            "input",
+        )),
+        None => Err(bad(format!("{at}.image_url: Field required"), "input")),
+    }
+}
+
+/// A system or developer message: joins the system message while no turn
+/// precedes it, else becomes a user message in place (the chat template
+/// takes a system message only first).
+fn push_system(out: &mut Vec<Value>, text: String) {
+    if text.is_empty() {
+    } else if out.iter().all(|m| m["role"] == "system") {
+        match out.first_mut() {
+            Some(m) => m["content"] = json!(format!("{}\n\n{text}", m["content"].as_str().unwrap_or_default())),
+            None => out.push(json!({"role": "system", "content": text})),
+        }
+    } else {
+        out.push(json!({"role": "user", "content": text}));
+    }
+}
+
+/// The reasoning text of an input `reasoning` item: its `content` text, else
+/// its `summary` text, else this server's plain `encrypted_content`.
+fn input_reasoning(obj: &Map<String, Value>) -> Option<String> {
+    let texts = |k: &str| -> Vec<String> {
+        obj.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let mut parts = texts("content");
+    if parts.is_empty() {
+        parts = texts("summary");
+    }
+    if !parts.is_empty() {
+        return Some(parts.join("\n\n"));
+    }
+    obj.get("encrypted_content")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix(PLAIN_REASONING_PREFIX))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The assistant turn being assembled from consecutive reasoning, assistant
+/// message and function-call items.
+#[derive(Default)]
+struct AssistantTurn {
+    text: Vec<String>,
+    reasoning: Vec<String>,
+    calls: Vec<Value>,
+}
+
+impl AssistantTurn {
+    fn flush(&mut self, out: &mut Vec<Value>) {
+        if self.text.is_empty() && self.reasoning.is_empty() && self.calls.is_empty() {
+            return;
+        }
+        let mut m = json!({"role": "assistant", "content": self.text.join("\n\n")});
+        if !self.reasoning.is_empty() {
+            m["reasoning_content"] = json!(self.reasoning.join("\n\n"));
+        }
+        if !self.calls.is_empty() {
+            m["tool_calls"] = Value::Array(std::mem::take(&mut self.calls));
+        }
+        out.push(m);
+        *self = Self::default();
+    }
+}
+
+/// `instructions` and `input` as OpenAI chat messages. With `vision` (the
+/// server's image input), `input_image` parts of user messages and function
+/// call outputs become chat image parts instead of notes.
+fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    match req.get("instructions") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => push_system(&mut out, s.clone()),
+        Some(_) => return Err(bad("instructions must be a string", "instructions")),
+    }
+    let items = match req.get("input") {
+        None | Some(Value::Null) => return Err(bad("input is required", "input")),
+        Some(Value::String(s)) => {
+            out.push(json!({"role": "user", "content": s}));
+            return Ok(out);
+        }
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(bad("input must be a string or a list of items", "input")),
+    };
+    if items.is_empty() {
+        return Err(bad("input must not be empty", "input"));
+    }
+    let mut turn = AssistantTurn::default();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("input.{i}");
+        let Some(obj) = item.as_object() else {
+            return Err(bad(format!("{at}: must be an object"), "input"));
+        };
+        let ty = match obj.get("type").and_then(Value::as_str) {
+            Some(t) => t,
+            None if obj.contains_key("role") => "message",
+            None => return Err(bad(format!("{at}.type: Field required"), "input")),
+        };
+        match ty {
+            "message" => {
+                let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
+                let content = obj.get("content").unwrap_or(&Value::Null);
+                let content_at = format!("{at}.content");
+                match role {
+                    "user" => {
+                        turn.flush(&mut out);
+                        out.push(json!({"role": "user", "content": parts_content(content, &content_at, false, images)?}));
+                    }
+                    "system" | "developer" => {
+                        turn.flush(&mut out);
+                        let text = parts_text(content, &content_at, false)?;
+                        push_system(&mut out, text);
+                    }
+                    "assistant" => turn.text.push(parts_text(content, &content_at, true)?),
+                    r => return Err(bad(format!("{at}.role: must be 'user', 'assistant', 'system' or 'developer', got '{r}'"), "input")),
+                }
+            }
+            "function_call" => {
+                let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("{at}.name: Field required"), "input"))?;
+                let call_id = obj.get("call_id").and_then(Value::as_str).ok_or_else(|| bad(format!("{at}.call_id: Field required"), "input"))?;
+                let arguments = match obj.get("arguments") {
+                    None | Some(Value::Null) => "{}".to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v @ Value::Object(_)) => v.to_string(),
+                    Some(_) => return Err(bad(format!("{at}.arguments: must be a JSON string"), "input")),
+                };
+                turn.calls.push(json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}));
+            }
+            "function_call_output" => {
+                turn.flush(&mut out);
+                let call_id = obj.get("call_id").and_then(Value::as_str).ok_or_else(|| bad(format!("{at}.call_id: Field required"), "input"))?;
+                let text = match obj.get("output") {
+                    Some(v @ (Value::String(_) | Value::Array(_))) => parts_content(v, &format!("{at}.output"), false, images)?,
+                    _ => return Err(bad(format!("{at}.output: must be a string or a list of content parts"), "input")),
+                };
+                out.push(json!({"role": "tool", "tool_call_id": call_id, "content": text}));
+            }
+            "reasoning" => {
+                if let Some(r) = input_reasoning(obj) {
+                    turn.reasoning.push(r);
+                }
+            }
+            "item_reference" => return Err(bad(format!("{at}: item_reference is not supported: this server stores no items"), "input")),
+            t => return Err(bad(format!("{at}: unsupported input item type '{t}'"), "input")),
+        }
+    }
+    if !turn.text.is_empty() || !turn.calls.is_empty() {
+        return Err(bad("input: the last item must not be assistant output (assistant prefill is not supported); send a user message or a function_call_output after it", "input"));
+    }
+    // A trailing reasoning item alone is dropped.
+    Ok(out)
+}
+
+/// The function tools in chat form.
+fn chat_tools(req: &Map<String, Value>) -> Result<Vec<Value>> {
+    let tools = match req.get("tools") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(t)) => t,
+        Some(_) => return Err(bad("tools must be a list", "tools")),
+    };
+    let mut out = Vec::with_capacity(tools.len());
+    for (i, t) in tools.iter().enumerate() {
+        let ty = t.get("type").and_then(Value::as_str).unwrap_or("function");
+        if ty != "function" {
+            return Err(bad(format!("tools.{i}.type: only function tools are supported, got '{ty}'"), "tools"));
+        }
+        // The flat Responses shape; the nested chat shape is accepted too.
+        let f = match t.get("function") {
+            Some(f @ Value::Object(_)) if t.get("name").is_none() => f,
+            _ => t,
+        };
+        let name = f.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("tools.{i}.name: Field required"), "tools"))?;
+        let parameters = match f.get("parameters") {
+            None | Some(Value::Null) => json!({"type": "object", "properties": {}}),
+            Some(p @ Value::Object(_)) => p.clone(),
+            Some(_) => return Err(bad(format!("tools.{i}.parameters: must be a JSON schema object"), "tools")),
+        };
+        let mut func = json!({"name": name, "parameters": parameters});
+        if let Some(d) = f.get("description").filter(|d| !d.is_null()) {
+            func["description"] = d.clone();
+        }
+        out.push(json!({"type": "function", "function": func}));
+    }
+    Ok(out)
+}
+
+/// `tool_choice` in chat form.
+fn chat_tool_choice(tc: &Value) -> Result<Option<Value>> {
+    match tc {
+        Value::Null => Ok(None),
+        Value::String(s) if matches!(s.as_str(), "auto" | "none" | "required") => Ok(Some(json!(s))),
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => {
+            let name = o
+                .get("name")
+                .or_else(|| o.get("function").and_then(|f| f.get("name")))
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("tool_choice.name: Field required", "tool_choice"))?;
+            Ok(Some(json!({"type": "function", "function": {"name": name}})))
+        }
+        _ => Err(bad(format!("tool_choice must be \"auto\", \"none\", \"required\" or {{\"type\": \"function\", \"name\": ...}}, got {tc}"), "tool_choice")),
+    }
+}
+
+/// The Responses request as an OpenAI chat request body for
+/// [`crate::api::render_chat`] / [`crate::api::submit_chat`].
+fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value> {
+    let mut body = Map::new();
+    body.insert("messages".into(), Value::Array(chat_messages(req, images)?));
+    let tools = chat_tools(req)?;
+    if !tools.is_empty() {
+        body.insert("tools".into(), Value::Array(tools));
+    }
+    if let Some(tc) = req.get("tool_choice")
+        && let Some(c) = chat_tool_choice(tc)? {
+            body.insert("tool_choice".into(), c);
+        }
+    if let Some(p) = req.get("parallel_tool_calls").filter(|v| !v.is_null()) {
+        body.insert("parallel_tool_calls".into(), p.clone());
+    }
+
+    let format = req.get("text").and_then(|t| t.get("format")).filter(|f| !f.is_null());
+    if let Some(f) = format {
+        match f.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {}
+            "json_object" => {
+                body.insert("response_format".into(), json!({"type": "json_object"}));
+            }
+            "json_schema" => {
+                let schema = f.get("schema").filter(|s| s.is_object()).ok_or_else(|| bad("text.format.schema: Field required", "text.format"))?;
+                let name = f.get("name").and_then(Value::as_str).unwrap_or("output");
+                body.insert("response_format".into(), json!({"type": "json_schema", "json_schema": {"name": name, "schema": schema}}));
+            }
+            t => return Err(bad(format!("text.format.type must be text, json_object or json_schema, got '{t}'"), "text.format")),
+        }
+    }
+
+    let effort = match req.get("reasoning") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(r)) => match r.get("effort") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(e)) if template_effort(e).is_some() => Some(e.clone()),
+            Some(e) => return Err(bad(format!("reasoning.effort must be one of {REASONING_EFFORTS:?}, got {e}"), "reasoning.effort")),
+        },
+        Some(_) => return Err(bad("reasoning must be an object", "reasoning")),
+    };
+    if let Some(e) = effort {
+        body.insert("reasoning_effort".into(), json!(e));
+    }
+
+    match req.get("max_output_tokens") {
+        None | Some(Value::Null) => {}
+        Some(v) if v.as_u64().is_some_and(|n| n >= 1) => {
+            body.insert("max_tokens".into(), v.clone());
+        }
+        Some(v) => return Err(bad(format!("max_output_tokens must be an integer of at least 1, got {v}"), "max_output_tokens")),
+    }
+    for k in ["temperature", "top_p"] {
+        if let Some(v) = req.get(k).filter(|v| !v.is_null()) {
+            body.insert(k.into(), v.clone());
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+// ── response translation ─────────────────────────────────────────────────────
+
+/// Drops leading whitespace of an item's text across stream pieces (the
+/// model writes "\n\n" after `</think>`).
+#[derive(Default)]
+struct LeadTrim {
+    started: bool,
+}
+
+impl LeadTrim {
+    fn apply(&mut self, s: &str) -> Option<String> {
+        let s = if self.started { s } else { s.trim_start() };
+        if s.is_empty() {
+            return None;
+        }
+        self.started = true;
+        Some(s.to_string())
+    }
+}
+
+/// Whether tool calls in the output are returned: not with tool_choice
+/// none, and not when the request defines no tools.
+fn emits_calls(prep: &ChatPrep) -> bool {
+    !matches!(prep.tool_choice, ToolChoice::None) && !prep.tools.is_empty()
+}
+
+fn item_id(prefix: &str) -> String {
+    format!("{prefix}_{}", random_hex())
+}
+
+fn reasoning_item(id: &str, text: &str, status: &str, encrypted: bool) -> Value {
+    let mut v = json!({"type": "reasoning", "id": id, "summary": [], "content": [{"type": "reasoning_text", "text": text}], "status": status});
+    if encrypted {
+        v["encrypted_content"] = json!(format!("{PLAIN_REASONING_PREFIX}{text}"));
+    }
+    v
+}
+
+fn message_item(id: &str, text: &str, status: &str) -> Value {
+    json!({"type": "message", "id": id, "status": status, "role": "assistant",
+           "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+fn call_item(id: &str, call_id: &str, c: &ParsedCall, status: &str) -> Value {
+    json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": c.arguments, "status": status})
+}
+
+/// The response status, `incomplete_details`, and the status of the last
+/// output item.
+fn final_status(out: &Outcome) -> (&'static str, Value, &'static str) {
+    match out.finish {
+        FinishReason::Length => ("incomplete", json!({"reason": "max_output_tokens"}), "incomplete"),
+        _ => ("completed", Value::Null, "completed"),
+    }
+}
+
+/// Generated tokens before `</think>` (all of them when thinking never
+/// closed); 0 with thinking off.
+fn reasoning_tokens(st: &AppState, thinking: bool, out: &Outcome) -> usize {
+    if !thinking {
+        return 0;
+    }
+    match st.tok.token_to_id("</think>") {
+        Some(end) => out.token_ids.iter().position(|&t| t == end).unwrap_or(out.token_ids.len()),
+        None => 0,
+    }
+}
+
+fn usage(prompt_len: usize, cached: usize, output: usize, reasoning: usize) -> Value {
+    json!({"input_tokens": prompt_len, "input_tokens_details": {"cached_tokens": cached},
+           "output_tokens": output, "output_tokens_details": {"reasoning_tokens": reasoning},
+           "total_tokens": prompt_len + output})
+}
+
+/// The response object's fields that do not depend on the output, in the
+/// hosted API's order; [`response_obj`] fills in the rest.
+fn response_base(req: &Map<String, Value>, id: &str, model: &str) -> Map<String, Value> {
+    let get = |k: &str| req.get(k).cloned().unwrap_or(Value::Null);
+    let or_default = |k: &str, d: Value| req.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d);
+    let reasoning = req.get("reasoning").filter(|r| r.is_object());
+    let field = |k: &str| reasoning.and_then(|r| r.get(k)).cloned().unwrap_or(Value::Null);
+    let fields: Vec<(&str, Value)> = vec![
+        ("id", json!(id)),
+        ("object", json!("response")),
+        ("created_at", json!(now())),
+        ("status", json!("in_progress")),
+        ("background", json!(false)),
+        ("error", Value::Null),
+        ("incomplete_details", Value::Null),
+        ("instructions", get("instructions")),
+        ("max_output_tokens", get("max_output_tokens")),
+        ("model", json!(model)),
+        ("output", json!([])),
+        ("parallel_tool_calls", or_default("parallel_tool_calls", json!(true))),
+        ("previous_response_id", Value::Null),
+        ("reasoning", json!({"effort": field("effort"), "summary": field("summary")})),
+        ("store", json!(false)),
+        ("temperature", get("temperature")),
+        ("text", or_default("text", json!({"format": {"type": "text"}}))),
+        ("tool_choice", or_default("tool_choice", json!("auto"))),
+        ("tools", or_default("tools", json!([]))),
+        ("top_p", get("top_p")),
+        ("truncation", or_default("truncation", json!("disabled"))),
+        ("usage", Value::Null),
+        ("metadata", or_default("metadata", json!({}))),
+    ];
+    fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+fn response_obj(base: &Map<String, Value>, status: &str, output: Vec<Value>, usage: Value, incomplete: Value, error: Value) -> Value {
+    let mut r = base.clone();
+    r.insert("status".into(), json!(status));
+    r.insert("error".into(), error);
+    r.insert("incomplete_details".into(), incomplete);
+    r.insert("output".into(), Value::Array(output));
+    r.insert("usage".into(), usage);
+    Value::Object(r)
+}
+
+// ── /v1/responses ────────────────────────────────────────────────────────────
+
+pub async fn create(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    match create_inner(st, body).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
+    st.requests_total.fetch_add(1, Ordering::Relaxed);
+    let req = parse_body(&body)?;
+    reject_unsupported(&req)?;
+    let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let encrypted = wants_encrypted_reasoning(&req);
+    let cbody = chat_body(&req, st.cfg.vision.enabled)?;
+    let prep = render_chat(&st, &cbody)?;
+    if prep.prompt.len() >= st.cfg.max_model_len {
+        return Err(bad(
+            format!("This model's maximum context length is {} tokens. However, your request has {} input tokens.", st.cfg.max_model_len, prep.prompt.len()),
+            "input",
+        ));
+    }
+    let ChatRun { prep, handle, stops, opt, .. } = submit_chat(&st, &cbody, prep, true)?;
+    let prompt_len = prep.prompt.len();
+    let thinking = prep.thinking;
+    let emit_calls = emits_calls(&prep);
+    let base = response_base(&req, &item_id("resp"), &model);
+
+    if !stream {
+        let mut sp = StreamParser::new(opt);
+        let out = drive(&st, handle, stops, |p| {
+            match p.id {
+                Some(i) => sp.push(&st.qwen3, &st.tok, i, &p.text),
+                None => sp.push_text(&st.qwen3, &p.text),
+            };
+            true
+        })
+        .await;
+        if let Some(e) = out.api_error() {
+            return Err(e);
+        }
+        sp.finish(&st.qwen3, "");
+        let parsed = sp.result();
+        let (status, incomplete, last_status) = final_status(&out);
+        let reasoning = parsed.reasoning.as_deref().and_then(|r| LeadTrim::default().apply(r));
+        let text = parsed.content.as_deref().and_then(|t| LeadTrim::default().apply(t));
+        let calls: Vec<ParsedCall> = if emit_calls { parsed.tool_calls.unwrap_or_default() } else { Vec::new() };
+        let with_message = text.is_some() || calls.is_empty();
+        let mut output = Vec::new();
+        if let Some(r) = reasoning {
+            // The reasoning item is last only when an empty message follows it.
+            let s = if text.is_none() && calls.is_empty() { last_status } else { "completed" };
+            output.push(reasoning_item(&item_id("rs"), &r, s, encrypted));
+        }
+        if with_message {
+            let s = if calls.is_empty() { last_status } else { "completed" };
+            output.push(message_item(&item_id("msg"), text.as_deref().unwrap_or(""), s));
+        }
+        for c in &calls {
+            output.push(call_item(&item_id("fc"), &item_id("call"), c, "completed"));
+        }
+        let u = usage(prompt_len, out.cached_tokens, out.completion_tokens, reasoning_tokens(&st, thinking, &out));
+        return Ok(Json(response_obj(&base, status, output, u, incomplete, Value::Null)).into_response());
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
+    let mut w = ItemWriter {
+        tx,
+        seq: 0,
+        output: Vec::new(),
+        open: None,
+        think: LeadTrim::default(),
+        text: LeadTrim::default(),
+        emit_calls,
+        encrypted,
+        calls_sent: 0,
+        message_sent: false,
+    };
+    let started = response_obj(&base, "in_progress", Vec::new(), Value::Null, Value::Null, Value::Null);
+    w.send("response.created", json!({"response": started}));
+    w.send("response.in_progress", json!({"response": started}));
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let mut sp = StreamParser::new(opt);
+        let mut alive = true;
+        let watch = w.tx.clone();
+        let generation = drive(&st2, handle, stops, |p| {
+            if !alive || w.tx.is_closed() {
+                alive = false;
+                return false;
+            }
+            let d = match p.id {
+                Some(i) => sp.push(&st2.qwen3, &st2.tok, i, &p.text),
+                None => sp.push_text(&st2.qwen3, &p.text),
+            };
+            alive = w.delta(d);
+            alive
+        });
+        let Some(out) = until_closed(&watch, generation).await else { return };
+        drop(watch);
+        if !alive || w.tx.is_closed() {
+            return;
+        }
+        if let Some(e) = &out.error {
+            let failed = response_obj(&base, "failed", w.output.clone(), Value::Null, Value::Null, json!({"code": "server_error", "message": e}));
+            w.send("response.failed", json!({"response": failed}));
+            return;
+        }
+        let d = sp.finish(&st2.qwen3, "");
+        if !w.delta(d) {
+            return;
+        }
+        let (status, incomplete, last_status) = final_status(&out);
+        if !w.finish_items(last_status) {
+            return;
+        }
+        let u = usage(prompt_len, out.cached_tokens, out.completion_tokens, reasoning_tokens(&st2, thinking, &out));
+        let resp = response_obj(&base, status, w.output.clone(), u, incomplete, Value::Null);
+        let name = if status == "incomplete" { "response.incomplete" } else { "response.completed" };
+        w.send(name, json!({"response": resp}));
+    });
+    Ok(Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(keep_alive_every())).into_response())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ItemKind {
+    Reasoning,
+    Message,
+}
+
+/// The reasoning or message item a stream is writing into.
+struct OpenItem {
+    kind: ItemKind,
+    id: String,
+    index: usize,
+    text: String,
+}
+
+/// Turns parser deltas into Responses stream events: a reasoning or message
+/// item stays open while deltas of its kind arrive; a tool call is one
+/// function-call item with a single arguments delta. `output` collects the
+/// finished items for the final response object.
+struct ItemWriter {
+    tx: mpsc::UnboundedSender<std::result::Result<Event, Infallible>>,
+    seq: u64,
+    output: Vec<Value>,
+    open: Option<OpenItem>,
+    think: LeadTrim,
+    text: LeadTrim,
+    emit_calls: bool,
+    encrypted: bool,
+    calls_sent: usize,
+    message_sent: bool,
+}
+
+impl ItemWriter {
+    /// Sends one event: `type` and `sequence_number`, then `fields`.
+    fn send(&mut self, ty: &str, fields: Value) -> bool {
+        let mut m = Map::new();
+        m.insert("type".into(), json!(ty));
+        m.insert("sequence_number".into(), json!(self.seq));
+        if let Value::Object(f) = fields {
+            m.extend(f);
+        }
+        self.seq += 1;
+        self.tx.send(Ok(Event::default().event(ty).data(Value::Object(m).to_string()))).is_ok()
+    }
+
+    fn open_item(&mut self, kind: ItemKind) -> bool {
+        let index = self.output.len();
+        let (id, item, part) = match kind {
+            ItemKind::Reasoning => {
+                let id = item_id("rs");
+                let item = json!({"type": "reasoning", "id": id, "summary": [], "content": [], "status": "in_progress"});
+                (id, item, json!({"type": "reasoning_text", "text": ""}))
+            }
+            ItemKind::Message => {
+                let id = item_id("msg");
+                let item = json!({"type": "message", "id": id, "status": "in_progress", "role": "assistant", "content": []});
+                (id, item, json!({"type": "output_text", "text": "", "annotations": []}))
+            }
+        };
+        if kind == ItemKind::Message {
+            self.message_sent = true;
+        }
+        self.open = Some(OpenItem { kind, id: id.clone(), index, text: String::new() });
+        self.send("response.output_item.added", json!({"output_index": index, "item": item}))
+            && self.send("response.content_part.added", json!({"item_id": id, "output_index": index, "content_index": 0, "part": part}))
+    }
+
+    /// Closes the open item, if any, with `status`.
+    fn close(&mut self, status: &str) -> bool {
+        let Some(o) = self.open.take() else { return true };
+        let (done_name, part, item) = match o.kind {
+            ItemKind::Reasoning => (
+                "response.reasoning_text.done",
+                json!({"type": "reasoning_text", "text": o.text}),
+                reasoning_item(&o.id, &o.text, status, self.encrypted),
+            ),
+            ItemKind::Message => (
+                "response.output_text.done",
+                json!({"type": "output_text", "text": o.text, "annotations": []}),
+                message_item(&o.id, &o.text, status),
+            ),
+        };
+        let mut done = json!({"item_id": o.id, "output_index": o.index, "content_index": 0, "text": o.text});
+        if o.kind == ItemKind::Message {
+            done["logprobs"] = json!([]);
+        }
+        let ok = self.send(done_name, done)
+            && self.send("response.content_part.done", json!({"item_id": o.id, "output_index": o.index, "content_index": 0, "part": part}))
+            && self.send("response.output_item.done", json!({"output_index": o.index, "item": item}));
+        self.output.push(item);
+        ok
+    }
+
+    fn piece(&mut self, kind: ItemKind, s: String) -> bool {
+        let same = matches!(&self.open, Some(o) if o.kind == kind);
+        if !(same || self.close("completed") && self.open_item(kind)) {
+            return false;
+        }
+        let Some(o) = self.open.as_mut() else { return false };
+        o.text.push_str(&s);
+        let (id, index) = (o.id.clone(), o.index);
+        let name = match kind {
+            ItemKind::Reasoning => "response.reasoning_text.delta",
+            ItemKind::Message => "response.output_text.delta",
+        };
+        let mut data = json!({"item_id": id, "output_index": index, "content_index": 0, "delta": s});
+        if kind == ItemKind::Message {
+            data["logprobs"] = json!([]);
+        }
+        self.send(name, data)
+    }
+
+    fn call(&mut self, c: &ParsedCall) -> bool {
+        let index = self.output.len();
+        let id = item_id("fc");
+        let call_id = item_id("call");
+        let added = json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": "", "status": "in_progress"});
+        let item = call_item(&id, &call_id, c, "completed");
+        self.calls_sent += 1;
+        let ok = self.send("response.output_item.added", json!({"output_index": index, "item": added}))
+            && self.send("response.function_call_arguments.delta", json!({"item_id": id, "output_index": index, "delta": c.arguments}))
+            && self.send("response.function_call_arguments.done", json!({"item_id": id, "output_index": index, "name": c.name, "arguments": c.arguments}))
+            && self.send("response.output_item.done", json!({"output_index": index, "item": item}));
+        self.output.push(item);
+        ok
+    }
+
+    fn delta(&mut self, d: Delta) -> bool {
+        if let Some(r) = d.reasoning.as_deref().and_then(|r| self.think.apply(r))
+            && !self.piece(ItemKind::Reasoning, r) {
+                return false;
+            }
+        if let Some(c) = d.content.as_deref().and_then(|c| self.text.apply(c))
+            && !self.piece(ItemKind::Message, c) {
+                return false;
+            }
+        if !self.emit_calls || d.tool_calls.is_empty() {
+            return true;
+        }
+        if !self.close("completed") {
+            return false;
+        }
+        for c in &d.tool_calls {
+            if !self.call(c) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Ends the output: an empty message item when the model wrote neither
+    /// text nor a call (as the non-streaming response has), then closes the
+    /// open item with `status`.
+    fn finish_items(&mut self, status: &str) -> bool {
+        if !self.message_sent && self.calls_sent == 0 && !(self.close(status) && self.open_item(ItemKind::Message)) {
+            return false;
+        }
+        self.close(status)
+    }
+}

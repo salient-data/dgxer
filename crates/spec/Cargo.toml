@@ -1,0 +1,18 @@
+[package]
+name = "dgx-spec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dgx-gpu.workspace = true
+dgx-kernels.workspace = true
+dgx-loader.workspace = true
+dgx-model.workspace = true
+dgx-moe.workspace = true
+dgx-ple.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+dgx-engine = { path = "../engine" }

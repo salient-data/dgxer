@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gpu",
+    "crates/kernels",
+    "crates/model",
+    "crates/ple",
+    "crates/spec",
+    "crates/blockverify",
+    "crates/sched",
+    "crates/server",
+    "crates/parity",
+    "crates/moe",
+    "crates/loader",
+    "crates/engine",
+    "crates/serving",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+# CUDA driver API only, loaded from libcuda.so.1 at run time; bindings for CUDA 13.0.
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "cuda-13000", "dynamic-loading"] }
+safetensors = "=0.8.0"
+memmap2 = "=0.9.11"
+io-uring = "=0.7.15"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+libc = "=0.2.191"
+anyhow = "=1.0.104"
+thiserror = "=2.0.21"
+
+dgx-gpu = { path = "crates/gpu" }
+dgx-kernels = { path = "crates/kernels" }
+dgx-model = { path = "crates/model" }
+dgx-ple = { path = "crates/ple" }
+dgx-moe = { path = "crates/moe" }
+dgx-loader = { path = "crates/loader" }
+dgx-engine = { path = "crates/engine" }
+dgx-parity = { path = "crates/parity" }
+
+[profile.release]
+debug = 1

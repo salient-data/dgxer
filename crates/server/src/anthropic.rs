@@ -1,0 +1,741 @@
+//! Anthropic Messages API: `POST /v1/messages` (with `stream: true` as SSE)
+//! and `POST /v1/messages/count_tokens`, beside the OpenAI API in [`crate::api`],
+//! so that Claude Code runs against this server with `ANTHROPIC_BASE_URL`
+//! alone.
+//!
+//! A request is translated into the OpenAI chat form and goes through the
+//! same path as `/v1/chat/completions` ([`crate::api::submit_chat`]: template,
+//! sampling, tool-call grammar, engine, [`crate::parser::StreamParser`]); the
+//! parsed output is translated back into content blocks. The translation:
+//!
+//! * `system` (a string or text blocks, joined by a blank line) becomes the
+//!   system message.
+//! * User text blocks become a user message; each `tool_result` block becomes
+//!   a `tool` message (text blocks joined, `is_error` prefixed with
+//!   "Error: "). The model is served text-only: an image or document block,
+//!   in a tool result or not, is replaced by a short note saying it was
+//!   omitted, so that a conversation holding one stays usable. With image
+//!   input on (`--vision`, [`crate::vision`]), an image block with a `base64`
+//!   source (or a `url` source holding a `data:` URI) is kept as a chat image
+//!   part instead; a remote `url` source or a `file` source is a 400. Such a
+//!   request is counted by `count_tokens` and answered 501 by `/v1/messages`
+//!   until the vision tower is built.
+//! * Assistant `text` blocks become the content, `tool_use` blocks the tool
+//!   calls, and `thinking` blocks the message's `reasoning_content`, which the
+//!   chat template renders inside `<think>` as it does any prior reasoning;
+//!   `redacted_thinking` blocks are dropped. A signature is not checked.
+//! * `tools` (`name`, `description`, `input_schema`) become function tools;
+//!   server tools (a `type` and no `input_schema`) are left out. `tool_choice`
+//!   auto, any, tool and none map to auto, required, the named function and
+//!   none; a choice that names a left-out server tool, or `any` when every
+//!   tool was left out, becomes auto.
+//! * `thinking` enabled or adaptive turns the template's `enable_thinking`
+//!   on, disabled turns it off, and without it the server default applies.
+//!   `output_config.effort` (or a top-level `effort`) maps through
+//!   [`crate::api::template_effort`], as the OpenAI `reasoning_effort` does;
+//!   `none` turns thinking off. An effort does not turn thinking on here.
+//! * `output_config.format` (or the beta top-level `output_format`) of type
+//!   `json_schema` constrains the reply to the schema with the same grammar
+//!   as the OpenAI `response_format` `json_schema`.
+//! * `max_tokens` is required and is cut to the room left in the context.
+//!   `stop_sequences`, `temperature`, `top_p` and `top_k` pass through;
+//!   `tool_choice.disable_parallel_tool_use` allows at most one tool call (as
+//!   the OpenAI `parallel_tool_calls: false`);
+//!   `metadata`, `cache_control`, `service_tier` and other fields are ignored.
+//! * A prompt that fills the context is rejected as "prompt is too long: N
+//!   tokens > M maximum", the wording Claude Code recognises.
+//!
+//! `count_tokens` takes the same request without `max_tokens` and also
+//! accepts a final assistant message, which `/v1/messages` rejects
+//! (assistant prefill is not supported).
+//!
+//! Any `model` is served by the loaded model and echoed back. The
+//! `anthropic-version` and `anthropic-beta` headers and the `?beta=true`
+//! query are ignored; `x-api-key` is checked only when the server has an API
+//! key ([`crate::auth`]). `usage.cache_read_input_tokens` is the prompt tokens
+//! the engine's prefix cache served, and `input_tokens` the rest; the
+//! `message_start` event, sent before admission, counts the whole prompt as
+//! `input_tokens`, and `message_delta` carries the split. Reasoning comes back as a `thinking` block
+//! whose `signature` is the placeholder [`THINKING_SIGNATURE`]. Errors use
+//! the Anthropic envelope `{"type": "error", "error": {"type", "message"}}`.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{StatusCode, Uri};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use crate::api::{ApiError, AppState, ChatPrep, ChatRun, Outcome, REASONING_EFFORTS, ToolChoice, drive, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
+use crate::engine::FinishReason;
+use crate::parser::{Delta, ParsedCall};
+use crate::vision::{self, ContentPiece};
+
+/// The `signature` of every thinking block this server returns. Clients send
+/// thinking blocks back with it; the server does not check it.
+pub const THINKING_SIGNATURE: &str = "dgxer-unsigned-thinking";
+
+/// Interval of `ping` events on a stream, which keep a client's idle timer
+/// from firing during a long prefill or a long tool call (tool calls are sent
+/// whole when generation ends).
+/// `DGX_SSE_PING_S` seconds, default 10 ([`crate::api::sse_ping`]).
+fn ping_every() -> Duration {
+    crate::api::sse_ping()
+}
+
+// The request body limit is router-wide: api::ServerConfig::max_body_bytes (default 64 MiB, DGX_MAX_BODY_BYTES).
+
+// ── errors ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+pub struct AnthropicError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+}
+
+impl AnthropicError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self { status: StatusCode::BAD_REQUEST, kind: "invalid_request_error", message: message.into() }
+    }
+    fn body(&self) -> Value {
+        json!({"type": "error", "error": {"type": self.kind, "message": self.message}})
+    }
+}
+
+impl From<ApiError> for AnthropicError {
+    fn from(e: ApiError) -> Self {
+        let kind = match e.status {
+            StatusCode::BAD_REQUEST => "invalid_request_error",
+            StatusCode::NOT_FOUND => "not_found_error",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+            StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+            _ => "api_error",
+        };
+        let message = match e.param {
+            Some(p) if !e.message.contains(&p) => format!("{p}: {}", e.message),
+            _ => e.message,
+        };
+        Self { status: e.status, kind, message }
+    }
+}
+
+impl IntoResponse for AnthropicError {
+    fn into_response(self) -> Response {
+        crate::api::with_retry_after(self.status, (self.status, Json(self.body())).into_response())
+    }
+}
+
+type Result<T> = std::result::Result<T, AnthropicError>;
+
+/// Unmatched routes: the Anthropic `not_found_error` envelope under
+/// `/v1/messages`, a bare 404 elsewhere (axum's default).
+pub async fn fallback(uri: Uri) -> Response {
+    if uri.path().starts_with("/v1/messages") {
+        AnthropicError { status: StatusCode::NOT_FOUND, kind: "not_found_error", message: format!("Not found: {}", uri.path()) }.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+fn parse_body(body: &Bytes) -> Result<Map<String, Value>> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(o)) => Ok(o),
+        Ok(_) => Err(AnthropicError::invalid("The request body must be a JSON object.")),
+        Err(e) => Err(AnthropicError::invalid(format!("The request body is not valid JSON: {e}"))),
+    }
+}
+
+// ── request translation ──────────────────────────────────────────────────────
+
+fn block_type(b: &Value) -> &str {
+    b.get("type").and_then(Value::as_str).unwrap_or("")
+}
+
+fn text_of(b: &Value, at: &str) -> Result<String> {
+    b.get("text").and_then(Value::as_str).map(str::to_string).ok_or_else(|| AnthropicError::invalid(format!("{at}.text: Field required")))
+}
+
+fn system_text(sys: &Value) -> Result<String> {
+    match sys {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(blocks) => {
+            let mut parts = Vec::new();
+            for (j, b) in blocks.iter().enumerate() {
+                match block_type(b) {
+                    "text" => parts.push(text_of(b, &format!("system.{j}"))?),
+                    t => return Err(AnthropicError::invalid(format!("system.{j}: only text blocks are supported in system, got '{t}'"))),
+                }
+            }
+            Ok(parts.join("\n\n"))
+        }
+        _ => Err(AnthropicError::invalid("system: must be a string or a list of text blocks")),
+    }
+}
+
+/// An `image` block as a chat `image_url` part (vision on): a `base64` source
+/// becomes a `data:` URI, a `url` source must already be one (remote image
+/// URLs are not fetched), a `file` source is rejected (no stored files).
+fn image_part(b: &Value, at: &str) -> Result<Value> {
+    let invalid = AnthropicError::invalid;
+    let src = b.get("source").filter(|s| s.is_object()).ok_or_else(|| invalid(format!("{at}.source: Field required")))?;
+    let field = |k: &str| src.get(k).and_then(Value::as_str).ok_or_else(|| invalid(format!("{at}.source.{k}: Field required")));
+    let url = match block_type(src) {
+        "base64" => format!("data:{};base64,{}", field("media_type")?, field("data")?),
+        "url" => {
+            let u = field("url")?;
+            vision::check_inline(u).map_err(|e| invalid(format!("{at}.source.url: {e}")))?;
+            u.to_string()
+        }
+        "file" => return Err(invalid(format!("{at}.source: file sources are not supported: this server stores no files; send the image as a base64 source"))),
+        t => return Err(invalid(format!("{at}.source.type: must be base64 or url, got '{t}'"))),
+    };
+    Ok(vision::image_url_part(&url))
+}
+
+/// A block that is not text, as a content piece: with `images` an image block
+/// becomes an image part ([`image_part`]); anything else (and every image with
+/// vision off) becomes its [`omitted`] note.
+fn media_piece(b: &Value, at: &str, images: bool) -> Result<ContentPiece> {
+    match block_type(b) {
+        "image" if images => Ok(ContentPiece::Image(image_part(b, at)?)),
+        t => Ok(ContentPiece::Text(omitted(t))),
+    }
+}
+
+/// A `tool_result` block's content: its blocks joined by a blank line (a
+/// string; a part list when an image is kept, see [`vision::join_pieces`]),
+/// prefixed with "Error: " when `is_error`.
+fn tool_result_content(b: &Value, at: &str, images: bool) -> Result<Value> {
+    let prefix = if b.get("is_error").and_then(Value::as_bool) == Some(true) { "Error: " } else { "" };
+    let pieces = match b.get("content") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![ContentPiece::Text(s.clone())],
+        Some(Value::Array(items)) => {
+            let mut pieces = Vec::new();
+            for (k, it) in items.iter().enumerate() {
+                let at = format!("{at}.content.{k}");
+                pieces.push(match block_type(it) {
+                    "text" => ContentPiece::Text(text_of(it, &at)?),
+                    _ => media_piece(it, &at, images)?,
+                });
+            }
+            pieces
+        }
+        Some(_) => return Err(AnthropicError::invalid(format!("{at}.content: must be a string or a list of blocks"))),
+    };
+    Ok(vision::join_pieces(prefix, pieces))
+}
+
+/// The Anthropic `messages` (and `system`) as OpenAI chat messages. With
+/// `generation` (not for token counting), a final assistant message is
+/// rejected. With `images` (the server's image input), image blocks in user
+/// messages and tool results become chat image parts instead of notes.
+fn chat_messages(req: &Map<String, Value>, generation: bool, images: bool) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    if let Some(sys) = req.get("system") {
+        let text = system_text(sys)?;
+        if !text.is_empty() {
+            out.push(json!({"role": "system", "content": text}));
+        }
+    }
+    let messages = req.get("messages").and_then(Value::as_array).ok_or_else(|| AnthropicError::invalid("messages: Field required"))?;
+    if messages.is_empty() {
+        return Err(AnthropicError::invalid("messages: at least one message is required"));
+    }
+    for (i, m) in messages.iter().enumerate() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let content = m.get("content").unwrap_or(&Value::Null);
+        match (role, content) {
+            ("user" | "assistant", Value::String(s)) => out.push(json!({"role": role, "content": s})),
+            ("user", Value::Array(blocks)) => user_blocks(blocks, i, &mut out, images)?,
+            ("assistant", Value::Array(blocks)) => out.push(assistant_blocks(blocks, i)?),
+            ("user" | "assistant", _) => return Err(AnthropicError::invalid(format!("messages.{i}.content: must be a string or a list of blocks"))),
+            // Claude Code sends system-role messages inside `messages`. The chat template takes a system message only
+            // first, so one before any turn joins the system prompt and a later one becomes a user turn in place.
+            ("system", c) => {
+                let text = system_text(c).map_err(|e| AnthropicError::invalid(format!("messages.{i}.{}", e.message)))?;
+                if text.is_empty() {
+                } else if out.iter().all(|m| m["role"] == "system") {
+                    match out.first_mut() {
+                        Some(m) => m["content"] = json!(format!("{}\n\n{text}", m["content"].as_str().unwrap_or_default())),
+                        None => out.push(json!({"role": "system", "content": text})),
+                    }
+                } else {
+                    out.push(json!({"role": "user", "content": text}));
+                }
+            }
+            _ => return Err(AnthropicError::invalid(format!("messages.{i}.role: must be 'user', 'assistant' or 'system', got '{role}'"))),
+        }
+    }
+    if generation && messages.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
+        return Err(AnthropicError::invalid("messages: the last message must be a user message (assistant prefill is not supported)"));
+    }
+    Ok(out)
+}
+
+fn user_blocks(blocks: &[Value], i: usize, out: &mut Vec<Value>, images: bool) -> Result<()> {
+    let mut text: Vec<ContentPiece> = Vec::new();
+    let flush = |text: &mut Vec<ContentPiece>, out: &mut Vec<Value>| {
+        if !text.is_empty() {
+            out.push(json!({"role": "user", "content": vision::join_pieces("", std::mem::take(text))}));
+        }
+    };
+    for (j, b) in blocks.iter().enumerate() {
+        let at = format!("messages.{i}.content.{j}");
+        match block_type(b) {
+            "text" => text.push(ContentPiece::Text(text_of(b, &at)?)),
+            "tool_result" => {
+                flush(&mut text, out);
+                let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
+                out.push(json!({"role": "tool", "tool_call_id": id, "content": tool_result_content(b, &at, images)?}));
+            }
+            "thinking" | "redacted_thinking" => {}
+            "image" | "document" => text.push(media_piece(b, &at, images)?),
+            t => return Err(AnthropicError::invalid(format!("{at}: unsupported content block type '{t}'"))),
+        }
+    }
+    flush(&mut text, out);
+    Ok(())
+}
+
+fn assistant_blocks(blocks: &[Value], i: usize) -> Result<Value> {
+    let mut text = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut calls = Vec::new();
+    for (j, b) in blocks.iter().enumerate() {
+        let at = format!("messages.{i}.content.{j}");
+        match block_type(b) {
+            "text" => text.push(text_of(b, &at)?),
+            "thinking" => reasoning.push(b.get("thinking").and_then(Value::as_str).unwrap_or_default().to_string()),
+            "redacted_thinking" => {}
+            "tool_use" => {
+                let name = b.get("name").and_then(Value::as_str).ok_or_else(|| AnthropicError::invalid(format!("{at}.name: Field required")))?;
+                let input = match b.get("input") {
+                    Some(Value::Object(o)) => Value::Object(o.clone()),
+                    _ => json!({}),
+                };
+                calls.push(json!({"id": b.get("id").cloned().unwrap_or(Value::Null), "type": "function",
+                                  "function": {"name": name, "arguments": input}}));
+            }
+            t => return Err(AnthropicError::invalid(format!("{at}: unsupported content block type '{t}' in an assistant message"))),
+        }
+    }
+    let mut m = json!({"role": "assistant", "content": text.join("\n\n")});
+    if !reasoning.is_empty() {
+        m["reasoning_content"] = json!(reasoning.join("\n\n"));
+    }
+    if !calls.is_empty() {
+        m["tool_calls"] = json!(calls);
+    }
+    Ok(m)
+}
+
+/// The function tools, and the names of the server tools left out.
+fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<String>)> {
+    let tools = match req.get("tools") {
+        None | Some(Value::Null) => return Ok((Vec::new(), Vec::new())),
+        Some(Value::Array(t)) => t,
+        Some(_) => return Err(AnthropicError::invalid("tools: must be a list")),
+    };
+    let mut out = Vec::new();
+    let mut dropped = Vec::new();
+    for (i, t) in tools.iter().enumerate() {
+        let name = t.get("name").and_then(Value::as_str).ok_or_else(|| AnthropicError::invalid(format!("tools.{i}.name: Field required")))?;
+        match t.get("input_schema") {
+            Some(schema @ Value::Object(_)) => {
+                let mut f = json!({"name": name, "parameters": schema});
+                if let Some(d) = t.get("description").filter(|d| !d.is_null()) {
+                    f["description"] = d.clone();
+                }
+                out.push(json!({"type": "function", "function": f}));
+            }
+            // A server tool (web search and the like): nothing this server runs.
+            _ if t.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "custom") => dropped.push(name.to_string()),
+            _ => return Err(AnthropicError::invalid(format!("tools.{i}.input_schema: Field required"))),
+        }
+    }
+    Ok((out, dropped))
+}
+
+/// `tool_choice` in OpenAI form. A choice that only left-out server tools
+/// could satisfy (`tool` naming one, `any` with no function tool left)
+/// becomes auto.
+fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[String]) -> Result<Option<Value>> {
+    if tc.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(match block_type(tc) {
+        "auto" => json!("auto"),
+        "any" if tools.is_empty() && !dropped.is_empty() => json!("auto"),
+        "any" => json!("required"),
+        "none" => json!("none"),
+        "tool" => {
+            let name = tc.get("name").and_then(Value::as_str).ok_or_else(|| AnthropicError::invalid("tool_choice.name: Field required"))?;
+            if dropped.iter().any(|d| d == name) {
+                json!("auto")
+            } else {
+                json!({"type": "function", "function": {"name": name}})
+            }
+        }
+        t => return Err(AnthropicError::invalid(format!("tool_choice.type: must be auto, any, tool or none, got '{t}'"))),
+    }))
+}
+
+/// The Anthropic request as an OpenAI chat request body for
+/// [`crate::api::submit_chat`] / [`crate::api::render_chat`]; `generation`
+/// as in [`chat_messages`].
+fn chat_body(st: &AppState, req: &Map<String, Value>, generation: bool) -> Result<Value> {
+    let mut body = Map::new();
+    body.insert("messages".into(), Value::Array(chat_messages(req, generation, st.cfg.vision.enabled)?));
+    let (tools, dropped) = chat_tools(req)?;
+    if let Some(tc) = req.get("tool_choice")
+        && let Some(c) = chat_tool_choice(tc, &tools, &dropped)? {
+            body.insert("tool_choice".into(), c);
+        }
+    // disable_parallel_tool_use: at most one tool call (OpenAI parallel_tool_calls false).
+    if req.get("tool_choice").and_then(|tc| tc.get("disable_parallel_tool_use")).and_then(Value::as_bool) == Some(true) {
+        body.insert("parallel_tool_calls".into(), json!(false));
+    }
+    // Structured output: output_config.format, or the beta output_format.
+    let format = req.get("output_config").and_then(|o| o.get("format")).filter(|f| !f.is_null()).or_else(|| req.get("output_format").filter(|f| !f.is_null()));
+    if let Some(f) = format {
+        match block_type(f) {
+            "json_schema" => {
+                let schema = f.get("schema").filter(|s| s.is_object()).ok_or_else(|| AnthropicError::invalid("output_config.format.schema: Field required"))?;
+                body.insert("response_format".into(), json!({"type": "json_schema", "json_schema": {"name": "output", "schema": schema}}));
+            }
+            t => return Err(AnthropicError::invalid(format!("output_config.format.type: only json_schema is supported, got '{t}'"))),
+        }
+    }
+    if !tools.is_empty() {
+        body.insert("tools".into(), Value::Array(tools));
+    }
+
+    let thinking = match req.get("thinking") {
+        None | Some(Value::Null) => None,
+        Some(t) => match block_type(t) {
+            "enabled" | "adaptive" => Some(true),
+            "disabled" => Some(false),
+            other => return Err(AnthropicError::invalid(format!("thinking.type: must be enabled, adaptive or disabled, got '{other}'"))),
+        },
+    };
+    let effort = req.get("output_config").and_then(|o| o.get("effort")).filter(|e| !e.is_null()).or_else(|| req.get("effort").filter(|e| !e.is_null()));
+    let effort = match effort {
+        None => None,
+        Some(Value::String(e)) if template_effort(e).is_some() => Some(e.clone()),
+        Some(e) => return Err(AnthropicError::invalid(format!("output_config.effort: must be one of {REASONING_EFFORTS:?}, got {e}"))),
+    };
+    // enable_thinking goes in chat_template_kwargs so that the effort only
+    // picks the level: here thinking follows the `thinking` field (or the
+    // server default), not the effort, except that effort none turns it off.
+    let default_thinking = st.cfg.default_template_kwargs.get("enable_thinking").and_then(Value::as_bool).unwrap_or(true);
+    let off = effort.as_deref().and_then(template_effort).is_some_and(|e| !e.thinking);
+    let enable = thinking.unwrap_or(default_thinking) && !off;
+    body.insert("chat_template_kwargs".into(), json!({"enable_thinking": enable}));
+    if let Some(e) = effort {
+        body.insert("reasoning_effort".into(), json!(e));
+    }
+
+    if let Some(s) = req.get("stop_sequences").filter(|s| !s.is_null()) {
+        body.insert("stop".into(), s.clone());
+    }
+    for k in ["max_tokens", "temperature", "top_p", "top_k"] {
+        if let Some(v) = req.get(k).filter(|v| !v.is_null()) {
+            body.insert(k.into(), v.clone());
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+// ── response translation ─────────────────────────────────────────────────────
+
+/// Drops leading whitespace of a block's text across stream pieces (the model
+/// writes "\n\n" after `</think>`).
+#[derive(Default)]
+struct LeadTrim {
+    started: bool,
+}
+
+impl LeadTrim {
+    fn apply(&mut self, s: &str) -> Option<String> {
+        let s = if self.started { s } else { s.trim_start() };
+        if s.is_empty() {
+            return None;
+        }
+        self.started = true;
+        Some(s.to_string())
+    }
+}
+
+/// Whether tool calls in the output are returned: not with tool_choice
+/// none, and not when the request defines no tools.
+fn emits_calls(prep: &ChatPrep) -> bool {
+    !matches!(prep.tool_choice, ToolChoice::None) && !prep.tools.is_empty()
+}
+
+/// A parsed call as a `tool_use` block; `input` is the arguments object.
+fn tool_use_block(c: &ParsedCall) -> Value {
+    let input = match serde_json::from_str::<Value>(&c.arguments) {
+        Ok(Value::Object(o)) => Value::Object(o),
+        _ => json!({}),
+    };
+    json!({"type": "tool_use", "id": format!("toolu_{}", random_hex()), "name": c.name, "input": input})
+}
+
+fn stop_reason(out: &Outcome, tool_use: bool) -> (&'static str, Value) {
+    match (out.finish, &out.stop_reason) {
+        (FinishReason::Length, _) => ("max_tokens", Value::Null),
+        _ if tool_use => ("tool_use", Value::Null),
+        (FinishReason::Stop, Some(Value::String(s))) => ("stop_sequence", json!(s)),
+        _ => ("end_turn", Value::Null),
+    }
+}
+
+/// Anthropic usage: `input_tokens` counts the prompt tokens the engine
+/// prefilled and `cache_read_input_tokens` those its prefix cache served, so
+/// that their sum is the prompt length (clients add them up for the context size).
+fn usage(prompt_len: usize, cached: usize, output: usize) -> Value {
+    let cached = cached.min(prompt_len);
+    json!({"input_tokens": prompt_len - cached, "output_tokens": output, "cache_creation_input_tokens": 0, "cache_read_input_tokens": cached})
+}
+
+// ── /v1/messages ─────────────────────────────────────────────────────────────
+
+pub async fn messages(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    match messages_inner(st, body).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
+    st.requests_total.fetch_add(1, Ordering::Relaxed);
+    let req = parse_body(&body)?;
+    match req.get("max_tokens") {
+        Some(v) if v.as_u64().is_some_and(|n| n >= 1) => {}
+        None | Some(Value::Null) => return Err(AnthropicError::invalid("max_tokens: Field required")),
+        Some(v) => return Err(AnthropicError::invalid(format!("max_tokens: must be an integer of at least 1, got {v}"))),
+    }
+    let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let cbody = chat_body(&st, &req, true)?;
+    let prep = render_chat(&st, &cbody)?;
+    if prep.prompt.len() >= st.cfg.max_model_len {
+        // Claude Code recognises this wording (and then compacts).
+        return Err(AnthropicError::invalid(format!("prompt is too long: {} tokens > {} maximum", prep.prompt.len(), st.cfg.max_model_len - 1)));
+    }
+    let ChatRun { prep, handle, stops, opt, .. } = submit_chat(&st, &cbody, prep, true)?;
+    let prompt_len = prep.prompt.len();
+    let id = format!("msg_{}", random_hex());
+
+    if !stream {
+        let mut sp = crate::parser::StreamParser::new(opt);
+        let out = drive(&st, handle, stops, |p| {
+            match p.id {
+                Some(i) => sp.push(&st.qwen3, &st.tok, i, &p.text),
+                None => sp.push_text(&st.qwen3, &p.text),
+            };
+            true
+        })
+        .await;
+        if let Some(e) = out.api_error() {
+            return Err(e.into());
+        }
+        sp.finish(&st.qwen3, "");
+        let parsed = sp.result();
+        let mut content = Vec::new();
+        if let Some(r) = parsed.reasoning.as_deref().and_then(|r| LeadTrim::default().apply(r)) {
+            content.push(json!({"type": "thinking", "thinking": r, "signature": THINKING_SIGNATURE}));
+        }
+        if let Some(t) = parsed.content.as_deref().and_then(|t| LeadTrim::default().apply(t)) {
+            content.push(json!({"type": "text", "text": t}));
+        }
+        let calls: Vec<Value> = if emits_calls(&prep) { parsed.tool_calls.unwrap_or_default().iter().map(tool_use_block).collect() } else { Vec::new() };
+        let (reason, seq) = stop_reason(&out, !calls.is_empty());
+        content.extend(calls);
+        let resp = json!({"id": id, "type": "message", "role": "assistant", "model": model, "content": content,
+                          "stop_reason": reason, "stop_sequence": seq, "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
+        return Ok(Json(resp).into_response());
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
+    let start = json!({"type": "message_start", "message": {"id": id, "type": "message", "role": "assistant", "model": model,
+        "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage(prompt_len, 0, 0)}});
+    let _ = tx.send(Ok(sse("message_start", &start)));
+    let _ = tx.send(Ok(sse("ping", &json!({"type": "ping"}))));
+    // Pings until the generation task ends (it drops `done`).
+    let (done, mut done_rx) = oneshot::channel::<()>();
+    let ptx = tx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut done_rx => break,
+                _ = tokio::time::sleep(ping_every()) => {
+                    if ptx.send(Ok(sse("ping", &json!({"type": "ping"})))).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let _done = done;
+        let mut w = BlockWriter { tx, next_index: 0, open: None, think: LeadTrim::default(), text: LeadTrim::default(), calls_sent: 0, emit_calls: emits_calls(&prep) };
+        let mut sp = crate::parser::StreamParser::new(opt);
+        let mut alive = true;
+        let watch = w.tx.clone();
+        let generation = drive(&st2, handle, stops, |p| {
+            if !alive || w.tx.is_closed() {
+                alive = false;
+                return false;
+            }
+            let d = match p.id {
+                Some(i) => sp.push(&st2.qwen3, &st2.tok, i, &p.text),
+                None => sp.push_text(&st2.qwen3, &p.text),
+            };
+            alive = w.delta(d);
+            alive
+        });
+        let Some(out) = until_closed(&watch, generation).await else { return };
+        drop(watch);
+        if !alive || w.tx.is_closed() {
+            return;
+        }
+        if let Some(e) = &out.error {
+            let kind = if out.unavailable { "overloaded_error" } else { "api_error" };
+            let _ = w.tx.send(Ok(sse("error", &json!({"type": "error", "error": {"type": kind, "message": e}}))));
+            return;
+        }
+        let d = sp.finish(&st2.qwen3, "");
+        if !w.delta(d) {
+            return;
+        }
+        w.close();
+        let (reason, seq) = stop_reason(&out, w.calls_sent > 0);
+        let md = json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": seq},
+                        "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
+        let _ = w.tx.send(Ok(sse("message_delta", &md)));
+        let _ = w.tx.send(Ok(sse("message_stop", &json!({"type": "message_stop"}))));
+    });
+    Ok(Sse::new(UnboundedReceiverStream::new(rx)).into_response())
+}
+
+fn sse(name: &str, data: &Value) -> Event {
+    Event::default().event(name).data(data.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Thinking,
+    Text,
+}
+
+/// Turns parser deltas into content-block events: a thinking or text block
+/// stays open while deltas of its kind arrive; a tool call is one block with
+/// a single `input_json_delta`.
+struct BlockWriter {
+    tx: mpsc::UnboundedSender<std::result::Result<Event, Infallible>>,
+    next_index: usize,
+    open: Option<(usize, BlockKind)>,
+    think: LeadTrim,
+    text: LeadTrim,
+    calls_sent: usize,
+    emit_calls: bool,
+}
+
+impl BlockWriter {
+    fn send(&self, name: &str, v: Value) -> bool {
+        self.tx.send(Ok(sse(name, &v))).is_ok()
+    }
+
+    fn close(&mut self) -> bool {
+        let Some((index, kind)) = self.open.take() else { return true };
+        let mut ok = true;
+        if kind == BlockKind::Thinking {
+            ok &= self.send("content_block_delta", json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}}));
+        }
+        ok && self.send("content_block_stop", json!({"type": "content_block_stop", "index": index}))
+    }
+
+    fn start(&mut self, block: Value) -> Option<usize> {
+        let index = self.next_index;
+        self.next_index += 1;
+        self.send("content_block_start", json!({"type": "content_block_start", "index": index, "content_block": block})).then_some(index)
+    }
+
+    fn piece(&mut self, kind: BlockKind, s: String) -> bool {
+        let index = match self.open {
+            Some((i, k)) if k == kind => i,
+            _ => {
+                if !self.close() {
+                    return false;
+                }
+                let block = match kind {
+                    BlockKind::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
+                    BlockKind::Text => json!({"type": "text", "text": ""}),
+                };
+                let Some(i) = self.start(block) else { return false };
+                self.open = Some((i, kind));
+                i
+            }
+        };
+        let delta = match kind {
+            BlockKind::Thinking => json!({"type": "thinking_delta", "thinking": s}),
+            BlockKind::Text => json!({"type": "text_delta", "text": s}),
+        };
+        self.send("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": delta}))
+    }
+
+    fn delta(&mut self, d: Delta) -> bool {
+        if let Some(r) = d.reasoning.as_deref().and_then(|r| self.think.apply(r))
+            && !self.piece(BlockKind::Thinking, r) {
+                return false;
+            }
+        if let Some(c) = d.content.as_deref().and_then(|c| self.text.apply(c))
+            && !self.piece(BlockKind::Text, c) {
+                return false;
+            }
+        if !self.emit_calls || d.tool_calls.is_empty() {
+            return true;
+        }
+        if !self.close() {
+            return false;
+        }
+        for c in &d.tool_calls {
+            let mut block = tool_use_block(c);
+            let input = std::mem::replace(&mut block["input"], json!({}));
+            let Some(index) = self.start(block) else { return false };
+            self.calls_sent += 1;
+            let ok = self.send("content_block_delta", json!({"type": "content_block_delta", "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}))
+                && self.send("content_block_stop", json!({"type": "content_block_stop", "index": index}));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ── /v1/messages/count_tokens ────────────────────────────────────────────────
+
+pub async fn count_tokens(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let run = || -> Result<Response> {
+        let req = parse_body(&body)?;
+        let prep = render_chat(&st, &chat_body(&st, &req, false)?)?;
+        Ok(Json(json!({"input_tokens": prep.prompt.len()})).into_response())
+    };
+    run().unwrap_or_else(IntoResponse::into_response)
+}

@@ -1,0 +1,13 @@
+[package]
+name = "dgx-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cudarc.workspace = true
+
+[dev-dependencies]
+dgx-gpu.workspace = true
+dgx-model.workspace = true

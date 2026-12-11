@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Starts the dgxer engine server in a Docker container named $NAME, listening on
+# $BIND_HOST:$PORT (default 127.0.0.1:8100). It reads its configuration from the
+# environment, honours DRY_RUN=1 (prints the configuration and the docker command),
+# and returns once the container runs. The server is ready when GET /health
+# answers 200; follow the boot with `docker logs -f $NAME`.
+#
+#   set -a; . "$W/weights.env"; set +a        # written by tools/prepare-weights.sh
+#   IMAGE=dgxer-engine:local ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
+#     DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
+#     API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
+#
+# Variables:
+#   IMAGE       dgxer-engine:<tag>                  (required; tools/build-engine-image.sh)
+#   ENGINE      mock | cuda                          (default mock; cuda serves the model)
+#   PACKED      packed weight file (.dgxw), ENGINE=cuda only (weights.env sets it)
+#   MOCK        echo | echo-eos                      (default echo)
+#   MOCK_DELAY_MS                                    (default 5)
+#   NAME        container name                      (default dgxer-engine)
+#   BIND_HOST   listen address                      (default 127.0.0.1)
+#   PORT                                             (default 8100)
+#   MAXLEN      max model length                    (default 262144; for ENGINE=cuda
+#               it is also the engine's context per lane)
+#   KV_TOKENS   ENGINE=cuda only: the KV page pool shared by the lanes, in tokens
+#               (default 1000000, about 12.2 GiB plus 2 GiB for the MTP layer)
+#   LANES, SNAPSHOTS  ENGINE=cuda only: concurrent sequences (default 8) and
+#               prefix-cache snapshots (default 16, about 59 MB each)
+#   MODEL_HOST  HF repo dir of the checkpoint       (default ~/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local;
+#               ENGINE=cuda requires it set explicitly, normally by sourcing the weights.env that
+#               tools/prepare-weights.sh writes, which points at the decoded copy)
+#   MODEL_REV   snapshot revision                   (default b9ce18a6887e18c089fdea8509a33e63429a3300)
+#   EXTRA_ARGS  more server arguments (space-separated), e.g. --pack-admission
+#   PASS_ENV    names of environment variables to pass into the container, e.g. the
+#               DGX_* settings above and DGX_PLE_ROWS from weights.env
+#   API_KEY_FILE  optional file holding an API key: mounted read-only into the
+#               container and passed as --api-key-file, so every route but /health
+#               requires `Authorization: Bearer <key>` or `x-api-key: <key>`.
+#               Unset: no key; use that only with BIND_HOST=127.0.0.1.
+#   DRY_RUN=1   print, do not start
+#
+# Refusals (exit 2): any engine when a container named $NAME already runs or $PORT
+# is in use. ENGINE=cuda warns when other processes already use the GPU: the
+# server takes about 100 GiB of the Spark's unified memory, so run one GPU engine
+# at a time.
+set -euo pipefail
+
+IMAGE="${IMAGE:?IMAGE is required (tools/build-engine-image.sh prints one)}"
+ENGINE="${ENGINE:-mock}"
+PACKED="${PACKED:-}"
+MOCK="${MOCK:-echo}"
+MOCK_DELAY_MS="${MOCK_DELAY_MS:-5}"
+NAME="${NAME:-dgxer-engine}"
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
+PORT="${PORT:-8100}"
+MAXLEN="${MAXLEN:-262144}"
+KV_TOKENS="${KV_TOKENS:-1000000}"
+LANES="${LANES:-8}"
+SNAPSHOTS="${SNAPSHOTS:-16}"
+# Defaults follow the README: FP4-Local at b9ce18a6, never the NVFP4 test checkpoint.
+MODEL_HOST_SET="${MODEL_HOST:+1}"
+MODEL_HOST="${MODEL_HOST:-$HOME/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local}"
+MODEL_REV="${MODEL_REV:-b9ce18a6887e18c089fdea8509a33e63429a3300}"
+if [[ "$ENGINE" == cuda && -z "$MODEL_HOST_SET" ]]; then
+  echo "ERROR: ENGINE=cuda needs MODEL_HOST: source the weights.env that tools/prepare-weights.sh wrote (see README)" >&2; exit 3
+fi
+
+[[ -f "$MODEL_HOST/snapshots/$MODEL_REV/config.json" ]] || { echo "ERROR: no checkpoint at $MODEL_HOST/snapshots/$MODEL_REV" >&2; exit 3; }
+
+ARGS=(--host "$BIND_HOST" --port "$PORT" --checkpoint "/hfrepo/snapshots/$MODEL_REV"
+      --model qwen3.8-flash-next --max-model-len "$MAXLEN")
+DOCKER=(docker run -d --name "$NAME" --restart no --network host --ipc host --ulimit memlock=-1:-1
+        -v "$MODEL_HOST:/hfrepo:ro")
+case "$ENGINE" in
+  mock)
+    ARGS+=(--engine mock --mock "$MOCK" --mock-delay-ms "$MOCK_DELAY_MS") ;;
+  cuda)
+    [[ -n "$PACKED" && -f "$PACKED" ]] || { echo "ERROR: ENGINE=cuda needs PACKED=<file.dgxw> (got '${PACKED}')" >&2; exit 3; }
+    # The GPU engine is its own binary (dgx-serve-cuda), in the same image. It reads
+    # weights and PLE rows with io_uring, which Docker's default seccomp profile
+    # blocks (io_uring_setup: EPERM): docker/seccomp-io-uring.json is that default
+    # profile plus io_uring_setup, io_uring_enter and io_uring_register.
+    SECCOMP="$(cd "$(dirname "$0")/.." && pwd)/docker/seccomp-io-uring.json"
+    DOCKER+=(--gpus all -v "$(dirname "$PACKED"):/packed:ro" --security-opt "seccomp=$SECCOMP"
+             --entrypoint /usr/local/bin/dgx-serve-cuda)
+    ARGS+=(--packed "/packed/$(basename "$PACKED")" --lanes "$LANES" --snapshots "$SNAPSHOTS" --kv-tokens "$KV_TOKENS") ;;
+  *) echo "ERROR: ENGINE must be mock or cuda, not '$ENGINE'" >&2; exit 2 ;;
+esac
+if [[ -n "${API_KEY_FILE:-}" ]]; then
+  [[ -f "$API_KEY_FILE" && -r "$API_KEY_FILE" ]] || { echo "ERROR: API_KEY_FILE '$API_KEY_FILE' is not a readable file" >&2; exit 3; }
+  # The key stays in the file: neither the command line nor this script's output shows it.
+  DOCKER+=(-v "$(cd "$(dirname "$API_KEY_FILE")" && pwd)/$(basename "$API_KEY_FILE"):/run/dgxer/api-key:ro")
+  ARGS+=(--api-key-file /run/dgxer/api-key)
+fi
+# EXTRA_ARGS: more server arguments (e.g. --pack-admission); PASS_ENV: names of
+# environment variables handed to the container (e.g. DGX_PLE_ROWS DGX_COPY).
+for v in ${PASS_ENV:-}; do DOCKER+=(-e "$v"); done
+# shellcheck disable=SC2206
+ARGS+=(${EXTRA_ARGS:-})
+DOCKER+=("$IMAGE" "${ARGS[@]}")
+
+echo "image      : $IMAGE"
+if [[ "$ENGINE" == mock ]]; then echo "engine     : mock ($MOCK, ${MOCK_DELAY_MS} ms/token)"; else echo "engine     : cuda (dgx-serve-cuda, $LANES lanes, $SNAPSHOTS snapshots), packed weights $PACKED"; fi
+echo "checkpoint : $(basename "$MODEL_HOST") @ ${MODEL_REV:0:8}"
+echo "listen     : $BIND_HOST:$PORT"
+echo "container  : $NAME"
+if [[ -n "${API_KEY_FILE:-}" ]]; then echo "api key    : required (file $API_KEY_FILE)"; else echo "api key    : none"; fi
+if [[ -n "${DRY_RUN:-}" ]]; then printf '%q ' "${DOCKER[@]}"; echo; exit 0; fi
+
+if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
+  echo "ERROR: $NAME is already running; stop it first (docker rm -f $NAME)" >&2; exit 2
+fi
+if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
+  echo "ERROR: port $PORT is in use" >&2; exit 2
+fi
+if [[ "$ENGINE" == cuda ]]; then
+  # One GPU engine at a time: two model servers do not fit in the Spark's 121 GiB of usable memory.
+  if command -v nvidia-smi >/dev/null; then
+    gpu_users="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true)"
+    if [[ -n "$gpu_users" ]]; then
+      echo "WARNING: other processes already use the GPU; the engine may run out of memory (stop them first):" >&2
+      sed 's/^/  /' <<<"$gpu_users" >&2
+    fi
+  else
+    echo "WARNING: nvidia-smi not found; cannot check for other GPU processes" >&2
+  fi
+fi
+
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+"${DOCKER[@]}" >/dev/null
+sleep 1
+docker ps --format '{{.Names}} {{.Status}}' | grep "^$NAME " || { docker logs "$NAME" 2>&1 | tail -20; exit 1; }
+echo "started; ready when http://$BIND_HOST:$PORT/health answers (docker logs -f $NAME)"

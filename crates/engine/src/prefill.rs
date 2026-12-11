@@ -1,0 +1,1167 @@
+//! Layer-major prefill of one sequence: every layer runs over all
+//! the pass's rows before the next layer starts, so each layer's weights are
+//! streamed once per pass, not once per 8-row step. A packed pass
+//! ([`Engine::prefill_begin_packed`]) holds several sequences on their own lanes:
+//! the row-wise phases run once over all rows, GDN, QSA, the PLE conv and commit
+//! and the snapshots per sequence.
+//!
+//! ```text
+//! embed (all rows)
+//! per layer:
+//!   (layer 1) PLE: one reader round for all rows (submitted at the start of
+//!             the pass), gather, ple_pf_kv (tensor cores), gate, conv, commit
+//!   hc_pre attn                       pf_hc_norm_quant, pf_hc_down, pf_quant, pf_hc_up
+//!   in-projection                     pf_quant, pf_gemm_bf16
+//!   GDN: gdn_chunk_fwd                all rows (chunked WY form)
+//!   QSA: qsa_prep, qsa_pf_score/topk/attend   all rows
+//!   out-projection                    pf_quant, pf_gemm_bf16 -> y (BF16 [M][2560])
+//!   hc_pre mlp                        pf_hc_combine_norm_quant (X += y 2 sigmoid(inj / 4)), ...
+//!   shared expert                     pf_quant, pf_gemm_swiglu, pf_quant, pf_gemm_bf16 -> shared_y (BF16)
+//!   MoE                               moe_pf_router/topk, plan, moe_pf_gu, moe_pf_dn, moe_pf_finalize
+//!                                     -> y_moe = bf16(sum_k w_k y_k + sw shared_y), BF16 [M][2560]
+//!   (y_moe's combine X += y_moe 2 sigmoid(inj_mlp / 4) runs in the next layer's
+//!    hc_attn, before layer 1's PLE, or on the last row before the final mixer;
+//!    by default pf_moe_finalize_hc does the finalize, that combine and the
+//!    next mixer's norm in one pass, so y_moe never reaches DRAM; DGX_HC_FUSE=0 splits them)
+//! final mixer + lm_head               the last row only, decode kernels
+//! ```
+//! The dense GEMMs quantise activations to FP8 per row per 128 inputs (one
+//! E4M3 scale per group, amax / 448) and read the decode path's packed FP8 weights through TMA. The
+//! routed experts run W4A4 (activations quantised to NVFP4 with the
+//! checkpoint's input_scale as the global scale), so prefill
+//! differs from the W4A16 decode experts by that rounding. The sequence state (GDN slots, conv windows, KV
+//! and indexer caches, PLE history and reader context) ends exactly as the
+//! decode path leaves it, so [`Engine::step`] continues from the new position.
+use std::collections::HashMap;
+
+use dgx_gpu::{DeviceBuffer, Function, LaunchConfig, args, sys::CUdeviceptr};
+use dgx_kernels::{dense, names, prefill as pfk};
+use dgx_model::config::LayerType;
+use dgx_moe::{MoeLayerRef, prefill as moepf};
+
+use crate::{CORE, EPS, Engine, Error, GDN_CONV, GDN_PROJ, GDN_STATE, HID, HIST, PAGE, QSA_PROJ, RING, Result, SNAP_EVERY, StepOut, XW, zeros};
+
+// The MTP layer's KV pass over a finished prefill pass.
+mod mtp;
+
+/// Rows the QSA indexer scores at a time: the score buffer is [rows][max_ctx / 4]
+/// f32 (256 KB a row at 262,144 tokens), so a long pass scores in blocks.
+const SCORE_ROWS: usize = 4096;
+
+/// The prefill top-512 selector. `DGX_PF_TOPK` unset or `rc`: the default kernel
+/// `qsa_pf_topk`; `sb`: the one-pass alternative `qsa_pf_topk_sb`, which writes the same masks;
+/// `check` (diagnostic): the default kernel's masks are used, and on every score block the alternative
+/// also runs into a scratch buffer and every row is compared on the host (it synchronizes the
+/// stream per block, so never time a run with it; totals: [`pf_topk_check_totals`]).
+/// Any other value is an error, so a typo cannot silently select either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PfTopk {
+    Rc,
+    Sb,
+    Check,
+}
+
+static CHECK_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHECK_BAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `DGX_PF_TOPK=check`: (sparse rows compared, rows whose alternative mask differed).
+pub fn pf_topk_check_totals() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (CHECK_ROWS.load(Relaxed), CHECK_BAD.load(Relaxed))
+}
+
+pub fn pf_topk_choice() -> Result<PfTopk> {
+    static CHOICE: std::sync::OnceLock<std::result::Result<PfTopk, String>> = std::sync::OnceLock::new();
+    let c = CHOICE.get_or_init(|| {
+        let c = match std::env::var("DGX_PF_TOPK").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("rc") => Ok(PfTopk::Rc),
+            Ok("sb") => Ok(PfTopk::Sb),
+            Ok("check") => Ok(PfTopk::Check),
+            Ok(v) => Err(format!("DGX_PF_TOPK={v:?}: expected unset, \"rc\", \"sb\" or \"check\"")),
+            Err(e) => Err(format!("DGX_PF_TOPK: {e}")),
+        };
+        if let Ok(k) = &c {
+            let name = match k {
+                PfTopk::Sb => "qsa_pf_topk_sb (DGX_PF_TOPK=sb)",
+                PfTopk::Check => "qsa_pf_topk (rc), qsa_pf_topk_sb compared on every row (DGX_PF_TOPK=check, diagnostic)",
+                PfTopk::Rc => "qsa_pf_topk (rc)",
+            };
+            eprintln!("dgxer: prefill top-512 selector {name}");
+        }
+        c
+    });
+    c.clone().map_err(Error::Other)
+}
+
+/// Diagnostic dump of indexer score rows and their selection masks, for sizing and
+/// testing selectors on real scores. `DGX_PF_SCORE_DUMP=<file>` appends, for every
+/// `DGX_PF_SCORE_DUMP_EVERY`-th prompt position (default 1,024) that sees more than 512 blocks,
+/// one record: b"PFSD", layer, position, vis, mask_words (u32 each), vis f32 scores, then the
+/// row's mask_words u32 mask words as the selector wrote them. Off unless set; it synchronizes
+/// the stream per score block, so never time a run with it.
+pub(crate) struct ScoreDump {
+    file: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
+    every: usize,
+}
+
+pub(crate) fn score_dump() -> Option<&'static ScoreDump> {
+    static DUMP: std::sync::OnceLock<Option<ScoreDump>> = std::sync::OnceLock::new();
+    DUMP.get_or_init(|| {
+        let path = std::env::var_os("DGX_PF_SCORE_DUMP")?;
+        let every = std::env::var("DGX_PF_SCORE_DUMP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).max(1);
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("DGX_PF_SCORE_DUMP: open");
+        eprintln!("dgxer: DGX_PF_SCORE_DUMP={} every {every} positions (diagnostic; synchronizes per score block)", std::path::Path::new(&path).display());
+        Some(ScoreDump { file: std::sync::Mutex::new(std::io::BufWriter::new(f)), every })
+    })
+    .as_ref()
+}
+
+impl Engine {
+    /// DGX_PF_TOPK=check: compares the alternative's masks (Prefill::mask_check) with the default kernel's for rows
+    /// `[0, rows)` of the score block just selected (row r at `pos0 + r`, its default mask at pass row `mrow0 + r`).
+    fn pf_topk_compare(&self, pf: &Prefill, pos0: usize, rows: usize, mrow0: usize, layer: usize) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.stream.synchronize()?;
+        let mw = pf.mask_words;
+        let mut rc = vec![0u32; rows * mw];
+        pf.mask.copy_range_to_host(mrow0 * mw, &mut rc)?;
+        let mut sb = vec![0u32; rows * mw];
+        pf.mask_check.as_ref().unwrap().copy_range_to_host(0, &mut sb)?;
+        let (mut n, mut bad, mut first) = (0u64, 0u64, None);
+        for r in 0..rows {
+            if (pos0 + r + 1) / 4 <= crate::QSA_TOPK {
+                continue;
+            }
+            n += 1;
+            if rc[r * mw..(r + 1) * mw] != sb[r * mw..(r + 1) * mw] {
+                bad += 1;
+                first.get_or_insert(pos0 + r);
+            }
+        }
+        CHECK_ROWS.fetch_add(n, Relaxed);
+        CHECK_BAD.fetch_add(bad, Relaxed);
+        if bad > 0 {
+            eprintln!("DGX_PF_TOPK=check: layer {layer} block at {pos0}: {bad} of {n} rows differ (first at position {})", first.unwrap());
+        }
+        Ok(())
+    }
+}
+
+impl ScoreDump {
+    /// Rows `[0, rows)` of the score block just selected: row r is at `pos0 + r`, its mask at pass row `mrow0 + r`.
+    fn rows_io(&self, e: &Engine, pf: &Prefill, layer: usize, pos0: usize, rows: usize, mrow0: usize) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        e.stream.synchronize()?;
+        let mut f = self.file.lock().unwrap();
+        for r in 0..rows {
+            let pos = pos0 + r;
+            let vis = (pos + 1) / 4;
+            if pos % self.every != 0 || vis <= crate::QSA_TOPK {
+                continue;
+            }
+            let mut sc = vec![0f32; vis];
+            pf.scores.copy_range_to_host(r * pf.score_stride, &mut sc)?;
+            let mut mk = vec![0u32; pf.mask_words];
+            pf.mask.copy_range_to_host((mrow0 + r) * pf.mask_words, &mut mk)?;
+            f.write_all(b"PFSD")?;
+            for v in [layer, pos, vis, pf.mask_words] {
+                f.write_all(&(v as u32).to_le_bytes())?;
+            }
+            for v in &sc {
+                f.write_all(&v.to_le_bytes())?;
+            }
+            for v in &mk {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+        f.flush()?;
+        Ok(())
+    }
+
+    fn rows(&self, e: &Engine, pf: &Prefill, layer: usize, pos0: usize, rows: usize, mrow0: usize) -> Result<()> {
+        self.rows_io(e, pf, layer, pos0, rows, mrow0).map_err(|x| Error::Other(format!("DGX_PF_SCORE_DUMP: {x}")))
+    }
+}
+
+/// Column of the raw indexer keys in a QSA projection row (qsa.cu IK_OFF).
+const QSA_IK_OFF: usize = 13824;
+
+/// Shared expert intermediate size.
+const SHARED_INTER: usize = 640;
+
+pub(crate) struct Prefill {
+    cap: usize,
+    /// Rows of the last finished pass (pf.x holds their final X), and its
+    /// sequences (snap_slot holds their snapshot slots).
+    rows: usize,
+    seqs: Vec<Seq>,
+    tokens: DeviceBuffer<i32>,
+    x: DeviceBuffer<u16>,
+    block_in: DeviceBuffer<u16>,
+    inj_attn: DeviceBuffer<u16>,
+    inj_mlp: DeviceBuffer<u16>,
+    proj: DeviceBuffer<u16>,
+    core: DeviceBuffer<u16>,
+    q: DeviceBuffer<u16>,
+    iq: DeviceBuffer<u8>,
+    scores: DeviceBuffer<f32>,
+    score_stride: usize,
+    mask: DeviceBuffer<u32>,
+    /// DGX_PF_TOPK=check: the alternative's masks for one score block, [SCORE_ROWS][mask_words].
+    mask_check: Option<DeviceBuffer<u32>>,
+    mask_words: usize,
+    /// Routed-expert buffers (up to moepf::MAX_PREFILL_ROWS rows per call).
+    moe: moepf::Prefill,
+    /// Shared expert: h [cap][640] and shared_y [cap][2560], BF16.
+    sh_h: DeviceBuffer<u16>,
+    shared_y: DeviceBuffer<u16>,
+    /// The MoE output [cap][2560] BF16, pending until the next layer's hc_attn combines it
+    /// (unfused path only).
+    y_moe: DeviceBuffer<u16>,
+    /// The MoE finalize runs fused with the next hc_pre's combine, norm and FP8
+    /// quantisation (pf_moe_finalize_hc), so y_moe never reaches DRAM; DGX_HC_FUSE=0
+    /// keeps the separate moe_pf_finalize + pf_hc_combine_norm_quant (bit-identical).
+    hc_fuse: bool,
+    k: PfKernels,
+    // Dense-path scratch: FP8 activations and scales (K up to 10240), the hc rank-320
+    // activations, row RMS, the attention block output y.
+    fq: DeviceBuffer<u8>,
+    sx: DeviceBuffer<f32>,
+    qa: DeviceBuffer<u8>,
+    sxa: DeviceBuffer<f32>,
+    act: DeviceBuffer<u16>,
+    rrms: DeviceBuffer<f32>,
+    y: DeviceBuffer<u16>,
+    /// Per dense weight: transposed scales and the TMA map (weights are fixed).
+    dense: HashMap<String, DenseW>,
+    _swt: DeviceBuffer<f32>,
+    // PLE for all rows.
+    e8: DeviceBuffer<u8>,
+    key: DeviceBuffer<u16>,
+    value: DeviceBuffer<u16>,
+    gated: DeviceBuffer<u16>,
+    normed: DeviceBuffer<u16>,
+    /// ple_conv / ple_commit inputs: row_seq [rows] (the row's sequence), then per
+    /// sequence seq_row_start, hist slot (its lane), commit rows.
+    /// Device memory, uploaded in stream order: a queued earlier pass may still read it.
+    ple_seq: DeviceBuffer<u32>,
+    /// The open pass's snapshot slot per boundary (-1 skips one), its sequences' lists
+    /// one after another.
+    snap_slot: DeviceBuffer<i32>,
+    /// The open pass's QSA sequence descriptors (int4 per sequence, row_start 0: the
+    /// launches take the sequence's rows by pointer offset), its own so that decode
+    /// steps between its layers do not race them.
+    qsa_seqs: DeviceBuffer<i32>,
+}
+
+/// One sequence of a pass: its lane, first row in the pass, rows, start
+/// position, and its snapshot boundaries (slot-list entries snap0 .. snap0 + snaps).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seq {
+    lane: usize,
+    row0: usize,
+    n: usize,
+    pos0: usize,
+    snaps: usize,
+    snap0: usize,
+}
+
+impl Seq {
+    /// The sequence's snapshot slot list.
+    fn slots(&self, pf: &Prefill) -> CUdeviceptr {
+        pf.snap_slot.device_ptr() + (self.snap0 * 4) as u64
+    }
+}
+
+struct DenseW {
+    swt: CUdeviceptr,
+    strips: usize,
+    k: usize,
+    map: dgx_gpu::sys::CUtensorMap,
+}
+
+struct PfKernels {
+    ple_kv: Function,
+    ple_kv_nv: Function,
+    quant: Function,
+    gemm: Function,
+    swiglu: Function,
+    hc_norm: Function,
+    hc_combine: Function,
+    moe_finalize_hc: Function,
+    hc_down: Function,
+    hc_up: Function,
+    gdn_chunk: Function,
+    snap_rows: Function,
+    pf_score: Function,
+    pf_topk: Function,
+    /// Dynamic shared bytes of `pf_topk`: 0 for the default selector, the alternative's otherwise.
+    pf_topk_smem: u32,
+    /// DGX_PF_TOPK=check: the alternative, run into `Prefill::mask_check` beside the default kernel.
+    pf_topk_sb_check: Option<Function>,
+    pf_attend: Function,
+    attend_rows: usize,
+    attend_smem: u32,
+    moe: moepf::PrefillKernels,
+}
+
+/// An open layer-major pass: its rows, sequences, next layer and timing.
+pub(crate) struct Pass {
+    n: usize,
+    seqs: Vec<Seq>,
+    /// Opened by [`prefill_begin_packed`](Engine::prefill_begin_packed): leaves
+    /// [`Engine::pos`] alone.
+    packed: bool,
+    next: usize,
+    prof: Option<Prof>,
+}
+
+/// Per-phase timing of a pass (DGX_PREFILL_PROFILE=1): events between phases,
+/// summed by phase name after the pass.
+pub(crate) struct Prof {
+    marks: Vec<(&'static str, dgx_gpu::Event)>,
+}
+
+impl Prof {
+    fn mark(prof: &mut Option<Prof>, eng: &Engine, phase: &'static str) -> Result<()> {
+        if let Some(p) = prof {
+            let e = dgx_gpu::Event::new(&eng.ctx)?;
+            e.record(&eng.stream)?;
+            p.marks.push((phase, e));
+        }
+        Ok(())
+    }
+
+    /// Milliseconds per phase (the time from a mark to the next is the mark's phase).
+    fn totals(&self) -> Result<Vec<(String, f64)>> {
+        let mut out: Vec<(String, f64)> = Vec::new();
+        for w in self.marks.windows(2) {
+            let ms = w[1].1.elapsed_ms_since(&w[0].1)? as f64;
+            match out.iter_mut().find(|(n, _)| n == w[0].0) {
+                Some(e) => e.1 += ms,
+                None => out.push((w[0].0.to_string(), ms)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Prefill launches go without programmatic dependent launch: an early-launched
+/// prefill kernel holds SM slots and shared memory while it waits, which
+/// starves the previous kernel's tail (8K prefill: 1.68 s without, 1.77 s with).
+fn pf_cfg_of(grid: (u32, u32, u32), block: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid, block: (block, 1, 1), shared_mem_bytes: smem, pdl: false }
+}
+
+fn ptr16(b: &DeviceBuffer<u16>, elems: usize) -> CUdeviceptr {
+    b.device_ptr() + (elems * 2) as u64
+}
+
+impl Engine {
+    /// Allocates the prefill buffers for passes of up to `cap` rows.
+    fn prefill_buffers(&mut self, cap: usize) -> Result<()> {
+        if self.pf.as_ref().is_some_and(|p| p.cap >= cap) {
+            return Ok(());
+        }
+        let ctx = &self.ctx;
+        // A packed pass holds at most one sequence per lane.
+        let lanes = self.st.lanes.max(1);
+        let ix_elem = if self.opts.ix_fp8 { 1 } else { 2 };
+        let vis_max = self.opts.max_ctx / 4 + 1;
+        let score_stride = vis_max.div_ceil(64) * 64;
+        let mask_words = vis_max.div_ceil(32);
+        let f = |n: &std::ffi::CStr| self.module.function(n);
+        let gdn_chunk = f(names::GDN_CHUNK_FWD)?;
+        gdn_chunk.set_max_dynamic_shared_mem(dgx_kernels::GDN_CHUNK_SMEM)?;
+        let pf_score = f(if self.opts.ix_fp8 { names::QSA_PF_SCORE_IX8 } else { names::QSA_PF_SCORE_IX16 })?;
+        pf_score.set_max_dynamic_shared_mem(dgx_kernels::QSA_PF_SCORE_SMEM)?;
+        let (attend, attend_rows, attend_smem) = if self.opts.kv_fp8 {
+            (names::QSA_PF_ATTEND_KV8, 8, dgx_kernels::QSA_PF_ATTEND_KV8_SMEM)
+        } else {
+            (names::QSA_PF_ATTEND_KV16, 4, dgx_kernels::QSA_PF_ATTEND_KV16_SMEM)
+        };
+        let pf_attend = f(attend)?;
+        pf_attend.set_max_dynamic_shared_mem(attend_smem)?;
+        let (pf_topk, pf_topk_smem) = match pf_topk_choice()? {
+            PfTopk::Rc | PfTopk::Check => (f(names::QSA_PF_TOPK)?, 0),
+            PfTopk::Sb => {
+                let k = f(names::QSA_PF_TOPK_SB)?;
+                k.set_max_dynamic_shared_mem(dgx_kernels::QSA_PF_TOPK_SB_SMEM)?;
+                (k, dgx_kernels::QSA_PF_TOPK_SB_SMEM)
+            }
+        };
+        let gemm_fn = |n: &std::ffi::CStr| -> Result<Function> {
+            let g = f(n)?;
+            g.set_max_dynamic_shared_mem(pfk::GEMM_SMEM_BYTES)?;
+            Ok(g)
+        };
+        let ple_kv = f(names::PLE_PF_KV)?;
+        ple_kv.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM)?;
+        let ple_kv_nv = f(names::PLE_PF_KV_NVFP4)?;
+        ple_kv_nv.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM)?;
+        let k = PfKernels {
+            ple_kv,
+            ple_kv_nv,
+            quant: f(names::PF_QUANT)?,
+            gemm: gemm_fn(names::PF_GEMM_BF16)?,
+            swiglu: gemm_fn(names::PF_GEMM_SWIGLU)?,
+            hc_norm: f(names::PF_HC_NORM_QUANT)?,
+            hc_combine: f(names::PF_HC_COMBINE_NORM_QUANT)?,
+            moe_finalize_hc: f(names::PF_MOE_FINALIZE_HC)?,
+            hc_down: gemm_fn(names::PF_HC_DOWN)?,
+            hc_up: {
+                let g = f(names::PF_HC_UP)?;
+                g.set_max_dynamic_shared_mem(pfk::UP_SMEM_BYTES)?;
+                g
+            },
+            gdn_chunk,
+            snap_rows: f(names::FWD_SNAP_ROWS)?,
+            pf_score,
+            pf_topk,
+            pf_topk_smem,
+            pf_topk_sb_check: if pf_topk_choice()? == PfTopk::Check { Some(f(names::QSA_PF_TOPK_SB)?) } else { None },
+            pf_attend,
+            attend_rows,
+            attend_smem,
+            moe: moepf::PrefillKernels::load(&self.module)?,
+        };
+        // Every dense weight the pass multiplies: (entry, strips, K, TMA box strips).
+        let mut ws: Vec<(String, usize, usize, u32)> = Vec::new();
+        for l in 0..self.layer_types.len() {
+            for mix in ["hc_attn", "hc_mlp"] {
+                ws.push((format!("L{l}.{mix}.down"), dense::HC_DOWN_STRIPS, 4 * HID, 32));
+                ws.push((format!("L{l}.{mix}.up"), 4 * pfk::HC_STRIPS_PER_STREAM, dense::HC_RANK, 8));
+            }
+            let (blk, n_in) = match self.layer_types[l] {
+                LayerType::LinearAttention => ("gdn", GDN_PROJ),
+                LayerType::FullAttention => ("qsa", QSA_PROJ),
+            };
+            ws.push((format!("L{l}.{blk}.in"), dense::strips(n_in), HID, 32));
+            ws.push((format!("L{l}.{blk}.out"), HID / 8, CORE, 32));
+            ws.push((format!("L{l}.moe.shared_gu"), 2 * SHARED_INTER / 8, HID, 16));
+            ws.push((format!("L{l}.moe.shared_down"), HID / 8, SHARED_INTER, 32));
+        }
+        // The MTP layer's prompt pass (prefill/mtp.rs): fc_embedding, fc_hidden, hc_attn, qsa.in.
+        if self.weights.ptr("mtp.fc_hidden").is_some() {
+            ws.extend(mtp::dense_weights());
+        }
+        let total: usize = ws.iter().map(|w| pfk::swt_floats(w.1, w.2)).sum();
+        let swt_buf: DeviceBuffer<f32> = zeros(ctx, total)?;
+        let scales_t = f(names::PF_SCALES_T)?;
+        let mut dense_w = HashMap::new();
+        let mut at = 0usize;
+        for (name, strips, kk, boxs) in ws {
+            let swt = swt_buf.device_ptr() + (at * 4) as u64;
+            at += pfk::swt_floats(strips, kk);
+            let (sp, si, ksb, swp, ldsw) = (self.w(&format!("{name}_scales")), strips as i32, pfk::ksb(kk) as i32, swt, pfk::ldsw(strips) as i32);
+            unsafe { self.stream.launch(&scales_t, &LaunchConfig::linear(48, 256), &mut args![sp, si, ksb, swp, ldsw])? };
+            // SAFETY: the packed weight lives as long as the engine.
+            let map = unsafe { pfk::weight_map(self.w(&name), strips, kk, boxs) }.map_err(|e| Error::Other(format!("weight map {name}: {e:?}")))?;
+            dense_w.insert(name, DenseW { swt, strips, k: kk, map });
+        }
+        self.stream.synchronize()?;
+        self.pf = None;  // free the old buffers first
+        self.pf = Some(Prefill {
+            cap,
+            rows: 0,
+            seqs: Vec::new(),
+            tokens: zeros(ctx, cap)?,
+            x: zeros(ctx, cap * XW)?,
+            block_in: zeros(ctx, cap * HID)?,
+            inj_attn: zeros(ctx, cap * 4)?,
+            inj_mlp: zeros(ctx, cap * 4)?,
+            proj: zeros(ctx, cap * GDN_PROJ)?,
+            core: zeros(ctx, cap * CORE)?,
+            q: zeros(ctx, cap * 24 * 256)?,
+            iq: zeros(ctx, cap * 4 * 128 * ix_elem)?,
+            scores: zeros(ctx, cap.min(SCORE_ROWS) * score_stride)?,
+            score_stride,
+            mask: zeros(ctx, cap * mask_words)?,
+            mask_check: if pf_topk_choice()? == PfTopk::Check { Some(zeros(ctx, cap.min(SCORE_ROWS) * mask_words)?) } else { None },
+            mask_words,
+            moe: moepf::Prefill::new(ctx, cap.min(moepf::MAX_PREFILL_ROWS))?,
+            sh_h: zeros(ctx, cap * SHARED_INTER)?,
+            shared_y: zeros(ctx, cap * HID)?,
+            y_moe: zeros(ctx, cap * HID)?,
+            hc_fuse: std::env::var_os("DGX_HC_FUSE").is_none_or(|v| v != "0"),
+            k,
+            fq: zeros(ctx, cap * 4 * HID)?,
+            sx: zeros(ctx, pfk::sx_floats(cap, 4 * HID))?,
+            qa: zeros(ctx, cap * dense::HC_RANK)?,
+            sxa: zeros(ctx, pfk::sx_floats(cap, dense::HC_RANK))?,
+            act: zeros(ctx, cap * dense::HC_RANK)?,
+            rrms: zeros(ctx, cap * 4)?,
+            y: zeros(ctx, cap * HID)?,
+            dense: dense_w,
+            _swt: swt_buf,
+            e8: zeros(ctx, cap * 16 * 160)?,
+            key: zeros(ctx, cap * XW)?,
+            value: zeros(ctx, cap * HID)?,
+            gated: zeros(ctx, cap * XW)?,
+            normed: zeros(ctx, cap * XW)?,
+            ple_seq: zeros(ctx, cap + 3 * lanes + 1)?,
+            // A sequence of n rows crosses at most n / SNAP_EVERY + 1 boundaries.
+            snap_slot: zeros(ctx, cap / crate::SNAP_EVERY + lanes + 1)?,
+            qsa_seqs: zeros(ctx, 4 * lanes)?,
+        });
+        Ok(())
+    }
+
+    /// Prefills `tokens` (the next positions of the sequence) layer by layer and
+    /// returns the lm_head output of the last row: [`prefill_begin`](Self::prefill_begin),
+    /// [`prefill_layer`](Self::prefill_layer) for every layer, [`prefill_finish`](Self::prefill_finish).
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<StepOut> {
+        self.prefill_begin(tokens)?;
+        while self.prefill_layer()? {}
+        self.prefill_finish()
+    }
+
+    /// Starts a layer-major pass over `tokens`: uploads them, submits the PLE round,
+    /// embeds. The pass then advances one layer per [`prefill_layer`](Self::prefill_layer)
+    /// call; between calls the stream may run other work (decode rounds of other
+    /// sequences), since the pass keeps its activations in its own buffers and its
+    /// sequence state (GDN slots, KV, PLE history) is not touched by other sequences.
+    pub fn prefill_begin(&mut self, tokens: &[u32]) -> Result<()> {
+        self.prefill_begin_snap(tokens, &[])
+    }
+
+    /// [`prefill_begin`](Self::prefill_begin) that also snapshots the lane's
+    /// recurrent state (GDN state and conv, QSA ring, PLE history) at every
+    /// boundary the pass crosses ([`snap_boundaries`](crate::snap_boundaries)):
+    /// `slots[k]` is the snapshot slot of boundary k, or -1 to skip it. An empty
+    /// `slots` writes none; otherwise it has one entry per boundary and the pass
+    /// starts at a multiple of 64.
+    pub fn prefill_begin_snap(&mut self, tokens: &[u32], slots: &[i32]) -> Result<()> {
+        self.open_pass(&[(self.lane, self.pos, tokens, slots)], false)
+    }
+
+    /// Starts one layer-major pass over several sequences (batch admission):
+    /// `seqs` = (lane, position of the first token, tokens, snapshot slots as in
+    /// [`prefill_begin_snap`](Self::prefill_begin_snap)), one per lane, rows in the
+    /// order given. The row-wise work (embedding, dense GEMMs, MoE, PLE gather and
+    /// gate) runs once over all rows; GDN, QSA, the PLE conv and the snapshots run
+    /// per sequence, on its rows and its lane's state. Each sequence ends as a solo
+    /// pass over its tokens would leave it. Unlike a solo pass, it leaves
+    /// [`pos`](Self::pos) alone, and its lm_head output (the last row of the last
+    /// sequence) is not meant to be read: it is for the speculative path, whose
+    /// first round verifies each prompt's last token.
+    pub fn prefill_begin_packed(&mut self, seqs: &[(usize, usize, &[u32], &[i32])]) -> Result<()> {
+        if seqs.iter().enumerate().any(|(i, s)| seqs[..i].iter().any(|t| t.0 == s.0)) {
+            return Err(Error::Other("a packed pass takes each lane once".into()));
+        }
+        self.open_pass(seqs, true)
+    }
+
+    fn open_pass(&mut self, seqs: &[(usize, usize, &[u32], &[i32])], packed: bool) -> Result<()> {
+        if seqs.is_empty() || seqs.len() > self.st.lanes.max(1) {
+            return Err(Error::Other(format!("a pass over {} sequences", seqs.len())));
+        }
+        if self.pass.is_some() {
+            return Err(Error::Other("a prefill pass is already open".into()));
+        }
+        let (mut list, mut tokens, mut slot_list) = (Vec::with_capacity(seqs.len()), Vec::new(), Vec::new());
+        for &(lane, pos0, toks, slots) in seqs {
+            let n = toks.len();
+            if n == 0 {
+                return Err(Error::Other("empty prefill".into()));
+            }
+            if pos0 + n > self.opts.max_ctx {
+                return Err(Error::Other("context full".into()));
+            }
+            if lane >= self.st.lanes.max(1) {
+                return Err(Error::Other(format!("lane {lane} outside the engine's {}", self.st.lanes)));
+            }
+            let snaps = if slots.is_empty() { 0 } else { crate::snap_boundaries(pos0, n) };
+            if !slots.is_empty() {
+                if slots.len() != snaps || !pos0.is_multiple_of(PAGE) {
+                    return Err(Error::Other(format!("{} snapshot slots for {snaps} boundaries from position {pos0}", slots.len())));
+                }
+                if slots.iter().any(|&s| s >= self.st.snapshots as i32 || s < -1) {
+                    return Err(Error::Other("snapshot slot outside the pool".into()));
+                }
+            }
+            list.push(Seq { lane, row0: tokens.len(), n, pos0, snaps, snap0: slot_list.len() });
+            tokens.extend_from_slice(toks);
+            slot_list.extend_from_slice(&slots[..snaps]);
+        }
+        let n = tokens.len();
+        self.prefill_buffers(n)?;
+        // The pass's own inputs, uploaded in stream order (no host wait: rounds may be queued).
+        {
+            let pf = self.pf.as_ref().unwrap();
+            let (sl, sq) = (pf.snap_slot.device_ptr(), pf.qsa_seqs.device_ptr());
+            if !slot_list.is_empty() {
+                self.staging.upload(&self.stream, sl, &slot_list)?;
+            }
+            // QSA sees one sequence per launch: {row_start 0, n rows, pos0, ring slot 0 (the lane's ring)}.
+            let qs: Vec<i32> = list.iter().flat_map(|s| [0, s.n as i32, s.pos0 as i32, 0]).collect();
+            self.staging.upload(&self.stream, sq, &qs)?;
+        }
+        let mut pf = self.pf.take().unwrap();
+        let mut prof = std::env::var_os("DGX_PREFILL_PROFILE").map(|_| Prof { marks: Vec::new() });
+        let r = unsafe { self.prefill_start(&mut pf, &tokens, seqs, &list, &mut prof) };
+        self.pf = Some(pf);
+        r?;
+        self.pass = Some(Pass { n, seqs: list, packed, next: 0, prof });
+        Ok(())
+    }
+
+    /// The final multi-stream X of the last finished pass ([rows][4 x 2560] BF16)
+    /// and its row count; valid until the next [`prefill_begin`](Self::prefill_begin)
+    /// or [`prefill_mtp_kv`](Self::prefill_mtp_kv), which replaces it with the MTP
+    /// layer's input.
+    pub fn prefill_x(&self) -> Option<(CUdeviceptr, usize)> {
+        self.pf.as_ref().filter(|p| p.rows > 0 && self.pass.is_none()).map(|p| (p.x.device_ptr(), p.rows))
+    }
+
+    fn pf_cfg(&self, grid: (u32, u32, u32), block: u32, smem: u32) -> LaunchConfig {
+        pf_cfg_of(grid, block, smem)
+    }
+
+    /// The snapshot slot list of the last finished pass (device i32 per boundary,
+    /// -1: none) and its length; None if the pass had no slot list. Valid until
+    /// the next [`prefill_begin`](Self::prefill_begin).
+    pub fn prefill_snap_slots(&self) -> Option<(CUdeviceptr, usize)> {
+        let snaps = self.pf.as_ref().map_or(0, |p| p.seqs.iter().map(|s| s.snaps).sum());
+        self.pf.as_ref().filter(|_| snaps > 0 && self.pass.is_none()).map(|p| (p.snap_slot.device_ptr(), snaps))
+    }
+
+    /// Allocates the pass buffers for passes of up to `cap` rows now, so that no
+    /// later pass reallocates (which waits for the stream).
+    pub fn prefill_reserve(&mut self, cap: usize) -> Result<()> {
+        self.prefill_buffers(cap)
+    }
+
+    /// Whether decode steps may run between this pass's layers: the pass has
+    /// joined its PLE round (a step submits its own round).
+    pub fn prefill_can_interleave(&self) -> bool {
+        self.pass.as_ref().is_some_and(|p| self.ple_layer.is_none_or(|l| p.next > l))
+    }
+
+    /// Drops the open pass (a cancelled request); its lane's state is then undefined.
+    pub fn prefill_abort(&mut self) -> Result<()> {
+        // Its queued layers finish in stream order before anything reuses the buffers.
+        self.pass = None;
+        Ok(())
+    }
+
+    /// Runs the open pass's next layer; returns whether layers remain.
+    pub fn prefill_layer(&mut self) -> Result<bool> {
+        let mut pass = self.pass.take().ok_or_else(|| Error::Other("no prefill pass open".into()))?;
+        let pf = self.pf.take().unwrap();
+        let r = unsafe { self.prefill_one_layer(&pf, pass.n, &pass.seqs, pass.next, &mut pass.prof) };
+        self.pf = Some(pf);
+        pass.next += 1;
+        let more = pass.next < self.layer_types.len();
+        self.pass = Some(pass);
+        r?;
+        Ok(more)
+    }
+
+    /// Ends the open pass after its last layer: final mixer and lm_head on the last
+    /// row; the sequence advances by the pass's rows (not for a packed pass).
+    pub fn prefill_finish(&mut self) -> Result<StepOut> {
+        let prof = self.prefill_end_pass()?;
+        self.stream.synchronize()?;
+        if let Some(p) = &prof {
+            self.prefill_profile = p.totals()?;
+        }
+        self.read_out(1)
+    }
+
+    /// [`prefill_finish`](Self::prefill_finish) without waiting for the pass or
+    /// reading its output: everything is enqueued in stream order, for a prompt
+    /// whose last token the speculative round verifies itself.
+    pub fn prefill_finish_async(&mut self) -> Result<()> {
+        self.prefill_end_pass().map(|_| ())
+    }
+
+    fn prefill_end_pass(&mut self) -> Result<Option<Prof>> {
+        let mut pass = self.pass.take().ok_or_else(|| Error::Other("no prefill pass open".into()))?;
+        if pass.next < self.layer_types.len() {
+            return Err(Error::Other(format!("prefill pass at layer {} of {}", pass.next, self.layer_types.len())));
+        }
+        let mut pf = self.pf.take().unwrap();
+        let r = unsafe { self.prefill_end(&pf, pass.n, &mut pass.prof) };
+        pf.rows = pass.n;
+        pf.seqs = std::mem::take(&mut pass.seqs);
+        if !pass.packed {
+            self.pos = pf.seqs[0].pos0 + pass.n;
+        }
+        self.pf = Some(pf);
+        r?;
+        Ok(pass.prof)
+    }
+
+    unsafe fn prefill_start(&mut self, pf: &mut Prefill, tokens: &[u32], seqs: &[(usize, usize, &[u32], &[i32])], list: &[Seq], prof: &mut Option<Prof>) -> Result<()> {
+        let n = tokens.len();
+        let tp = pf.tokens.device_ptr();
+        self.staging.upload(&self.stream, tp, &tokens.iter().map(|&t| t as i32).collect::<Vec<_>>())?;
+        if self.ple_layer.is_some() {
+            // One PLE round for every row, now, so cold reads overlap the embedding and layer 0.
+            // row_seq [n], then seq_row_start, seq_hist_slot (the lane, against lane 0's
+            // history) and commit_rows per sequence.
+            let k = list.len();
+            let mut ps = vec![0u32; n + 3 * k];
+            for (i, s) in list.iter().enumerate() {
+                ps[s.row0..s.row0 + s.n].fill(i as u32);
+                ps[n + i] = s.row0 as u32;
+                ps[n + k + i] = s.lane as u32;
+                ps[n + 2 * k + i] = s.n as u32;
+            }
+            let pp = pf.ple_seq.device_ptr();
+            self.staging.upload(&self.stream, pp, &ps)?;
+            let rounds: Vec<(usize, &[u32])> = seqs.iter().map(|s| (s.0, s.2)).collect();
+            self.ple.submit_seqs(&rounds)?;
+        }
+        let pf: &Prefill = pf;
+        let (xp, ldx) = (pf.x.device_ptr(), XW as i32);
+        Prof::mark(prof, self, "embed")?;
+        unsafe {
+            let (tp, emb) = (pf.tokens.device_ptr(), self.w("embed"));
+            self.stream.launch(&self.k.embed, &self.pf_cfg((n as u32, 4, 1), 320, 0), &mut args![tp, emb, xp, ldx])?;
+        }
+        Ok(())
+    }
+
+    /// Layer l of the pass.
+    unsafe fn prefill_one_layer(&mut self, pf: &Prefill, n: usize, seqs: &[Seq], l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        // Layer l-1's y_moe is pending: X += y_moe 2 sigmoid(inj_mlp / 4). Fused,
+        // layer l-1's MoE finalize already combined it and wrote this layer's hc_attn norm
+        // outputs, so hc_attn starts at its down GEMM (unless the PLE layer changes X first).
+        let fused = self.hc_fused(pf);
+        let moe_pending = (l > 0 && !fused).then(|| (pf.y_moe.device_ptr(), pf.inj_mlp.device_ptr()));
+        {
+            if Some(l) == self.ple_layer {
+                Prof::mark(prof, self, "ple")?;
+                // PLE reads and adds into X, so X takes the pending combine first
+                // (the norm outputs are scratch, overwritten by hc_attn).
+                if let Some(p) = moe_pending {
+                    unsafe { self.pf_combine(pf, 0, n, p, &format!("L{l}.hc_attn.norm"))? };
+                }
+                unsafe { self.prefill_ple(pf, n, seqs, l)? };
+            }
+            Prof::mark(prof, self, "hc_pre")?;
+            let pending = if Some(l) == self.ple_layer { None } else { moe_pending };
+            let norm_done = fused && l > 0 && Some(l) != self.ple_layer;
+            unsafe { self.pf_hc(pf, n, &format!("L{l}.hc_attn"), pf.inj_attn.device_ptr(), pending, norm_done)? };
+            self.capture_block_in(pf, n, &format!("layers.{l}.attn_hc.block_input"))?;
+            let blk = match self.layer_types[l] {
+                LayerType::LinearAttention => "gdn",
+                LayerType::FullAttention => "qsa",
+            };
+            unsafe {
+                Prof::mark(prof, self, "dense in/out")?;
+                self.pf_gemm(pf, n, &format!("L{l}.{blk}.in"), pf.block_in.device_ptr(), HID, pf.proj.device_ptr())?;
+                match self.layer_types[l] {
+                    LayerType::LinearAttention => {
+                        Prof::mark(prof, self, "gdn")?;
+                        self.prefill_gdn(pf, seqs, l)?
+                    }
+                    LayerType::FullAttention => self.prefill_qsa(pf, seqs, l, prof)?,
+                }
+                // y = core W_out^T; the combine X += y 2 sigmoid(inj_attn / 4) runs in hc_mlp.
+                Prof::mark(prof, self, "dense in/out")?;
+                self.pf_gemm(pf, n, &format!("L{l}.{blk}.out"), pf.core.device_ptr(), CORE, pf.y.device_ptr())?;
+                Prof::mark(prof, self, "hc_pre")?;
+                let attn = (pf.y.device_ptr(), pf.inj_attn.device_ptr());
+                self.pf_hc(pf, n, &format!("L{l}.hc_mlp"), pf.inj_mlp.device_ptr(), Some(attn), false)?;
+                self.capture_block_in(pf, n, &format!("layers.{l}.mlp_hc.block_input"))?;
+                if self.debug_prefill_moe_decode {
+                    self.pf_moe_by_decode(pf, n, l)?;
+                } else {
+                    Prof::mark(prof, self, "moe shared")?;
+                    self.pf_shared_expert(pf, n, l)?;
+                    Prof::mark(prof, self, "moe")?;
+                    // Fused: the next mixer's norm (layer l+1's hc_attn, or the final mixer).
+                    let next = if l + 1 < self.layer_types.len() { format!("L{}.hc_attn.norm", l + 1) } else { "final.hc.norm".to_string() };
+                    self.pf_moe(pf, n, l, fused.then_some(next.as_str()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`debug_prefill_moe_decode`](Engine::debug_prefill_moe_decode): y_moe of the
+    /// pass's n rows from the decode MoE (route_raw + experts_raw, W4A16 routed
+    /// experts and the shared expert), in pieces of the step's max_rows (at most 32),
+    /// rounded to BF16 as the prefill path's finalize rounds its sum.
+    unsafe fn pf_moe_by_decode(&mut self, pf: &Prefill, n: usize, l: usize) -> Result<()> {
+        let piece = self.opts.max_rows.min(32);
+        for r0 in (0..n).step_by(piece) {
+            let r = piece.min(n - r0);
+            let x_in = ptr16(&pf.block_in, r0 * HID);
+            unsafe {
+                self.moe.route_raw(&self.stream, &self.k.moe, self.w(&format!("L{l}.moe.router")), x_in, r, false)?;
+                self.moe.experts_raw(
+                    &self.stream,
+                    &self.k.moe,
+                    self.w(&format!("L{l}.moe.experts")),
+                    self.w(&format!("L{l}.moe.scale2")),
+                    self.w(&format!("L{l}.moe.shared")),
+                    x_in,
+                    r,
+                    false,
+                )?;
+            }
+            self.stream.synchronize()?;
+            let out = self.moe.out.to_vec()?;
+            let bf: Vec<u16> = out[..r * HID]
+                .iter()
+                .map(|&v| {
+                    let b = v.to_bits();
+                    ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+                })
+                .collect();
+            self.staging.upload(&self.stream, ptr16(&pf.y_moe, r0 * HID), &bf)?;
+            self.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// [`prefill_capture`](Engine::prefill_capture): block_in's n rows, if capturing.
+    fn capture_block_in(&mut self, pf: &Prefill, n: usize, name: &str) -> Result<()> {
+        if self.prefill_capture.is_none() {
+            return Ok(());
+        }
+        self.stream.synchronize()?;
+        let mut v = pf.block_in.to_vec()?;
+        v.truncate(n * HID);
+        self.prefill_capture.as_mut().unwrap().push((name.to_string(), v));
+        Ok(())
+    }
+
+    /// Shared expert over all n rows of block_in: shared_y = (silu(x Wg^T) * (x Wu^T)) Wd^T,
+    /// FP8 activations per row per 128 inputs, BF16 h and shared_y.
+    unsafe fn pf_shared_expert(&self, pf: &Prefill, m: usize, l: usize) -> Result<()> {
+        let gu = &pf.dense[&format!("L{l}.moe.shared_gu")];
+        let (x, ldx, mm, kk, q, sx, ldsx) = (pf.block_in.device_ptr(), HID as i32, m as i32, HID as i32, pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32);
+        unsafe {
+            self.stream.launch(&pf.k.quant, &self.pf_cfg((pfk::quant_grid(m, HID), 1, 1), pfk::QUANT_THREADS, 0), &mut args![x, ldx, mm, kk, q, sx, ldsx])?;
+            let amap = pfk::act_map(q, m, HID).map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, swt, ldsw, st, band) = (gu.map, gu.swt, pfk::ldsw(gu.strips) as i32, gu.strips as i32, pfk::band_for(HID));
+            let (hp, ldh) = (pf.sh_h.device_ptr(), SHARED_INTER as i32);
+            let cfg = self.pf_cfg((pfk::swiglu_grid(m, gu.strips), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
+            self.stream.launch(&pf.k.swiglu, &cfg, &mut args![amap, bmap, sx, ldsx, mm, kk, swt, ldsw, st, hp, ldh, band])?;
+            self.pf_gemm(pf, m, &format!("L{l}.moe.shared_down"), pf.sh_h.device_ptr(), SHARED_INTER, pf.shared_y.device_ptr())?;
+        }
+        Ok(())
+    }
+
+    /// Routed experts over all n rows of block_in, in pieces of at most
+    /// MAX_PREFILL_ROWS rows: y_moe = bf16(sum_k w_k y_k + sw shared_y). With
+    /// `fuse_norm` y_moe goes straight into X += y_moe 2 sigmoid(inj_mlp / 4)
+    /// and that norm's FP8 outputs and RMS, through pf_moe_finalize_hc.
+    unsafe fn pf_moe(&self, pf: &Prefill, n: usize, l: usize, fuse_norm: Option<&str>) -> Result<()> {
+        let &(input_scale_gu, input_scale_dn) =
+            self.moe_input_scales.get(l).ok_or_else(|| Error::Other("MoE input scales not set (Engine::set_moe_input_scales)".into()))?;
+        let layer = MoeLayerRef {
+            router: self.w(&format!("L{l}.moe.router")),
+            experts: self.w(&format!("L{l}.moe.experts")),
+            scale2: self.w(&format!("L{l}.moe.scale2")),
+            shared: self.w(&format!("L{l}.moe.shared")),
+            input_scale_gu,
+            input_scale_dn,
+        };
+        let piece = moepf::MAX_PREFILL_ROWS;
+        for r0 in (0..n).step_by(piece) {
+            let rows = piece.min(n - r0);
+            let shared = Some((ptr16(&pf.shared_y, r0 * HID), HID));
+            // A null out skips moe_pf_finalize; the fused kernel below replaces it.
+            let out = if fuse_norm.is_some() { 0 } else { ptr16(&pf.y_moe, r0 * HID) };
+            unsafe {
+                pf.moe.route(&self.stream, &pf.k.moe, &layer, ptr16(&pf.block_in, r0 * HID), rows, false)?;
+                if pf.moe.w4a16 {
+                    let x = ptr16(&pf.block_in, r0 * HID);
+                    pf.moe.run_routed16_into(&self.stream, &pf.k.moe, &layer, x, rows, shared, out, HID)?;
+                } else {
+                    pf.moe.run_routed_into(&self.stream, &pf.k.moe, &layer, rows, shared, out, HID)?;
+                }
+                if let Some(norm) = fuse_norm {
+                    self.pf_finalize_hc(pf, n, r0, rows, norm)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The final mixer and lm_head for the pass's last row, into the decode buffers (row 0).
+    unsafe fn prefill_end(&self, pf: &Prefill, n: usize, prof: &mut Option<Prof>) -> Result<()> {
+        let ldx = XW as i32;
+        Prof::mark(prof, self, "final + lm_head")?;
+        unsafe {
+            // The last layer's y_moe, on every row: the final mixer reads the last
+            // row, and the MTP catch-up of a speculative round reads them all (prefill_x).
+            // Fused, the last layer's MoE finalize already combined them.
+            if !self.hc_fused(pf) {
+                let p = (ptr16(&pf.y_moe, 0), pf.inj_mlp.device_ptr());
+                self.pf_combine(pf, 0, n, p, "final.hc.norm")?;
+            }
+            let name = "final.hc";
+            let (xl, mm) = (ptr16(&pf.x, (n - 1) * XW), 1i32);
+            let (np, wd, sd) = (self.w(&format!("{name}.norm")), self.w(&format!("{name}.down")), self.w(&format!("{name}.down_scales")));
+            let (wu, su, strips) = (self.w(&format!("{name}.up")), self.w(&format!("{name}.up_scales")), dense::HC_DOWN_STRIPS_FINAL as i32);
+            let (bp, ldb, inj, eps) = (self.b.block_in.device_ptr(), HID as i32, self.b.inj_final.device_ptr(), EPS);
+            let (pp, rp, ap, barp) = (self.b.hc_p.device_ptr(), self.b.hc_rrms.device_ptr(), self.b.hc_act.device_ptr(), self.b.hc_bar.device_ptr());
+            let cfg = self.pf_cfg((dense::GRID, 1, 1), dense::HC_PRE_THREADS, self.k.hc_smem);
+            self.stream.launch(&self.k.hc_pre[0], &cfg, &mut args![xl, ldx, mm, np, wd, sd, strips, wu, su, bp, ldb, inj, eps, pp, rp, ap, barp])?;
+            let (wp, sp, vocab) = (self.w("lm_head"), self.w("lm_head_scales"), crate::VOCAB as i32);
+            let (lg, ldl) = (self.b.logits.device_ptr(), crate::VOCAB as i32);
+            let (ck, ci, stp, ctr) = (self.b.lm_key.device_ptr(), self.b.lm_idx.device_ptr(), self.b.lm_stats.device_ptr(), self.b.lm_ctr.device_ptr());
+            let (tl, ti, lse) = (self.b.top_logit.device_ptr(), self.b.top_idx.device_ptr(), self.b.lse.device_ptr());
+            self.stream.launch(
+                &self.k.lm_head[0],
+                &self.pf_cfg((dense::GRID, 1, 1), dense::LM_HEAD_THREADS, 0),
+                &mut args![wp, sp, vocab, bp, ldb, mm, lg, ldl, ck, ci, stp, ctr, tl, ti, lse],
+            )?;
+        }
+        Prof::mark(prof, self, "end")?;
+        Ok(())
+    }
+
+    /// hc_pre of mixer `name` over all m rows: block_in and `inj` ([m][4]). With
+    /// `pending = Some((y, inj_y))`, first X += y 2 sigmoid(inj_y / 4) (a block's
+    /// pending BF16 output [m][2560]: attention's y with inj_attn, or y_moe with inj_mlp).
+    /// With `norm_done` the norm outputs are already in place (pf_moe_finalize_hc).
+    unsafe fn pf_hc(
+        &self,
+        pf: &Prefill,
+        m: usize,
+        name: &str,
+        inj: CUdeviceptr,
+        pending: Option<(CUdeviceptr, CUdeviceptr)>,
+        norm_done: bool,
+    ) -> Result<()> {
+        let (xp, ldx, mm, eps) = (pf.x.device_ptr(), XW as i32, m as i32, EPS);
+        let np = self.w(&format!("{name}.norm"));
+        let (q, sx, ldsx, rr) = (pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32, pf.rrms.device_ptr());
+        let norm_cfg = self.pf_cfg((m as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
+        unsafe {
+            if norm_done {
+                debug_assert!(pending.is_none());
+            } else if let Some((yp, ip)) = pending {
+                let ldy = HID as i32;
+                self.stream.launch(&pf.k.hc_combine, &norm_cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, q, sx, ldsx, rr])?;
+            } else {
+                self.stream.launch(&pf.k.hc_norm, &norm_cfg, &mut args![xp, ldx, mm, np, eps, q, sx, ldsx, rr])?;
+            }
+            let d = &pf.dense[&format!("{name}.down")];
+            let amap = pfk::act_map(q, m, d.k).map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, swt, ldsw, st, band) = (d.map, d.swt, pfk::ldsw(d.strips) as i32, d.strips as i32, pfk::band_for(d.k));
+            let (ap, ldact) = (pf.act.device_ptr(), dense::HC_RANK as i32);
+            let gcfg = |tiles: usize| self.pf_cfg((pfk::gemm_grid(m, tiles), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
+            self.stream.launch(&pf.k.hc_down, &gcfg(pfk::n_tiles(d.strips)), &mut args![amap, bmap, sx, ldsx, mm, swt, ldsw, st, ap, ldact, inj, band])?;
+            let (qa, sxa, kr) = (pf.qa.device_ptr(), pf.sxa.device_ptr(), dense::HC_RANK as i32);
+            self.stream.launch(&pf.k.quant, &self.pf_cfg((pfk::quant_grid(m, dense::HC_RANK), 1, 1), pfk::QUANT_THREADS, 0), &mut args![ap, ldact, mm, kr, qa, sxa, ldsx])?;
+            let u = &pf.dense[&format!("{name}.up")];
+            let amap = pfk::act_map_rows(qa, m, u.k, pfk::UP_TILE_M as u32).map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, swt, ldsw, band) = (u.map, u.swt, pfk::ldsw(u.strips) as i32, pfk::band_for(u.k));
+            let (bp, ldb) = (pf.block_in.device_ptr(), HID as i32);
+            let up_cfg = self.pf_cfg((pfk::up_grid(m), 1, 1), pfk::GEMM_THREADS, pfk::UP_SMEM_BYTES);
+            self.stream.launch(&pf.k.hc_up, &up_cfg, &mut args![amap, bmap, sxa, ldsx, mm, swt, ldsw, xp, ldx, rr, np, bp, ldb, band])?;
+        }
+        Ok(())
+    }
+
+    /// Whether the MoE finalize runs fused with the next hc_pre: DGX_HC_FUSE is
+    /// not 0 and y_moe comes from the prefill MoE, not the decode-MoE debug path.
+    fn hc_fused(&self, pf: &Prefill) -> bool {
+        pf.hc_fuse && !self.debug_prefill_moe_decode
+    }
+
+    /// pf_moe_finalize_hc for MoE rows r0 .. r0+rows of the pass's n (after the
+    /// piece's experts): X += y_moe 2 sigmoid(inj_mlp / 4), then norm `norm`'s FP8
+    /// outputs and RMS for those rows (scales at the pass's ldsx).
+    unsafe fn pf_finalize_hc(&self, pf: &Prefill, n: usize, r0: usize, rows: usize, norm: &str) -> Result<()> {
+        let (y, po, w, sw) = pf.moe.finalize_inputs();
+        let (sy, ldsy) = (ptr16(&pf.shared_y, r0 * HID), HID as i32);
+        let (xp, ldx, mm, eps) = (ptr16(&pf.x, r0 * XW), XW as i32, rows as i32, EPS);
+        let ip = pf.inj_mlp.device_ptr() + (r0 * 4 * 2) as u64;
+        let np = self.w(norm);
+        let q = pf.fq.device_ptr() + (r0 * 4 * HID) as u64;
+        let (sx, ldsx) = (pf.sx.device_ptr() + (r0 * 4) as u64, pfk::ldsx(n) as i32);
+        let rr = pf.rrms.device_ptr() + (r0 * 4 * 4) as u64;
+        let cfg = self.pf_cfg((rows as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
+        unsafe { self.stream.launch(&pf.k.moe_finalize_hc, &cfg, &mut args![y, po, w, sy, ldsy, sw, xp, ldx, mm, ip, np, eps, q, sx, ldsx, rr])? };
+        Ok(())
+    }
+
+    /// X rows r0 .. r0+m += y 2 sigmoid(inj / 4) for `pending = (y, inj)` (row r of y
+    /// and inj at r), through pf_hc_combine_norm_quant with norm `norm`; its FP8
+    /// outputs and RMS land in scratch the next hc_pre overwrites.
+    unsafe fn pf_combine(&self, pf: &Prefill, r0: usize, m: usize, pending: (CUdeviceptr, CUdeviceptr), norm: &str) -> Result<()> {
+        let (xp, ldx, mm, eps) = (ptr16(&pf.x, r0 * XW), XW as i32, m as i32, EPS);
+        let (yp, ldy, ip) = (pending.0 + (r0 * HID * 2) as u64, HID as i32, pending.1 + (r0 * 4 * 2) as u64);
+        let (np, q, sx, ldsx, rr) = (self.w(norm), pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32, pf.rrms.device_ptr());
+        let cfg = self.pf_cfg((m as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
+        unsafe { self.stream.launch(&pf.k.hc_combine, &cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, q, sx, ldsx, rr])? };
+        Ok(())
+    }
+
+    /// out [m][N] = x [m][K] W^T (BF16 out, N = 8 x the weight's strips) for dense weight `w`.
+    unsafe fn pf_gemm(&self, pf: &Prefill, m: usize, w: &str, x: CUdeviceptr, kx: usize, out: CUdeviceptr) -> Result<()> {
+        let d = &pf.dense[w];
+        debug_assert_eq!(d.k, kx);
+        let (mm, kk, q, sx, ldsx) = (m as i32, kx as i32, pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32);
+        let ldx = kx as i32;
+        unsafe {
+            self.stream.launch(&pf.k.quant, &self.pf_cfg((pfk::quant_grid(m, kx), 1, 1), pfk::QUANT_THREADS, 0), &mut args![x, ldx, mm, kk, q, sx, ldsx])?;
+            let amap = pfk::act_map(q, m, kx).map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, swt, ldsw, st, ldo, band) = (d.map, d.swt, pfk::ldsw(d.strips) as i32, d.strips as i32, (d.strips * 8) as i32, pfk::band_for(kx));
+            let cfg = self.pf_cfg((pfk::gemm_grid(m, pfk::n_tiles(d.strips)), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
+            self.stream.launch(&pf.k.gemm, &cfg, &mut args![amap, bmap, sx, ldsx, mm, kk, swt, ldsw, st, out, ldo, band])?;
+        }
+        Ok(())
+    }
+
+    /// The chunked GDN over each sequence's rows (proj holds [n][GDN_PROJ]) and
+    /// its lane's state; core out. One launch per sequence: a chunk restarts at the
+    /// sequence's first row, as in a solo pass.
+    unsafe fn prefill_gdn(&self, pf: &Prefill, seqs: &[Seq], l: usize) -> Result<()> {
+        let g = self.gdn_index[l].unwrap();
+        let p = format!("L{l}.gdn");
+        let (cw, al, dt, nw) = (self.w(&format!("{p}.conv_w")), self.w(&format!("{p}.A_log")), self.w(&format!("{p}.dt_bias")), self.w(&format!("{p}.norm")));
+        let ng = self.gdn_index.iter().flatten().count();
+        let cfg = self.pf_cfg((48, 1, 1), 256, dgx_kernels::GDN_CHUNK_SMEM);
+        for s in seqs {
+            let (pp, stride, tt) = (ptr16(&pf.proj, s.row0 * GDN_PROJ), GDN_PROJ as i32, s.n as i32);
+            let (stp, cvp, _) = self.gdn_ptrs_at(g, s.lane);
+            let (op, p0) = (ptr16(&pf.core, s.row0 * CORE), s.pos0 as i32);
+            // Snapshot pools are [slot][gdn layer][...]; snap_every 0 reads neither pool nor slot list.
+            let (snp, se, nslot, sst, scv, cst) = if s.snaps > 0 {
+                let (st, cv) = (ptr16(&self.st.snap_state, g * GDN_STATE), ptr16(&self.st.snap_conv, g * GDN_CONV));
+                (st, SNAP_EVERY as i32, s.slots(pf), (ng * GDN_STATE) as i64, cv, (ng * GDN_CONV) as i64)
+            } else {
+                (0u64, 0i32, 0u64, 0i64, 0u64, 0i64)
+            };
+            unsafe { self.stream.launch(&pf.k.gdn_chunk, &cfg, &mut args![pp, stride, tt, cvp, cw, al, dt, nw, stp, op, snp, p0, se, nslot, sst, scv, cst])? };
+        }
+        Ok(())
+    }
+
+    /// QSA over each sequence's rows, on its lane's ring and page-table row: prep
+    /// (q, indexer q, KV and compressed-key append), indexer scores and top-512 for
+    /// rows past 512 blocks, then attention into core.
+    unsafe fn prefill_qsa(&self, pf: &Prefill, seqs: &[Seq], l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        for (i, s) in seqs.iter().enumerate() {
+            unsafe { self.prefill_qsa_seq(pf, s, pf.qsa_seqs.device_ptr() + (16 * i) as u64, l, prof)? };
+        }
+        Ok(())
+    }
+
+    /// [`prefill_qsa`](Self::prefill_qsa) of one sequence, its QSA descriptor at `seqs`.
+    unsafe fn prefill_qsa_seq(&self, pf: &Prefill, sq: &Seq, seqs: CUdeviceptr, l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        let qi = self.qsa_index[l].unwrap();
+        let p = format!("L{l}.qsa");
+        let (n, pos0, snaps) = (sq.n, sq.pos0, sq.snaps);
+        let (kv, ck, ring, tbl, tw) = self.qsa_ptrs_at(qi, sq.lane);
+        let (proj, stride, ns) = (ptr16(&pf.proj, sq.row0 * QSA_PROJ), QSA_PROJ as i32, 1i32);
+        let cs = self.cos_sin.device_ptr();
+        let (qn, kn, iqn, ikn) = (self.w(&format!("{p}.q_norm")), self.w(&format!("{p}.k_norm")), self.w(&format!("{p}.iq_norm")), self.w(&format!("{p}.ik_norm")));
+        let (ks, vs) = (1f32, 1f32);
+        let iq_row = (4 * 128 * if self.opts.ix_fp8 { 1 } else { 2 }) as u64;
+        let (qo, iqo) = (ptr16(&pf.q, sq.row0 * 24 * 256), pf.iq.device_ptr() + sq.row0 as u64 * iq_row);
+        let (scp, sst, mw) = (pf.scores.device_ptr(), pf.score_stride as i32, pf.mask_words as i32);
+        let mp = pf.mask.device_ptr() + (sq.row0 * pf.mask_words * 4) as u64;
+        let (tt, p0) = (n as i32, pos0 as i32);
+        let core = ptr16(&pf.core, sq.row0 * CORE);
+        unsafe {
+            Prof::mark(prof, self, "qsa prep")?;
+            self.stream.launch(&self.k.qsa_prep, &self.pf_cfg((1 + n as u32, 1, 1), 256, 0), &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring])?;
+            if snaps > 0 {
+                // The ring at each boundary: raw indexer keys of the 16 rows before it.
+                let nq = self.qsa_index.iter().flatten().count();
+                let dst = ptr16(&self.st.snap_ring, qi * RING);
+                self.snap_rows(pf, snaps, pos0, sq.slots(pf), proj, QSA_PROJ, QSA_IK_OFF, 128, 16, 16, dst, nq * RING)?;
+            }
+            Prof::mark(prof, self, "qsa select")?;
+            // Scores and top-512 selection for the rows that see more than 512 blocks,
+            // SCORE_ROWS rows at a time (both kernels are per row: row r is at pos0 + r).
+            let mut r0 = 0;
+            while r0 < n {
+                let rows = SCORE_ROWS.min(n - r0);
+                let vis_blk = (pos0 + r0 + rows) / 4;
+                if vis_blk > crate::QSA_TOPK {
+                    let (iqb, tb, pb, mb) = (iqo + r0 as u64 * iq_row, rows as i32, (pos0 + r0) as i32, mp + (r0 * pf.mask_words * 4) as u64);
+                    self.stream.launch(
+                        &pf.k.pf_score,
+                        &self.pf_cfg((rows.div_ceil(16) as u32, vis_blk.div_ceil(128) as u32, 1), 256, dgx_kernels::QSA_PF_SCORE_SMEM),
+                        &mut args![iqb, tb, pb, tbl, ck, scp, sst],
+                    )?;
+                    self.stream.launch(&pf.k.pf_topk, &self.pf_cfg((rows as u32, 1, 1), 256, pf.k.pf_topk_smem), &mut args![scp, sst, tb, pb, mb, mw])?;
+                    if let (Some(k), Some(chk)) = (&pf.k.pf_topk_sb_check, &pf.mask_check) {
+                        let cp = chk.device_ptr();
+                        self.stream.launch(k, &self.pf_cfg((rows as u32, 1, 1), 256, dgx_kernels::QSA_PF_TOPK_SB_SMEM), &mut args![scp, sst, tb, pb, cp, mw])?;
+                        self.pf_topk_compare(pf, pos0 + r0, rows, sq.row0 + r0, l)?;
+                    }
+                    if let Some(d) = score_dump() {
+                        d.rows(self, pf, l, pos0 + r0, rows, sq.row0 + r0)?;
+                    }
+                }
+                r0 += rows;
+            }
+            Prof::mark(prof, self, "qsa attend")?;
+            self.stream.launch(
+                &pf.k.pf_attend,
+                &self.pf_cfg((n.div_ceil(pf.k.attend_rows) as u32, 2, 1), 256, pf.k.attend_smem),
+                &mut args![qo, proj, stride, tt, p0, tbl, kv, mp, mw, ks, vs, core],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// PLE for all n rows (the round submitted at the start of the pass): join the
+    /// round, gather, key/value projection, gate, conv into X, commit each
+    /// sequence's history (its lane's slot of the history buffer).
+    unsafe fn prefill_ple(&self, pf: &Prefill, n: usize, seqs: &[Seq], l: usize) -> Result<()> {
+        let p = format!("L{l}.ple");
+        let (cache, slots, e8) = (self.ple.cache_ptr(), self.ple.slots_ptr(), pf.e8.device_ptr());
+        let (tab, nr) = (self.ple.table_ptr(), (n * 16) as u32);
+        let (scale, w, key, value, rows) = (self.ple_scale, self.w(&format!("{p}.kv")), pf.key.device_ptr(), pf.value.device_ptr(), n as i32);
+        let (xp, nk, nq, nc) = (pf.x.device_ptr(), self.w(&format!("{p}.norm_key")), self.w(&format!("{p}.norm_query")), self.w(&format!("{p}.norm_conv")));
+        let (gated, normed, eps) = (pf.gated.device_ptr(), pf.normed.device_ptr(), EPS);
+        let (hist, cw) = (self.hist_ptr_at(0), self.w(&format!("{p}.conv_w")));
+        let (ps, k) = (pf.ple_seq.device_ptr(), seqs.len());
+        let (row_seq, srs, slot, commit) = (ps, ps + (n * 4) as u64, ps + ((n + k) * 4) as u64, ps + ((n + 2 * k) * 4) as u64);
+        unsafe {
+            if !self.spec {
+                self.stream.wait_value32(self.ple.ready_ptr(), nr, dgx_gpu::WaitCond::Geq)?;
+            }
+            let nv = self.ple.nvfp4();
+            let (gather, gather_threads, kv) =
+                if nv { (&self.k.ple_gather_nv, 96, &pf.k.ple_kv_nv) } else { (&self.k.ple_gather, 160, &pf.k.ple_kv) };
+            self.stream.launch(gather, &self.pf_cfg((n as u32, 1, 1), gather_threads, 0), &mut args![cache, slots, e8])?;
+            self.stream.launch(&self.k.ple_round_done, &self.pf_cfg((1, 1, 1), 32, 0), &mut args![tab, nr])?;
+            self.stream.launch(
+                kv,
+                &self.pf_cfg((n.div_ceil(256) as u32, 100, 1), 256, dgx_kernels::PLE_PF_KV_SMEM),
+                &mut args![e8, scale, rows, w, key, value],
+            )?;
+            self.stream.launch(&self.k.ple_gate, &self.pf_cfg((n as u32, 4, 1), 256, 0), &mut args![key, value, xp, nk, nq, nc, gated, normed, eps])?;
+            self.stream.launch(
+                &self.k.ple_conv,
+                &self.pf_cfg((n as u32, (XW / 512) as u32, 1), 256, 0),
+                &mut args![normed, gated, hist, cw, row_seq, srs, slot, xp],
+            )?;
+            self.stream.launch(&self.k.ple_commit, &self.pf_cfg((k as u32, (XW / 512) as u32, 1), 256, 0), &mut args![normed, srs, slot, commit, hist])?;
+            for s in seqs.iter().filter(|s| s.snaps > 0) {
+                // The history at each boundary: the 9 normed rows before it, oldest first.
+                let src = ptr16(&pf.normed, s.row0 * XW);
+                self.snap_rows(pf, s.snaps, s.pos0, s.slots(pf), src, XW, 0, XW, 9, 0, self.st.snap_hist.device_ptr(), HIST)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// fwd_snap_rows: for each of a sequence's `snaps` boundaries (its slot list at
+    /// `slot`, its row 0 at `src` and position `pos0`), copies the `rows` rows before
+    /// it (columns col0..col0 + width of `src`, row stride `ld`) to
+    /// `dst + slot * dst_stride`, at position % ring_mod (ring_mod > 0) or in order.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn snap_rows(&self, pf: &Prefill, snaps: usize, pos0: usize, slot: CUdeviceptr, src: CUdeviceptr, ld: usize, col0: usize, width: usize, rows: usize, ring_mod: usize, dst: CUdeviceptr, dst_stride: usize) -> Result<()> {
+        let (ld, col0, width, p0, se) = (ld as i32, col0 as i32, width as i32, pos0 as i32, SNAP_EVERY as i32);
+        let (nr, rm, ds) = (rows as i32, ring_mod as i32, dst_stride as i64);
+        unsafe { self.stream.launch(&pf.k.snap_rows, &self.pf_cfg((snaps as u32, rows as u32, 1), 128, 0), &mut args![src, ld, col0, width, p0, se, slot, nr, rm, dst, ds])? };
+        Ok(())
+    }
+}
