@@ -29,6 +29,19 @@ fn tojson(v: Value) -> Result<Value, Error> {
     Ok(Value::from_safe_string(pyjson::dumps(&j)))
 }
 
+/// `src` with transformers' `{% generation %}` / `{% endgeneration %}` block tags (Qwen4's chat template; they mark
+/// the assistant tokens for training masks and render their body unchanged) turned into `{% if true %}` /
+/// `{% endif %}`, keeping each tag's `-` whitespace markers. minijinja has no such tag and refuses the template
+/// otherwise. A template without them (Qwen3.8's) comes back unchanged.
+pub fn without_generation_tags(src: &str) -> String {
+    static OPEN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{%(-?)\s*generation\s*(-?)%\}").unwrap());
+    static CLOSE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{%(-?)\s*endgeneration\s*(-?)%\}").unwrap());
+    let s = OPEN.replace_all(src, "{%${1} if true ${2}%}");
+    CLOSE.replace_all(&s, "{%${1} endif ${2}%}").into_owned()
+}
+
 impl ChatTemplate {
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
         let src = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
@@ -36,6 +49,7 @@ impl ChatTemplate {
     }
 
     pub fn from_source(src: String) -> anyhow::Result<Self> {
+        let src = without_generation_tags(&src);
         let mut env = Environment::new();
         env.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build()?);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -118,6 +132,59 @@ pub fn messages_for_template(messages: &[Json]) -> Json {
     Json::Array(out)
 }
 
+/// Qwen4 message preprocessing. Qwen's compat chat template reads tool-call `arguments` only as an
+/// object, while Qwen's encoder also takes a JSON string or an array of objects (`_normalize_arguments`). This
+/// rewrites those forms to the object the encoder would read and changes nothing else:
+/// - a string that parses to an object becomes it; one that parses to an array is merged as below;
+/// - an array of objects with no key repeated becomes one object, keys in order.
+///
+/// Everything else stays as sent: an empty or blank string (no parameters), and every form the template then
+/// refuses (invalid JSON, a JSON scalar, a non-object item, a repeated key; the encoder renders repeated keys,
+/// which an object cannot hold).
+pub fn messages_for_template_qwen4(messages: &[Json]) -> Json {
+    let mut out = messages.to_vec();
+    for m in &mut out {
+        if m.get("role").and_then(Json::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(Json::Array(calls)) = m.get_mut("tool_calls") else { continue };
+        for c in calls {
+            let wrapped = c.get("function").is_some_and(Json::is_object);
+            let holder = if wrapped { c.get_mut("function").unwrap() } else { c };
+            if let Some(a) = holder.as_object_mut().and_then(|o| o.get_mut("arguments"))
+                && let Some(n) = qwen4_arguments(a)
+            {
+                *a = n;
+            }
+        }
+    }
+    Json::Array(out)
+}
+
+/// The object [`messages_for_template_qwen4`] puts in place of `a`, or `None` to leave it as sent.
+fn qwen4_arguments(a: &Json) -> Option<Json> {
+    let merge = |items: &[Json]| {
+        let mut o = Map::new();
+        for it in items {
+            for (k, v) in it.as_object()? {
+                if o.insert(k.clone(), v.clone()).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(Json::Object(o))
+    };
+    match a {
+        Json::String(s) if !s.trim().is_empty() => match serde_json::from_str::<Json>(s.trim()) {
+            Ok(Json::Object(o)) => Some(Json::Object(o)),
+            Ok(Json::Array(items)) => merge(&items),
+            _ => None,
+        },
+        Json::Array(items) => merge(items),
+        _ => None,
+    }
+}
+
 /// The template renders tool results as anonymous `<tool_response>` blocks
 /// in message order, so results a client appended in finish order would be
 /// read against the wrong calls. When an
@@ -191,6 +258,90 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The arguments of the first tool call after [`messages_for_template_qwen4`], for a call holding `args`.
+    fn q4(args: Json) -> Json {
+        let msgs = [json!({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": args}}]})];
+        messages_for_template_qwen4(&msgs)[0]["tool_calls"][0]["function"]["arguments"].clone()
+    }
+
+    #[test]
+    fn qwen4_arguments_object_string_becomes_the_object() {
+        assert_eq!(q4(json!("{\"b\": 1, \"a\": [2]}")), json!({"b": 1, "a": [2]}));
+        assert_eq!(serde_json::to_string(&q4(json!(" {\"b\": 1, \"a\": 2} "))).unwrap(), "{\"b\":1,\"a\":2}", "key order kept");
+    }
+
+    #[test]
+    fn qwen4_arguments_arrays_merge_in_order() {
+        let got = q4(json!([{"path": "x"}, {"content": "y", "mode": 1}]));
+        assert_eq!(serde_json::to_string(&got).unwrap(), "{\"path\":\"x\",\"content\":\"y\",\"mode\":1}");
+        assert_eq!(q4(json!("[{\"p\": 1}, {\"q\": 2}]")), json!({"p": 1, "q": 2}), "a string holding an array");
+        assert_eq!(q4(json!([])), json!({}), "an empty array: no parameters");
+    }
+
+    #[test]
+    fn qwen4_arguments_object_and_blank_strings_stay() {
+        assert_eq!(q4(json!({"a": 1})), json!({"a": 1}));
+        assert_eq!(q4(json!("")), json!(""));
+        assert_eq!(q4(json!("  \n")), json!("  \n"));
+        assert_eq!(q4(Json::Null), Json::Null);
+    }
+
+    /// Every form the encoder refuses or reads differently is left as sent, for the template to refuse.
+    #[test]
+    fn qwen4_arguments_refusal_branches_stay_as_sent() {
+        for bad in [
+            json!("{not json"),                // invalid JSON
+            json!("5"),                        // a JSON scalar
+            json!("null"),
+            json!("\"text\""),
+            json!(7),                          // not a string, object or array
+            json!(true),
+            json!([{"a": 1}, 2]),              // a non-object item
+            json!(["a"]),
+            json!([{"a": 1}, {"a": 2}]),       // a repeated key (the encoder renders both: intended difference)
+            json!("[{\"a\": 1}, {\"a\": 2}]"),
+        ] {
+            assert_eq!(q4(bad.clone()), bad, "{bad}");
+        }
+    }
+
+    #[test]
+    fn qwen4_preprocessing_changes_only_assistant_arguments() {
+        let msgs = [
+            json!({"role": "user", "content": "hi", "tool_calls": [{"function": {"name": "f", "arguments": "{\"a\": 1}"}}]}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"name": "g", "arguments": "{\"b\": 2}"}]}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+            json!({"role": "tool", "tool_call_id": "z", "content": "r2"}),
+            json!({"role": "tool", "tool_call_id": "y", "content": "r1"}),
+        ];
+        let got = messages_for_template_qwen4(&msgs);
+        assert_eq!(got[0], msgs[0], "a user message is untouched");
+        assert_eq!(got[1]["tool_calls"][0]["arguments"], json!({"b": 2}), "an unwrapped call is normalised too");
+        assert_eq!(got[2], msgs[2], "an empty tool_calls list stays");
+        assert_eq!(got[3], msgs[3], "tool results are not reordered");
+        assert_eq!(got[4], msgs[4]);
+    }
+
+    #[test]
+    fn chat_format_is_qwen4_only_for_qwen4_moe() {
+        use crate::api::ChatFormat;
+        assert_eq!(ChatFormat::from_model_type(Some("qwen4_moe")), ChatFormat::Qwen4);
+        assert_eq!(ChatFormat::from_model_type(Some("qwen4_exp")), ChatFormat::Qwen38, "Qwen3.8's own model_type");
+        assert_eq!(ChatFormat::from_model_type(Some("qwen4_moe_text")), ChatFormat::Qwen38);
+        assert_eq!(ChatFormat::from_model_type(None), ChatFormat::Qwen38);
+    }
+
+    #[test]
+    fn generation_tags_become_if_blocks() {
+        let src = "a{%- generation -%} b {%- endgeneration -%}c{% generation %}d{% endgeneration %}";
+        assert_eq!(without_generation_tags(src), "a{%- if true -%} b {%- endif -%}c{% if true %}d{% endif %}");
+        let plain = "{%- if add_generation_prompt -%}x{%- endif -%}";
+        assert_eq!(without_generation_tags(plain), plain, "add_generation_prompt is not a tag");
+        let t = ChatTemplate::from_source("{%- generation -%} x {%- endgeneration -%}".into()).unwrap();
+        assert_eq!(t.render(&json!([]), None, &Map::new()).unwrap(), "x");
+    }
 
     /// The assistant message (index 1) after `messages_for_template`.
     fn assistant(fields: Json) -> Json {

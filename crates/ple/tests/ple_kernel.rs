@@ -17,10 +17,20 @@ use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_ple::table::{DirectBuf, bf16_to_f32};
 use dgx_ple::{CONTEXT_LEN, NgramHasher, PleTable, ROW_BYTES};
 
-const H: usize = 2560;
-const C: usize = 4 * H;
+const H: usize = dgx_shapes::HIDDEN;
+const C: usize = dgx_shapes::HC * H;
 const LAYER: &str = "model.language_model.layers.1.ple.";
 const EPS: f32 = 1e-6;
+/// Bytes of one e8 token in the gather buffer (kernels/ple.cu TOKEN_BYTES): NGRAM_HEADS rows of
+/// PLE_ROW_BYTES. 2560 at Qwen3.8 (FP8), 4096 at Qwen4 (BF16).
+const TOKEN_BYTES: usize = dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_ROW_BYTES;
+/// Threads of `ple_gather`: one uint4 each, 160 at Qwen3.8, 256 at Qwen4.
+const GATHER_THREADS: u32 = (TOKEN_BYTES / 16) as u32;
+/// Threads of `ple_kv`: T_PLE_KV_WARPS warps, 17 x 32 at Qwen3.8, 14 x 32 at Qwen4.
+const KV_THREADS: u32 = dgx_shapes::T_PLE_KV_WARPS as u32 * 32;
+/// Shared-memory stride of one e8 token in `ple_kv` (ple.cu E8_STRIDE = H + 64: 2624 at Qwen3.8). The
+/// Qwen4 BF16 kernel stages nothing in shared memory, so 0.
+const E8_STRIDE: usize = if dgx_shapes::PLE_BF16 { 0 } else { H + 64 };
 
 struct Arr {
     shape: Vec<usize>,
@@ -46,7 +56,8 @@ struct Fixture {
 
 impl Fixture {
     fn load() -> Self {
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ple_kernel_ref.bin")).unwrap();
+        let path = format!("{}/tests/data/{}ple_kernel_ref.bin", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
         let mut p = &bytes[..];
         let mut take = |n: usize| {
             let (a, b) = p.split_at(n);
@@ -90,6 +101,39 @@ fn read_bf16(idx: &CheckpointIndex, name: &str) -> Vec<u16> {
     buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
+/// E4M3 (fn variant) to f32.
+fn fp8_to_f32(b: u8) -> f32 {
+    let s = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = (((b >> 3) & 0xf) as i32, (b & 7) as f32);
+    if e == 0 { s * m / 8.0 * 2f32.powi(-6) } else { s * (1.0 + m / 8.0) * 2f32.powi(e - 7) }
+}
+
+/// A PLE key or value projection as BF16 [N][K], the form `kv_weights::tile` takes. Qwen3.8 stores it as
+/// BF16. Qwen4 stores FP8 with a BF16 scale per output channel; the BF16 weight is then bf16(fp8 x scale),
+/// the one rounding the host tile adds (PACK-PLAN 2b; QWEN4-PENDING until the engine's Qwen4 tile source
+/// is built; the NumPy reference does the same, reference_common/ckpt.py Dense.bf16_tile_f32).
+fn read_kv_weight(idx: &CheckpointIndex, name: &str) -> Vec<u16> {
+    if !dgx_shapes::IS_QWEN4 {
+        return read_bf16(idx, name);
+    }
+    let t = idx.get(name).unwrap_or_else(|| panic!("missing {name}"));
+    let mut codes = vec![0u8; t.bytes as usize];
+    File::open(idx.shard_path(t)).unwrap().read_exact_at(&mut codes, t.offset).unwrap();
+    let scales = read_bf16(idx, &format!("{name}_scale"));
+    let k = codes.len() / scales.len();
+    codes
+        .chunks_exact(k)
+        .zip(&scales)
+        .flat_map(|(row, &s)| {
+            let s = bf16_to_f32(s);
+            row.iter().map(move |&c| {
+                let u = (fp8_to_f32(c) * s).to_bits();
+                ((u + (((u >> 16) & 1) + 0x7fff)) >> 16) as u16
+            })
+        })
+        .collect()
+}
+
 fn upload<T: Copy>(ctx: &Arc<Context>, v: &[T]) -> DeviceBuffer<T> {
     let mut d = DeviceBuffer::alloc(ctx, v.len()).unwrap();
     d.copy_from_host(v).unwrap();
@@ -124,14 +168,16 @@ fn setup() -> Env {
         conv: f(names::PLE_CONV),
         commit: f(names::PLE_COMMIT),
     };
-    k.kv.set_max_dynamic_shared_mem(4 * 8 * 2624).unwrap();
+    if E8_STRIDE > 0 {
+        k.kv.set_max_dynamic_shared_mem((4 * 8 * E8_STRIDE) as u32).unwrap();
+    }
     let idx = CheckpointIndex::open(&default_checkpoint_dir().expect("checkpoint")).unwrap();
     let w = Weights {
         kv_tiled: upload(
             &ctx,
             &dgx_ple::kv_weights::tile(
-                &read_bf16(&idx, &format!("{LAYER}key_proj.weight")),
-                &read_bf16(&idx, &format!("{LAYER}value_proj.weight")),
+                &read_kv_weight(&idx, &format!("{LAYER}key_proj.weight")),
+                &read_kv_weight(&idx, &format!("{LAYER}value_proj.weight")),
             ),
         ),
         norm_key: upload(&ctx, &read_bf16(&idx, &format!("{LAYER}norm_key.weight"))),
@@ -219,7 +265,7 @@ fn case(env: &Env, name: &str) -> Case {
         slots: upload(ctx, &slots),
         _cache: cache,
         cache_ptr,
-        e8: upload(ctx, &vec![0u8; r * H]),
+        e8: upload(ctx, &vec![0u8; r * TOKEN_BYTES]),
         key: zeros(r * C),
         value: zeros(r * H),
         gated: zeros(r * C),
@@ -235,11 +281,12 @@ impl Env {
         let (cache, slots, e8) = (c.cache_ptr, c.slots.device_ptr(), c.e8.device_ptr());
         let (w, key, value) = (self.w.kv_tiled.device_ptr(), c.key.device_ptr(), c.value.device_ptr());
         let rows = c.rows;
-        let mut kv_cfg = LaunchConfig::linear(48, 17 * 32).with_pdl(true);
-        kv_cfg.shared_mem_bytes = rows.div_ceil(8) * 8 * 2624;
+        let mut kv_cfg = LaunchConfig::linear(48, KV_THREADS).with_pdl(true);
+        kv_cfg.shared_mem_bytes = rows.div_ceil(8) * 8 * E8_STRIDE as u32;
         unsafe {
-            self.stream.launch(&self.k.gather, &LaunchConfig::linear(rows, 160), &mut args![cache, slots, e8]).unwrap();
-            self.stream.launch(&self.k.kv, &kv_cfg, &mut args![e8, scale, w, key, value, rows]).unwrap();
+            self.stream.launch(&self.k.gather, &LaunchConfig::linear(rows, GATHER_THREADS), &mut args![cache, slots, e8]).unwrap();
+            // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
+            dgx_gpu::launch_plus!(self.stream, &self.k.kv, &kv_cfg, dgx_shapes::IS_QWEN4, 0u64; e8, scale, w, key, value, rows).unwrap();
         }
         self.stream.synchronize().unwrap();
     }
@@ -436,14 +483,14 @@ fn bench_kv() {
     for rows in [1u32, 8, 32] {
         let scale = 1.0f32;
         let (e8, w, key, value) = (c.e8.device_ptr(), env.w.kv_tiled.device_ptr(), c.key.device_ptr(), c.value.device_ptr());
-        let mut cfg = LaunchConfig::linear(48, 17 * 32).with_pdl(true);
-        cfg.shared_mem_bytes = rows.div_ceil(8) * 8 * 2624;
+        let mut cfg = LaunchConfig::linear(48, KV_THREADS).with_pdl(true);
+        cfg.shared_mem_bytes = rows.div_ceil(8) * 8 * E8_STRIDE as u32;
         let iters = 200;
         for pass in 0..2 {
             e0.record(&env.stream).unwrap();
             for _ in 0..iters {
                 unsafe {
-                    env.stream.launch(&env.k.kv, &cfg, &mut args![e8, scale, w, key, value, rows]).unwrap();
+                    dgx_gpu::launch_plus!(env.stream, &env.k.kv, &cfg, dgx_shapes::IS_QWEN4, 0u64; e8, scale, w, key, value, rows).unwrap();
                 }
             }
             e1.record(&env.stream).unwrap();

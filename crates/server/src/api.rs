@@ -18,13 +18,20 @@
 //! Further behavior:
 //!
 //! * `/health` is 200 only while [`Engine::healthy`] (the GPU engine: its
-//!   worker thread runs and has warmed up), else 503. With an API key
-//!   ([`crate::auth`]), every other route requires it.
+//!   worker thread runs and has warmed up), else 503. After a worker reset
+//!   ([`Engine::degraded`]) it is still 200, with the body `degraded: worker reset
+//!   at <time>, <reason>` until enough rounds finish clean; an empty body is ok.
+//!   With an API key ([`crate::auth`]), every other route requires it.
 //! * Sampling parameters the engine does not implement are HTTP 400 ("X is
 //!   not supported by this server") rather than ignored: `best_of` other than
 //!   1, a non-empty `logit_bias`, `echo: true`, and `presence_penalty`,
 //!   `frequency_penalty` or `repetition_penalty` other than their neutral
 //!   0, 0 and 1 (neutral values and null pass). `prompt_logprobs` stays a 400.
+//! * Integer parameters are checked as sent, never narrowed, defaulted or dropped: `max_tokens` and
+//!   `max_completion_tokens` (at least 1; 0 is refused), `top_logprobs` and an integer `logprobs` (0 to 20),
+//!   `top_k` (-1 to 2147483647), `seed` (0 to 2^64 - 1), `stop_token_ids` (a list of 0 to 2^32 - 1) and `n` (only 1).
+//!   A negative, fractional, string or out-of-range value is HTTP 400 naming the field and the value. A JSON null
+//!   is absent, and does not hide the other `max_tokens` alias.
 //! * `min_p` (0 to 1) reaches the samplers. `min_tokens` holds off the stop
 //!   token ids (a grammar mask that bans them, `min_tokens_mask`) and stop
 //!   strings until the completion has that many tokens; the mask makes such a
@@ -68,7 +75,7 @@ use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, Overload
 use crate::grammar::{GrammarCompiler, GrammarMatcher, GrammarSpec};
 use crate::parser::{Delta, ParseOptions, Parsed, Qwen3Grammar, StreamParser};
 use crate::stop::{Piece, StopFilter};
-use crate::template::{ChatTemplate, messages_for_template, tools_for_template};
+use crate::template::{ChatTemplate, messages_for_template, messages_for_template_qwen4, tools_for_template};
 use crate::tokenizer::{Detokenizer, Tokenizer};
 use crate::vision::{MediaSpan, VisionConfig, VisionTemplate};
 
@@ -87,6 +94,58 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Image input (`--vision`; off by default). See [`crate::vision`].
     pub vision: VisionConfig,
+    /// How requests become template input: Qwen3.8's preprocessing, or Qwen4's ([`ChatFormat`]).
+    pub chat_format: ChatFormat,
+    /// Qwen4 only: the effort of a request that sets neither `reasoning_effort` nor `enable_thinking` (setting
+    /// `qwen4_default_effort`).
+    pub qwen4_default_effort: DefaultEffort,
+}
+
+/// The `qwen4_default_effort` setting: one of Qwen4's
+/// efforts ([`crate::encoder_qwen4::EFFORTS`]). The built-in default is "high".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultEffort(&'static str);
+
+impl Default for DefaultEffort {
+    fn default() -> Self {
+        Self("high")
+    }
+}
+
+impl DefaultEffort {
+    /// One of off, low, high, xhigh; anything else is None.
+    pub fn parse(s: &str) -> Option<Self> {
+        crate::encoder_qwen4::EFFORTS.into_iter().find(|e| *e == s).map(Self)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// Ruling d, for every Qwen4 route: a request with thinking enabled and no effort gets the server's
+/// `qwen4_default_effort`, unless that is off (then None: the encoder's own high).
+pub fn enabled_without_effort(default_effort: DefaultEffort) -> Option<&'static str> {
+    (default_effort.as_str() != "off").then(|| default_effort.as_str())
+}
+
+/// The message and tool preprocessing before the chat template renders, chosen by the checkpoint's
+/// `config.json` `model_type` ([`ChatFormat::from_model_type`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// `messages_for_template` and `tools_for_template` (Qwen3.8-Flash-Next, `model_type` "qwen4_exp").
+    #[default]
+    Qwen38,
+    /// `messages_for_template_qwen4`, tools as sent (Qwen4-35B-A3B, `model_type` "qwen4_moe").
+    Qwen4,
+}
+
+impl ChatFormat {
+    /// Exactly "qwen4_moe" is Qwen4; every other value keeps Qwen3.8's path (whose own `model_type`,
+    /// "qwen4_exp", also starts with "qwen4", so no prefix match).
+    pub fn from_model_type(model_type: Option<&str>) -> Self {
+        if model_type == Some("qwen4_moe") { Self::Qwen4 } else { Self::Qwen38 }
+    }
 }
 
 /// 64 MiB: a full 262,144-token prompt is a few MB of JSON, so this leaves room for overhead and tool schemas.
@@ -122,6 +181,55 @@ pub struct AppState {
     pub prompt_tokens_total: AtomicU64,
     pub generation_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
+    /// The tokenizer's id limit (max id + 1): a client-sent token id at or above it is a 400. dgx-serve-cuda sets it
+    /// from the tokenizer; tests and tools use `dgx_engine::VOCAB`-sized values (no padding) via [`DEFAULT_REAL_VOCAB`].
+    pub real_vocab: usize,
+}
+
+/// The padded vocabulary of the engine (`dgx_engine::VOCAB`): [`AppState::real_vocab`] when no tokenizer limit is known.
+pub const DEFAULT_REAL_VOCAB: usize = 248320;
+
+/// A 400 for the first prompt id at or above `real_vocab` (those rows of the lm_head and embedding are padding).
+pub(crate) fn check_prompt_ids(ids: impl IntoIterator<Item = u64>, real_vocab: usize) -> Result<(), ApiError> {
+    match ids.into_iter().find(|&i| i >= real_vocab as u64) {
+        Some(i) => Err(ApiError::bad_param(format!("prompt token id {i} is outside the vocabulary (ids are below {real_vocab})"), "prompt")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod grammar_error_tests {
+    use super::*;
+
+    #[test]
+    fn grammar_error_status() {
+        let e = ApiError::grammar(anyhow::anyhow!("the regex is 70000 bytes; the limit is 65536: shorten it"));
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(e.message, "structured output: the regex is 70000 bytes; the limit is 65536: shorten it");
+        let e = ApiError::grammar(anyhow::Error::new(crate::grammar::CompilerFailed));
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(e.message, "structured output: grammar compiler failed");
+        let e = ApiError::grammar(anyhow::Error::new(crate::grammar::CompileBusy { waited: std::time::Duration::from_secs(30) }));
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(e.message, "structured output: the grammar compiler is busy: no compile slot came free in 30 s; retry later");
+        let e = ApiError::grammar(anyhow::Error::new(crate::grammar::CompileTimeout { after: std::time::Duration::from_secs(10) }));
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(e.message, "structured output: the grammar did not compile within 10 s; simplify it, or retry later");
+    }
+}
+
+#[cfg(test)]
+mod prompt_id_tests {
+    use super::*;
+
+    #[test]
+    fn ids_at_or_above_the_limit_are_rejected() {
+        assert!(check_prompt_ids([0u64, 5, 99], 100).is_ok());
+        assert!(check_prompt_ids([0u64, 100], 100).is_err());
+        // Above u32::MAX: rejected before any `as u32` wrap could turn it into a small id.
+        assert!(check_prompt_ids([(1u64 << 32) + 5], 100).is_err());
+        assert!(check_prompt_ids(std::iter::empty::<u64>(), 100).is_ok());
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -153,6 +261,19 @@ pub struct ApiError {
 impl ApiError {
     pub(crate) fn bad(message: impl Into<String>) -> Self {
         Self { status: StatusCode::BAD_REQUEST, message: message.into(), param: None }
+    }
+    /// A grammar that did not compile: 400 (a limit, a syntax error), or 500 when the compiler itself panicked
+    /// (test: grammar_error_status below)
+    /// ([`CompilerFailed`](crate::grammar::CompilerFailed)).
+    pub(crate) fn grammar(e: anyhow::Error) -> Self {
+        let status = if e.is::<crate::grammar::CompilerFailed>() {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else if e.is::<crate::grammar::CompileBusy>() || e.is::<crate::grammar::CompileTimeout>() {
+            StatusCode::SERVICE_UNAVAILABLE // with Retry-After
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        Self { status, message: format!("structured output: {e}"), param: None }
     }
     pub(crate) fn bad_param(message: impl Into<String>, param: &str) -> Self {
         Self { status: StatusCode::BAD_REQUEST, message: message.into(), param: Some(param.into()) }
@@ -227,9 +348,36 @@ pub fn random_hex() -> String {
     out
 }
 
-/// 200 while the engine can serve, 503 otherwise (loading, or its worker stopped).
-async fn health(State(st): State<Arc<AppState>>) -> StatusCode {
-    if st.engine.healthy() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+/// 200 while the engine can serve, 503 otherwise (loading, or its worker stopped). A 200 has an
+/// empty body, or after a worker reset the engine's `degraded: ...` line.
+async fn health(State(st): State<Arc<AppState>>) -> (StatusCode, String) {
+    health_answer(st.engine.healthy(), st.engine.degraded())
+}
+
+/// /health's answer for the engine's state (see [`health`]).
+pub fn health_answer(healthy: bool, degraded: Option<String>) -> (StatusCode, String) {
+    if !healthy {
+        (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    } else {
+        (StatusCode::OK, degraded.unwrap_or_default())
+    }
+}
+
+/// The `/metrics` lines of the errors the engine contained.
+pub fn robust_metrics(c: &crate::engine::RobustCounters) -> String {
+    format!(
+        "# HELP dgx_worker_resets_total Times the worker reset itself after a device error with no lane.\n# TYPE dgx_worker_resets_total counter\n\
+         dgx_worker_resets_total {}\n\
+         # HELP dgx_lane_errors_total Requests stopped for a per-lane device error.\n# TYPE dgx_lane_errors_total counter\n\
+         dgx_lane_errors_total{{kind=\"nonfinite\"}} {}\n\
+         dgx_lane_errors_total{{kind=\"catchup\"}} {}\n\
+         # HELP dgx_nonfinite_cache_rejects_total Finished turns not cached because the insert check found a non-finite value.\n# TYPE dgx_nonfinite_cache_rejects_total counter\n\
+         dgx_nonfinite_cache_rejects_total {}\n\
+         # HELP dgx_prompt_snap_skipped_total Prompt-end snapshots not cached, by reason.\n# TYPE dgx_prompt_snap_skipped_total counter\n\
+         dgx_prompt_snap_skipped_total{{reason=\"rejected\"}} {}\n\
+         dgx_prompt_snap_skipped_total{{reason=\"check_busy\"}} {}\n",
+        c.worker_resets, c.lane_errors_nonfinite, c.lane_errors_catchup, c.nonfinite_cache_rejects, c.prompt_snap_rejected, c.prompt_snap_check_busy
+    )
 }
 
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -264,13 +412,17 @@ async fn metrics(State(st): State<Arc<AppState>>) -> String {
          vllm:num_requests_waiting{{model_name=\"{m}\"}} {}\n\
          # TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{{model_name=\"{m}\"}} {}\n\
          # TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{{model_name=\"{m}\"}} {}\n\
-         # TYPE dgx:requests_total counter\ndgx:requests_total{{model_name=\"{m}\"}} {}\n",
+         # TYPE dgx:requests_total counter\ndgx:requests_total{{model_name=\"{m}\"}} {}\n\
+         # HELP dgx_logprob_nonfinite_total Logprobs that were NaN or +inf (a bug; reported as -9999.0). -inf is not counted.\n# TYPE dgx_logprob_nonfinite_total counter\n\
+         dgx_logprob_nonfinite_total {}\n",
         st.engine.running(),
         st.engine.waiting(),
         st.prompt_tokens_total.load(Ordering::Relaxed),
         st.generation_tokens_total.load(Ordering::Relaxed),
         st.requests_total.load(Ordering::Relaxed),
-    )
+        LOGPROB_NONFINITE_TOTAL.load(Ordering::Relaxed),
+    ) + &robust_metrics(&st.engine.robust_counters())
+        + &crate::stream_budget::metrics_text()
 }
 
 // ── request parsing ──────────────────────────────────────────────────────────
@@ -323,12 +475,17 @@ pub(crate) struct ChatPrep {
     /// The request's accepted images, in prompt order (vision on only; empty
     /// otherwise). Each span's `<|image_pad|>` tokens are in `prompt`.
     pub(crate) media: Vec<MediaSpan>,
+    /// The client's thinking budget in tokens (`/v1/messages`
+    /// `thinking.budget_tokens`, validated there; None elsewhere, and when
+    /// thinking is off). See [`think_cap`].
+    pub(crate) think_budget: Option<u32>,
 }
 
 /// Renders and tokenizes a chat request (request parameters, chat template,
-/// tokenizer) and rejects a prompt that fills the context.
-fn prepare_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiError> {
-    let prep = render_chat(st, body)?;
+/// tokenizer) and rejects a prompt that fills the context. `raw`: the request
+/// body as received, when the route has it (Qwen4 reads numbers from it).
+fn prepare_chat(st: &AppState, body: &Value, raw: Option<&[u8]>) -> Result<ChatPrep, ApiError> {
+    let prep = render_chat_raw(st, body, raw)?;
     if prep.prompt.len() >= st.cfg.max_model_len {
         return Err(ApiError::bad(format!(
             "This model's maximum context length is {} tokens. However, your request has {} input tokens.",
@@ -339,17 +496,271 @@ fn prepare_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiError> {
     Ok(prep)
 }
 
-/// [`prepare_chat`] without the context-length check (token counting).
+/// [`prepare_chat`] without the context-length check (token counting), for a
+/// body built by the server (the Anthropic and Responses routes).
 pub(crate) fn render_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiError> {
+    render_chat_raw(st, body, None)
+}
+
+/// The Qwen4 prompt of a chat request ([`qwen4_prompt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4Prompt {
+    pub segments: Vec<crate::encoder_qwen4::Segment>,
+    /// Whether the generation starts inside a think block (effort other than "off").
+    pub thinking: bool,
+}
+
+/// Qwen4's accepted `reasoning_effort` names and the encoder level each one becomes (v1.1).
+/// The encoder's own four levels are kept as they are. The four OpenAI names that agent clients send
+/// are mapped: Qwen4 has no medium, so medium becomes high, Qwen4's default. Both routes read this one table
+/// ([`qwen4_effort`]); any other value is HTTP 400 ([`qwen4_effort_accepted`] names the table). It replaces the
+/// `qwen4_unknown_effort` setting, which treated an unknown value as absent and so ran it at the default effort.
+pub const QWEN4_EFFORT_MAP: [(&str, &str); 8] = [
+    ("off", "off"),
+    ("low", "low"),
+    ("high", "high"),
+    ("xhigh", "xhigh"),
+    ("none", "off"),
+    ("minimal", "low"),
+    ("medium", "high"),
+    ("max", "xhigh"),
+];
+
+/// The Qwen4 encoder level of a requested effort name ([`QWEN4_EFFORT_MAP`]); None for any other name.
+pub fn qwen4_effort(requested: &str) -> Option<&'static str> {
+    QWEN4_EFFORT_MAP.iter().find(|(name, _)| *name == requested).map(|(_, level)| *level)
+}
+
+/// The accepted names, for error messages and the startup line:
+/// "off, low, high, xhigh; mapped: none -> off, minimal -> low, medium -> high, max -> xhigh".
+pub fn qwen4_effort_accepted() -> String {
+    let (same, mapped): (Vec<_>, Vec<_>) = QWEN4_EFFORT_MAP.iter().partition(|(name, level)| name == level);
+    let same: Vec<&str> = same.iter().map(|(name, _)| *name).collect();
+    let mapped: Vec<String> = mapped.iter().map(|(name, level)| format!("{name} -> {level}")).collect();
+    format!("{}; mapped: {}", same.join(", "), mapped.join(", "))
+}
+
+/// Qwen4: a chat request's encoder segments. Messages and tools are read from `raw` with Python's
+/// JSON semantics ([`crate::pyjson::loads`]: integers of any size, floats parsed once) when the route kept the body;
+/// otherwise from `body`. Settings, each JSON null treated as absent: `reasoning_effort` and
+/// `add_generation_prompt` from the request's own fields, then `chat_template_kwargs`; `enable_thinking` from
+/// `chat_template_kwargs` only; `preserve_thinking` from `chat_template_kwargs`, then the server defaults `defaults`.
+/// The effort name goes through [`QWEN4_EFFORT_MAP`]; a name outside it, or a value that is not a string, is
+/// refused (HTTP 400). A request with neither an effort nor `enable_thinking` gets `default_effort` (operator
+/// decision 3, 12-15); the server default `enable_thinking` (false, for Qwen3.8) no longer applies to Qwen4.
+pub fn qwen4_prompt(
+    body: &Value,
+    raw: Option<&[u8]>,
+    defaults: &Map<String, Value>,
+    default_effort: DefaultEffort,
+) -> Result<Qwen4Prompt, crate::encoder_qwen4::Refusal> {
+    use crate::encoder_qwen4::{Refusal, RefusalClass, Settings, encode, shown};
+    use crate::pyjson::{Py, loads};
+    let bad = |class: RefusalClass, param: &'static str, m: String| Refusal { class, message: m, param };
+    let py = raw.and_then(|r| std::str::from_utf8(r).ok()).and_then(loads).unwrap_or_else(|| Py::from_json(body));
+    let Py::Dict(top) = &py else {
+        return Err(bad(RefusalClass::Malformed, "messages", "the request body must be an object".into()));
+    };
+    let field = |k: &str| top.iter().find(|(x, _)| x == k).map(|(_, v)| v);
+    let messages = match field("messages") {
+        Some(Py::List(m)) => m.as_slice(),
+        _ => return Err(bad(RefusalClass::Malformed, "messages", "messages is required".into())),
+    };
+    let tools = match field("tools") {
+        None | Some(Py::Null) => None,
+        Some(Py::List(t)) => Some(t.as_slice()),
+        Some(_) => return Err(bad(RefusalClass::Malformed, "tools", "tools must be a list".into())),
+    };
+    let nonnull = |v: Option<&Value>| v.filter(|v| !v.is_null()).cloned();
+    let ctk = body.get("chat_template_kwargs").and_then(Value::as_object);
+    let from_ctk = |k: &str| nonnull(ctk.and_then(|c| c.get(k)));
+    let request_effort = nonnull(body.get("reasoning_effort")).or_else(|| from_ctk("reasoning_effort"));
+    let effort = match &request_effort {
+        None => None,
+        Some(Value::String(e)) => match qwen4_effort(e) {
+            Some(level) => Some(level),
+            None => {
+                return Err(bad(
+                    RefusalClass::UnknownEffort,
+                    "reasoning_effort",
+                    format!(
+                        "unsupported reasoning_effort value {}; accepted: {}. Send one of these, or leave reasoning_effort out for the server's default ({})",
+                        shown(e),
+                        qwen4_effort_accepted(),
+                        default_effort.as_str()
+                    ),
+                ));
+            }
+        },
+        Some(v) => {
+            return Err(bad(
+                RefusalClass::UnknownEffort,
+                "reasoning_effort",
+                format!("reasoning_effort must be a string, got {}; send one of: {}", shown(&v.to_string()), qwen4_effort_accepted()),
+            ));
+        }
+    };
+    // The encoder's conflict message names the level; say which requested name it came from (minimal -> low).
+    let mapped_from = match &request_effort {
+        Some(Value::String(e)) if effort.is_some_and(|l| l != e.as_str()) => Some(format!(" (reasoning_effort {:?} is mapped to {:?})", e, effort.unwrap_or_default())),
+        _ => None,
+    };
+    let flag = |k: &'static str, v: Option<Value>| -> Result<Option<bool>, Refusal> {
+        match v {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(b)),
+            Some(_) => Err(bad(RefusalClass::Malformed, "chat_template_kwargs", format!("{k} must be a boolean"))),
+        }
+    };
+    let enable_thinking = from_ctk("enable_thinking");
+    // Neither an effort nor enable_thinking: the default effort. enable_thinking true and no effort: the default
+    // effort unless it is off (ruling d; [`enabled_without_effort`], shared with the Anthropic route), else the
+    // encoder's high. enable_thinking false: the encoder's off, so a request that works cannot meet a conflict.
+    let effort = match effort {
+        None if enable_thinking.is_none() => Some(default_effort.as_str()),
+        None if enable_thinking == Some(Value::Bool(true)) => enabled_without_effort(default_effort),
+        e => e,
+    };
+    let preserve = from_ctk("preserve_thinking").or_else(|| nonnull(defaults.get("preserve_thinking")));
+    let agp = nonnull(body.get("add_generation_prompt")).or_else(|| from_ctk("add_generation_prompt"));
+    let s = Settings {
+        enable_thinking: flag("enable_thinking", enable_thinking)?,
+        reasoning_effort: effort,
+        preserve_thinking: flag("preserve_thinking", preserve)?,
+        add_generation_prompt: flag("add_generation_prompt", agp)?.unwrap_or(true),
+    };
+    let e = encode(messages, tools, &s).map_err(|mut r| {
+        if r.class == RefusalClass::ThinkingConflict
+            && let Some(m) = &mapped_from
+        {
+            r.message.push_str(m);
+        }
+        r
+    })?;
+    Ok(Qwen4Prompt { segments: e.segments, thinking: e.effort != "off" })
+}
+
+/// Qwen3.8 only: refuse tool input that [`tools_for_template`] and [`messages_for_template`] would otherwise
+/// change silently (a bare tool lost its function, so the model never saw it; unusable call
+/// arguments became `{}`, so every parameter was dropped). The checks, each a 400 naming the index:
+/// - `tools[i]` must be an object with `type` absent or "function" and a `function` object whose `name` is a
+///   non-empty string (the OpenAI schema; the Anthropic and Responses routes always build this form);
+/// - `messages[i].tool_calls[j]` of an assistant message must have a `function` object, and its `arguments`
+///   must be a JSON object, a string that parses to a JSON object, or absent, null, or blank (no parameters).
+///   A JSON array, number, bool, or an unparsable string is refused.
+///
+/// `arguments` that is already an object (a dict) is accepted, as the template preprocessing has always kept it:
+/// the OpenAI schema says string, but other OpenAI-compatible servers accept a dict too. Qwen4's rules differ (its encoder
+/// also takes an array of objects) and are enforced by that encoder, so this runs on the Qwen3.8 path only.
+///
+/// A tool whose `type` is a string other than "function" (OpenAI "custom", or a client-side type an agent client
+/// sends) is not malformed: it is returned by index, and the caller leaves it out of the prompt with a warning, as
+/// v1 did not offer it to the model either. A non-string `type` is refused.
+pub(crate) fn validate_qwen38_tool_input(tools: &[Value], messages: &[Value]) -> Result<Vec<usize>, ApiError> {
+    let mut unknown = Vec::new();
+    for (i, t) in tools.iter().enumerate() {
+        let at = format!("tools[{i}]");
+        let Some(o) = t.as_object() else {
+            return Err(ApiError::bad_param(format!("{at}: each tool must be an object of the form {{\"type\": \"function\", \"function\": {{\"name\": ..., \"parameters\": ...}}}}"), "tools"));
+        };
+        match o.get("type") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s == "function" => {}
+            Some(Value::String(_)) => {
+                unknown.push(i);
+                continue;
+            }
+            Some(ty) => return Err(ApiError::bad_param(format!("{at}.type: must be a string, got {ty}"), "tools")),
+        }
+        check_function_tool(&at, o)?;
+    }
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(Value::Array(calls)) = m.get("tool_calls") else { continue };
+        for (j, c) in calls.iter().enumerate() {
+            let at = format!("messages[{i}].tool_calls[{j}]");
+            let Some(Value::Object(f)) = c.get("function") else {
+                return Err(ApiError::bad_param(format!("{at}.function: Field required"), "messages"));
+            };
+            let bad_args = |why: &str| ApiError::bad_param(format!("{at}.function.arguments: {why}"), "messages");
+            match f.get("arguments") {
+                None | Some(Value::Null | Value::Object(_)) => {}
+                Some(Value::String(s)) if s.trim().is_empty() => {}
+                Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+                    Ok(Value::Object(_)) => {}
+                    Ok(_) => return Err(bad_args("must be a JSON object (a string holding a JSON array or scalar is not accepted)")),
+                    Err(e) => return Err(bad_args(&format!("is not valid JSON ({e})"))),
+                },
+                Some(_) => return Err(bad_args("must be a JSON object, or a string holding one")),
+            }
+        }
+    }
+    Ok(unknown)
+}
+
+/// A function tool `o` (at `at`, e.g. `tools[2]`) must carry a `function` object whose `name` is a non-empty string;
+/// else HTTP 400 naming the index and the form to send. Shared by both models' checks.
+fn check_function_tool(at: &str, o: &Map<String, Value>) -> Result<(), ApiError> {
+    let Some(Value::Object(f)) = o.get("function") else {
+        return Err(ApiError::bad_param(
+            format!("{at}.function: Field required (a tool must be {{\"type\": \"function\", \"function\": {{\"name\": ..., \"parameters\": ...}}}}; name, description and parameters directly on the tool are not accepted)"),
+            "tools",
+        ));
+    };
+    if !f.get("name").and_then(Value::as_str).is_some_and(|n| !n.is_empty()) {
+        return Err(ApiError::bad_param(format!("{at}.function.name: Field required (a non-empty string)"), "tools"));
+    }
+    Ok(())
+}
+
+/// Qwen4: refuse a tool that says `"type": "function"` but has no usable `function` object (v1.1:
+/// `{"type": "function"}` alone was accepted, the encoder wrapped it as a function with no name,
+/// and the model answered that it could not use the tool). The same 400 as Qwen3.8's [`check_function_tool`].
+/// Every other tool form is left to the Qwen4 encoder, which follows the official encoder's rules. Call arguments are the encoder's too (it also takes an array of
+/// objects, and refuses invalid JSON and scalars).
+pub(crate) fn validate_qwen4_tools(tools: &[Value]) -> Result<(), ApiError> {
+    for (i, t) in tools.iter().enumerate() {
+        if let Some(o) = t.as_object()
+            && o.get("type").and_then(Value::as_str) == Some("function")
+        {
+            check_function_tool(&format!("tools[{i}]"), o)?;
+        }
+    }
+    Ok(())
+}
+
+/// The type of each left-out tool, for the warning line: `tools[2] (type "custom")`.
+fn left_out_tools(tools: &[Value], idx: &[usize]) -> String {
+    idx.iter().map(|&i| format!("tools[{i}] (type {})", tools[i]["type"])).collect::<Vec<_>>().join(", ")
+}
+
+/// [`render_chat`] for a body received as `raw`.
+pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -> Result<ChatPrep, ApiError> {
     let messages = body.get("messages").and_then(Value::as_array).ok_or_else(|| ApiError::bad_param("messages is required", "messages"))?;
     if messages.is_empty() {
         return Err(ApiError::bad_param("messages must not be empty", "messages"));
     }
-    let tools: Vec<Value> = match body.get("tools") {
+    let mut tools: Vec<Value> = match body.get("tools") {
         Some(Value::Array(t)) => t.clone(),
         Some(Value::Null) | None => Vec::new(),
         Some(_) => return Err(ApiError::bad_param("tools must be a list", "tools")),
     };
+    if st.cfg.chat_format == ChatFormat::Qwen4 {
+        validate_qwen4_tools(&tools)?;
+    }
+    if st.cfg.chat_format == ChatFormat::Qwen38 {
+        let unknown = validate_qwen38_tool_input(&tools, messages)?;
+        if !unknown.is_empty() {
+            eprintln!("dgx-server: warning: left out of the prompt, not a function tool: {}", left_out_tools(&tools, &unknown));
+            let mut i = 0;
+            tools.retain(|_| {
+                i += 1;
+                !unknown.contains(&(i - 1))
+            });
+        }
+    }
     let tool_choice = match body.get("tool_choice") {
         None | Some(Value::Null) => {
             if tools.is_empty() {
@@ -372,6 +783,20 @@ pub(crate) fn render_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiEr
     };
     if !matches!(tool_choice, ToolChoice::None | ToolChoice::Auto) && tools.is_empty() {
         return Err(ApiError::bad_param("When using `tool_choice`, `tools` must be set.", "tool_choice"));
+    }
+    let include_reasoning = body.get("include_reasoning").and_then(Value::as_bool).unwrap_or(true);
+    // Qwen4: the encoder's segments, each tokenized under its own flag; no chat template,
+    // Qwen4's own effort table ([`QWEN4_EFFORT_MAP`], in qwen4_prompt), no media handling (image and video parts
+    // are refused, D1).
+    if st.cfg.chat_format == ChatFormat::Qwen4 {
+        let q = qwen4_prompt(body, raw, &st.cfg.default_template_kwargs, st.cfg.qwen4_default_effort)
+            .map_err(|r| ApiError::bad_param(r.message, r.param))?;
+        let prompt = st.tok.encode_segments(&q.segments).map_err(|e| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("encoding the prompt segments failed: {e}"),
+            param: None,
+        })?;
+        return Ok(ChatPrep { prompt, thinking: q.thinking, tools, tool_choice, include_reasoning, media: Vec::new(), think_budget: None });
     }
     let effort = match body.get("reasoning_effort") {
         None | Some(Value::Null) => None,
@@ -405,15 +830,37 @@ pub(crate) fn render_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiEr
         Some(_) => vision_content(messages, &st.cfg.vision)?,
         None => (text_only_content(messages)?, Vec::new()),
     };
-    let msgs = messages_for_template(&msgs);
-    let tmpl_tools = if tools.is_empty() { None } else { Some(tools_for_template(&tools)) };
+    let (msgs, tmpl_tools) = match st.cfg.chat_format {
+        ChatFormat::Qwen38 => (messages_for_template(&msgs), (!tools.is_empty()).then(|| tools_for_template(&tools))),
+        // Qwen4: arguments normalised as Qwen's encoder reads them, tools as sent.
+        ChatFormat::Qwen4 => (messages_for_template_qwen4(&msgs), (!tools.is_empty()).then(|| Value::Array(tools.clone()))),
+    };
+    // The request's own text is encoded as plain text, not as control tokens (segment.rs). A request whose
+    // strings hold no control spelling renders and encodes as a whole, exactly as before.
+    let mask = {
+        // Assistant messages are the model's own earlier output: the template reads their `</think>` as it does
+        // for other servers, so they are neither checked nor marked.
+        let non_assistant = crate::segment::non_assistant(&msgs);
+        let mut inputs = vec![&non_assistant];
+        inputs.extend(tmpl_tools.as_ref());
+        crate::segment::Masker::new(&st.tok.control_strings(), &inputs)
+    };
+    let (msgs, tmpl_tools) = match &mask {
+        Some(m) => (m.mask_messages(&msgs), tmpl_tools.as_ref().map(|t| m.mask(t))),
+        None => (msgs, tmpl_tools),
+    };
+    let encode_err = |e: anyhow::Error| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("encoding the prompt failed: {e}"),
+        param: None,
+    };
     let prompt = match &st.vision {
         // A request with images renders with the sentinel template; every other
         // request renders exactly as with vision off.
         Some(v) if !media.is_empty() => {
             let text = v.template.render(&msgs, tmpl_tools.as_ref(), &kw).map_err(|e| ApiError::bad(e.0))?;
             let counts: Vec<usize> = media.iter().map(|m| m.tokens).collect();
-            let (prompt, offsets) = st.tok.encode_with_media(&text, &v.sentinel, &counts).map_err(|e| ApiError {
+            let (prompt, offsets) = st.tok.encode_with_media_masked(&text, &v.sentinel, &counts, mask.as_ref()).map_err(|e| ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("placing the request's images in the prompt failed: {e}"),
                 param: None,
@@ -425,11 +872,13 @@ pub(crate) fn render_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiEr
         }
         _ => {
             let text = st.template.render(&msgs, tmpl_tools.as_ref(), &kw).map_err(|e| ApiError::bad(e.0))?;
-            st.tok.encode(&text)
+            match &mask {
+                Some(m) => st.tok.encode_masked(&text, m).map_err(encode_err)?,
+                None => st.tok.encode(&text),
+            }
         }
     };
-    let include_reasoning = body.get("include_reasoning").and_then(Value::as_bool).unwrap_or(true);
-    Ok(ChatPrep { prompt, thinking, tools, tool_choice, include_reasoning, media })
+    Ok(ChatPrep { prompt, thinking, tools, tool_choice, include_reasoning, media, think_budget: None })
 }
 
 /// The text that stands in for content the text-only model cannot read (an
@@ -594,6 +1043,25 @@ fn stop_strings(body: &Value) -> Result<Vec<String>, ApiError> {
     }
 }
 
+/// `v` as an integer in `lo..=hi`: a JSON integer in its own width (i64 or u64), so a float
+/// (1.5, 1e30), a string and an out-of-range integer are all None.
+fn as_int(v: &Value, lo: i128, hi: i128) -> Option<i128> {
+    let Value::Number(n) = v else { return None };
+    let x = n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from))?;
+    (lo..=hi).contains(&x).then_some(x)
+}
+
+/// The optional integer field `name` of the request, checked in the width it was sent in: None when
+/// absent or null, HTTP 400 naming the field, the value and what is accepted (`accepted` follows
+/// "must be an integer") otherwise. The same error shape as `min_p`.
+fn int_param(body: &Value, name: &str, lo: i128, hi: i128, accepted: &str) -> Result<Option<i128>, ApiError> {
+    let Some(v) = body.get(name).filter(|v| !v.is_null()) else { return Ok(None) };
+    match as_int(v, lo, hi) {
+        Some(x) => Ok(Some(x)),
+        None => Err(ApiError::bad_param(format!("{name} must be an integer {accepted}, got {v}"), name)),
+    }
+}
+
 /// Sampling parameters of a request. With `clamp_max_tokens`, a `max_tokens`
 /// larger than the room left in the context is cut to that room (the
 /// Anthropic API, whose clients send a fixed output budget) instead of
@@ -601,34 +1069,50 @@ fn stop_strings(body: &Value) -> Result<Vec<String>, ApiError> {
 fn sampling(st: &AppState, body: &Value, prompt_len: usize, clamp_max_tokens: bool) -> Result<SamplingParams, ApiError> {
     reject_unsupported(body)?;
     let f = |k: &str| body.get(k).and_then(Value::as_f64);
-    if let Some(n) = body.get("n").and_then(Value::as_u64)
-        && n != 1 {
-            return Err(ApiError::bad_param("only n=1 is supported", "n"));
-        }
+    if let Some(v) = body.get("n").filter(|v| !v.is_null())
+        && v.as_u64() != Some(1)
+    {
+        return Err(ApiError::bad_param(format!("only n=1 is supported, got {v}"), "n"));
+    }
     let room = st.cfg.max_model_len.saturating_sub(prompt_len) as u64;
-    let mut max_tokens = body.get("max_completion_tokens").or_else(|| body.get("max_tokens")).and_then(Value::as_u64).unwrap_or(room);
+    // Both aliases are checked; a JSON null is absent and does not hide the other alias.
+    let completion_tokens = int_param(body, "max_completion_tokens", 1, u64::MAX as i128, "of at least 1")?;
+    let plain_tokens = int_param(body, "max_tokens", 1, u64::MAX as i128, "of at least 1")?;
+    let mut max_tokens = completion_tokens.or(plain_tokens).map_or(room, |n| n as u64);
     if clamp_max_tokens {
         max_tokens = max_tokens.min(room);
     }
     if max_tokens > room {
+        // Name the field the client sent: max_completion_tokens wins when both are given.
+        let field = if completion_tokens.is_some() { "max_completion_tokens" } else { "max_tokens" };
         return Err(ApiError::bad_param(
-            format!("max_tokens ({max_tokens}) plus the prompt ({prompt_len}) exceeds the maximum context length {}", st.cfg.max_model_len),
-            "max_tokens",
+            format!("{field} ({max_tokens}) plus the prompt ({prompt_len}) exceeds the maximum context length {}", st.cfg.max_model_len),
+            field,
         ));
     }
     let mut stop_ids = st.cfg.eos_token_ids.clone();
-    if let Some(Value::Array(a)) = body.get("stop_token_ids") {
-        stop_ids.extend(a.iter().filter_map(Value::as_u64).map(|x| x as u32));
+    match body.get("stop_token_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            for (i, v) in a.iter().enumerate() {
+                match as_int(v, 0, u32::MAX as i128) {
+                    Some(x) => stop_ids.push(x as u32),
+                    None => {
+                        return Err(ApiError::bad_param(format!("stop_token_ids[{i}] must be an integer from 0 to 4294967295, got {v}"), "stop_token_ids"));
+                    }
+                }
+            }
+        }
+        Some(v) => return Err(ApiError::bad_param(format!("stop_token_ids must be a list of integers from 0 to 4294967295, got {v}"), "stop_token_ids")),
     }
-    let top_logprobs = body.get("top_logprobs").and_then(Value::as_u64);
+    // Checked in the JSON number's own width, before any narrowing.
+    let top_logprobs = int_param(body, "top_logprobs", 0, 20, "from 0 to 20")?;
     let logprobs = match body.get("logprobs") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => Some(top_logprobs.unwrap_or(0) as u32),
-        Some(Value::Number(n)) => Some(n.as_u64().unwrap_or(0) as u32), // completions API: an int
-        _ => None,
+        Some(Value::Number(_)) => int_param(body, "logprobs", 0, 20, "from 0 to 20")?.map(|k| k as u32), // completions API: an int
+        Some(v) => return Err(ApiError::bad_param(format!("logprobs must be a boolean, or an integer from 0 to 20, got {v}"), "logprobs")),
     };
-    if logprobs.is_some_and(|k| k > 20) {
-        return Err(ApiError::bad_param("top_logprobs must be at most 20", "top_logprobs"));
-    }
     let min_p = match body.get("min_p") {
         None | Some(Value::Null) => 0.0,
         Some(v) => match v.as_f64() {
@@ -644,11 +1128,13 @@ fn sampling(st: &AppState, body: &Value, prompt_len: usize, clamp_max_tokens: bo
             None => return Err(ApiError::bad_param(format!("min_tokens must be a non-negative integer, got {v}"), "min_tokens")),
         },
     };
+    let top_k = int_param(body, "top_k", -1, i32::MAX as i128, "from -1 (off) to 2147483647")?;
+    let seed = int_param(body, "seed", 0, u64::MAX as i128, "from 0 to 18446744073709551615")?;
     Ok(SamplingParams {
         temperature: f("temperature").unwrap_or(st.cfg.default_temperature as f64) as f32,
         top_p: f("top_p").unwrap_or(st.cfg.default_top_p as f64) as f32,
-        top_k: body.get("top_k").and_then(Value::as_i64).unwrap_or(st.cfg.default_top_k as i64) as i32,
-        seed: body.get("seed").and_then(Value::as_u64),
+        top_k: top_k.map_or(st.cfg.default_top_k, |k| k as i32),
+        seed: seed.map(|s| s as u64),
         max_tokens: max_tokens as u32,
         stop_token_ids: stop_ids,
         ignore_eos: body.get("ignore_eos").and_then(Value::as_bool).unwrap_or(false),
@@ -679,6 +1165,39 @@ fn reject_unsupported(body: &Value) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+/// Tokens of max_tokens kept for a forced tool call after thinking: thinking
+/// ends (only `</think>` is allowed) once fewer than this many are left.
+/// Spec forced-tool-calls-after-thinking, open question 2 (value not final).
+pub(crate) const FORCED_CALL_RESERVE: u32 = 512;
+
+/// An unforced request's thinking budget is enforced (by a mask) only when it
+/// leaves more than this many tokens below max_tokens. See [`think_cap`].
+pub(crate) const UNFORCED_THINK_SLACK: u32 = 256;
+
+/// The request's thinking cap in tokens, or None for no thinking phase in its
+/// mask:
+/// - thinking off: None.
+/// - a forced tool call: the client's budget, but at most max_tokens less
+///   FORCED_CALL_RESERVE, so the call can complete. The request is a grammar
+///   lane anyway.
+/// - unforced, with a budget: the budget when max_tokens − budget >
+///   UNFORCED_THINK_SLACK. A masked lane drafts nothing for the whole request,
+///   so this costs speculative decoding, and only such requests pay it.
+///   Otherwise None: max_tokens already ends thinking within
+///   UNFORCED_THINK_SLACK tokens of the budget, and the request keeps drafting.
+/// - unforced, no budget: None (thinking runs to `</think>` or max_tokens).
+pub(crate) fn think_cap(forced: bool, thinking: bool, budget: Option<u32>, max_tokens: u32) -> Option<u32> {
+    if !thinking {
+        return None;
+    }
+    if forced {
+        let room = max_tokens.saturating_sub(FORCED_CALL_RESERVE);
+        return Some(budget.map_or(room, |b| b.min(room)));
+    }
+    let b = budget?;
+    (max_tokens.saturating_sub(b) > UNFORCED_THINK_SLACK).then_some(b)
 }
 
 /// `min_tokens` as a token mask: until the completion has that many tokens,
@@ -791,41 +1310,154 @@ impl Outcome {
 /// client is gone) cancels the request at once, as does dropping the future
 /// (the handle cancels on drop).
 pub(crate) async fn drive(st: &AppState, handle: RequestHandle, stops: Vec<String>, mut on_piece: impl FnMut(Piece) -> bool) -> Outcome {
-    drive_full(st, handle, stops, 0, |p, _| on_piece(p)).await
+    drive_inner(st, handle, stops, 0, false, |p, _| on_piece(p)).await
+}
+
+/// What a logprob that is not a finite number is reported as (OpenAI's convention for -inf): never JSON null.
+pub(crate) const LOGPROB_FLOOR: f32 = -9999.0;
+
+/// Logprobs that were NaN or +inf (a bug somewhere upstream), since the process started: `/metrics`
+/// `dgx_logprob_nonfinite_total`. -inf is not counted: it is a probability of zero.
+pub static LOGPROB_NONFINITE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A finite logprob, as is; -inf (zero probability) becomes [`LOGPROB_FLOOR`]; NaN and +inf (bugs) also become
+/// [`LOGPROB_FLOOR`], since JSON cannot carry them, but add one to `bad` so the caller counts and logs them.
+pub(crate) fn finite_logprob(x: f32, bad: &mut usize) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        if x.is_nan() || x == f32::INFINITY {
+            *bad += 1;
+        }
+        LOGPROB_FLOOR
+    }
+}
+
+/// Applies [`finite_logprob`] to a token's logprob and its alternatives; adds the bug count to `bad`.
+fn finite_logprobs(l: &mut TokenLogprobs, bad: &mut usize) {
+    l.logprob = finite_logprob(l.logprob, bad);
+    for (_, lp) in l.top.iter_mut() {
+        *lp = finite_logprob(*lp, bad);
+    }
+}
+
+/// Adds a request's NaN/+inf logprob count to [`LOGPROB_NONFINITE_TOTAL`]; the one log line for the request, or None
+/// when there were none. The caller prints it once per request, never per token.
+pub(crate) fn report_nonfinite_logprobs(request_id: u64, bad: usize) -> Option<String> {
+    if bad == 0 {
+        return None;
+    }
+    LOGPROB_NONFINITE_TOTAL.fetch_add(bad as u64, Ordering::Relaxed);
+    Some(format!("warning: request {request_id}: {bad} logprob value(s) were NaN or +inf and were reported as {LOGPROB_FLOOR}"))
+}
+
+#[cfg(test)]
+mod logprob_guard_tests {
+    use super::*;
+
+    #[test]
+    fn only_nan_and_plus_inf_count_as_bugs() {
+        let mut bad = 0;
+        assert_eq!(finite_logprob(-1.25, &mut bad), -1.25);
+        assert_eq!(finite_logprob(0.0, &mut bad), 0.0);
+        assert_eq!(finite_logprob(f32::NEG_INFINITY, &mut bad), LOGPROB_FLOOR);
+        assert_eq!(bad, 0, "-inf is a zero probability, not a bug");
+        assert_eq!(finite_logprob(f32::NAN, &mut bad), LOGPROB_FLOOR);
+        assert_eq!(finite_logprob(f32::INFINITY, &mut bad), LOGPROB_FLOOR);
+        assert_eq!(bad, 2);
+    }
+
+    #[test]
+    fn one_nan_is_counted_logged_once_and_the_json_is_valid() {
+        let before = LOGPROB_NONFINITE_TOTAL.load(Ordering::Relaxed);
+        let mut bad = 0;
+        let mut l = TokenLogprobs { logprob: f32::NAN, top: vec![(1, -0.5), (2, f32::NEG_INFINITY)] };
+        finite_logprobs(&mut l, &mut bad);
+        assert_eq!(bad, 1, "the NaN counts; the -inf alternative does not");
+        assert_eq!(l.logprob, LOGPROB_FLOOR);
+        assert_eq!(l.top, vec![(1, -0.5), (2, LOGPROB_FLOOR)]);
+        // One log line for the request (None when nothing was bad), and the metric moves by the count.
+        assert_eq!(report_nonfinite_logprobs(7, 0), None);
+        let line = report_nonfinite_logprobs(7, bad).expect("one line");
+        assert!(line.contains("request 7") && line.contains("1 logprob"), "{line}");
+        assert!(!line.contains('\n'));
+        assert_eq!(LOGPROB_NONFINITE_TOTAL.load(Ordering::Relaxed) - before, 1);
+        // The JSON a client sees parses and holds a number, never null.
+        let s = serde_json::json!({"logprob": l.logprob, "top": l.top}).to_string();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["logprob"], serde_json::json!(-9999.0));
+        assert!(v["top"][1][1].is_number());
+    }
 }
 
 /// [`drive`] with `min_tokens` (stop strings are not matched before the
 /// completion has that many tokens, counted in tokens) and, with each
 /// released piece, its token's id and logprobs (None for a token without).
+/// The outcome holds every token's logprobs ([`Outcome::logprobs`]), for the
+/// non-streaming responses.
 pub(crate) async fn drive_full(
+    st: &AppState,
+    handle: RequestHandle,
+    stops: Vec<String>,
+    min_tokens: u32,
+    on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
+) -> Outcome {
+    drive_inner(st, handle, stops, min_tokens, true, on_piece).await
+}
+
+/// [`drive_full`] for a streaming response: the outcome keeps no logprobs ([`Outcome::logprobs`] stays empty). A
+/// stream sends each token's logprobs with the piece it releases, so holding them all until the end would grow
+/// with the completion (a token with top-20 logprobs is about 1.5 KB in memory). The outcome still holds the token
+/// ids, the counts, the finish reason and the error, which the final events need.
+pub(crate) async fn drive_stream(
+    st: &AppState,
+    handle: RequestHandle,
+    stops: Vec<String>,
+    min_tokens: u32,
+    on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
+) -> Outcome {
+    drive_inner(st, handle, stops, min_tokens, false, on_piece).await
+}
+
+async fn drive_inner(
     st: &AppState,
     mut handle: RequestHandle,
     stops: Vec<String>,
     min_tokens: u32,
+    keep_logprobs: bool,
     mut on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
 ) -> Outcome {
     let mut det = Detokenizer::new();
     let mut filter = StopFilter::new(stops);
     let mut out = Outcome { completion_tokens: 0, token_ids: Vec::new(), logprobs: Vec::new(), finish: FinishReason::Length, stop_reason: None, error: None, unavailable: false, cached_tokens: 0 };
-    // For each token not yet released, in order, its index in out.logprobs: a
-    // released piece is the next such token, whole or cut by a stop string.
-    let mut unreleased: VecDeque<Option<usize>> = VecDeque::new();
+    // For each token not yet released, in order, its id and logprobs (None for a token without): a released
+    // piece is the next such token, whole or cut by a stop string. Only the tokens the stop filter holds back
+    // are here, so it stays short; `out.logprobs` (with `keep_logprobs`) keeps them all.
+    let mut unreleased: VecDeque<Option<(u32, TokenLogprobs)>> = VecDeque::new();
+    // NaN or +inf logprobs of this request (bugs; see [`report_nonfinite_logprobs`]).
+    let (request_id, mut bad_lp) = (handle.id, 0usize);
     while let Some(ev) = handle.next().await {
         match ev {
             EngineEvent::Token { id, logprobs } => {
                 out.completion_tokens += 1;
                 out.token_ids.push(id);
-                unreleased.push_back(logprobs.is_some().then_some(out.logprobs.len()));
-                if let Some(l) = logprobs {
-                    out.logprobs.push((id, l));
+                // Non-finite values become LOGPROB_FLOOR before either copy is taken, so the streamed and the
+                // kept entries agree.
+                let logprobs = logprobs.map(|mut l| {
+                    finite_logprobs(&mut l, &mut bad_lp);
+                    l
+                });
+                if keep_logprobs && let Some(l) = &logprobs {
+                    out.logprobs.push((id, l.clone()));
                 }
+                unreleased.push_back(logprobs.map(|l| (id, l)));
                 let text = det.push(&st.tok, id);
                 let piece = Piece { id: Some(id), text };
                 let released = if out.completion_tokens < min_tokens as usize { vec![piece] } else { filter.push(piece) };
                 let mut alive = true;
                 for p in released {
-                    let lp = unreleased.pop_front().flatten().map(|i| (out.logprobs[i].0, &out.logprobs[i].1));
-                    alive &= on_piece(p, lp);
+                    let lp = unreleased.pop_front().flatten();
+                    alive &= on_piece(p, lp.as_ref().map(|(i, l)| (*i, l)));
                 }
                 if !alive {
                     out.finish = FinishReason::Cancelled;
@@ -874,11 +1506,14 @@ pub(crate) async fn drive_full(
         for p in pieces {
             // Only a piece that came from a token has a logprobs entry; the
             // detokenizer's tail and text cut by a stop string have none.
-            let lp = if p.id.is_some() { unreleased.pop_front().flatten().map(|i| (out.logprobs[i].0, &out.logprobs[i].1)) } else { None };
-            on_piece(p, lp);
+            let lp = if p.id.is_some() { unreleased.pop_front().flatten() } else { None };
+            on_piece(p, lp.as_ref().map(|(i, l)| (*i, l)));
         }
     }
     out.cached_tokens = handle.cached_tokens();
+    if let Some(line) = report_nonfinite_logprobs(request_id, bad_lp) {
+        eprintln!("{line}");
+    }
     st.generation_tokens_total.fetch_add(out.completion_tokens as u64, Ordering::Relaxed);
     out
 }
@@ -887,11 +1522,11 @@ pub(crate) async fn drive_full(
 /// first. On a disconnect the generation future is dropped, and with it the
 /// request handle, which cancels the request at once, also during a prefill
 /// that has not produced a token for `drive` to notice the disconnect on.
-pub(crate) async fn until_closed<T>(tx: &mpsc::UnboundedSender<T>, generation: impl std::future::Future<Output = Outcome>) -> Option<Outcome> {
+pub(crate) async fn until_closed(tx: &impl crate::stream_budget::ClosedSignal, generation: impl std::future::Future<Output = Outcome>) -> Option<Outcome> {
     tokio::select! {
         biased;
         out = generation => Some(out),
-        _ = tx.closed() => None,
+        _ = tx.closed_signal() => None,
     }
 }
 
@@ -907,6 +1542,15 @@ fn token_str(st: &AppState, id: u32, as_ids: bool) -> String {
     if as_ids { format!("token_id:{id}") } else { st.tok.decode(&[id]) }
 }
 
+/// The `logprobs` object of a chat response, streamed or not (the same entries in both). Which tokens have an entry:
+/// - a token whose text is returned, whole or in part: a token a stop string cuts, so that part of its text is
+///   returned and part is in the stop string, has its entry; a token the stop string removes entirely has none,
+///   and neither has a token generated after the stop;
+/// - the end-of-turn token has its entry;
+/// - with `include_reasoning` false, a token sampled while the model is reasoning has none (its entry names the
+///   hidden token and its top alternatives), nor does the `</think>` token.
+///
+/// The callbacks of [`drive_stream`] apply this: they receive the entry of each released piece.
 fn chat_logprobs(st: &AppState, lps: &[(u32, TokenLogprobs)], k: u32, as_ids: bool) -> Value {
     let content: Vec<Value> = lps
         .iter()
@@ -952,8 +1596,8 @@ pub(crate) struct ChatRun {
 /// Renders a chat request (OpenAI form), builds its sampling parameters,
 /// stop strings, grammar and parser options, and submits it. Both the OpenAI
 /// and the Anthropic chat endpoints start generation here.
-pub(crate) fn start_chat(st: &AppState, body: &Value, clamp_max_tokens: bool) -> Result<ChatRun, ApiError> {
-    let prep = prepare_chat(st, body)?;
+pub(crate) fn start_chat(st: &AppState, body: &Value, raw: Option<&[u8]>, clamp_max_tokens: bool) -> Result<ChatRun, ApiError> {
+    let prep = prepare_chat(st, body, raw)?;
     submit_chat(st, body, prep, clamp_max_tokens)
 }
 
@@ -968,9 +1612,17 @@ pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max
         params.stop_token_ids.push(st.grammars.tool_call_end);
     }
     let stops = stop_strings(body)?;
-    let grammar = match grammar_spec(body, Some(&prep))? {
-        Some(spec) => Some(st.grammars.compile(&spec).map_err(|e| ApiError::bad(format!("structured output: {e}")))?),
-        None => None,
+    // A forced tool call with thinking on thinks first, then calls: the tool
+    // grammar applies from `</think>`. Thinking is capped by think_cap.
+    let spec = grammar_spec(body, Some(&prep))?;
+    let forced = matches!(spec, Some(GrammarSpec::NamedTool { .. } | GrammarSpec::AnyTools(_) | GrammarSpec::OneOfTools(_)));
+    let cap = think_cap(forced, prep.thinking, prep.think_budget, params.max_tokens);
+    let bad = ApiError::grammar;
+    let grammar = match (spec, cap) {
+        (Some(spec), Some(c)) if forced => Some(st.grammars.compile_after_thinking(&spec, c, params.stop_token_ids.clone()).map_err(bad)?),
+        (Some(spec), _) => Some(st.grammars.compile(&spec).map_err(bad)?),
+        (None, Some(c)) => st.grammars.think_cap_only(c),
+        (None, None) => None,
     };
     let grammar = min_tokens_mask(grammar, &params);
     let min_tokens = params.min_tokens;
@@ -993,9 +1645,26 @@ pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max
     Ok(ChatRun { prep, handle, stops, opt, want_lp, min_tokens })
 }
 
-async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+/// `Json<Value>` that also keeps the body's bytes. The bytes are read first, then the same `Json` extractor runs on
+/// them, so content-type checks and rejections are axum's own.
+pub(crate) struct JsonRaw(pub(crate) Value, pub(crate) axum::body::Bytes);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonRaw {
+    type Rejection = axum::extract::rejection::JsonRejection;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let first = axum::extract::Request::from_parts(parts.clone(), body);
+        let bytes = <axum::body::Bytes as axum::extract::FromRequest<S>>::from_request(first, state).await?;
+        let again = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+        let Json(v) = <Json<Value> as axum::extract::FromRequest<S>>::from_request(again, state).await?;
+        Ok(JsonRaw(v, bytes))
+    }
+}
+
+async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> ApiResult {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let ChatRun { prep, handle, stops, opt, want_lp, min_tokens } = start_chat(&st, &body, false)?;
+    let ChatRun { prep, handle, stops, opt, want_lp, min_tokens } = start_chat(&st, &body, Some(&raw), false)?;
     let as_ids = body.get("return_tokens_as_token_ids").and_then(Value::as_bool).unwrap_or(false);
     let return_ids = body.get("return_token_ids").and_then(Value::as_bool).unwrap_or(false);
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -1007,7 +1676,14 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiRe
 
     if !stream {
         let mut sp = StreamParser::new(opt);
-        let out = drive_full(&st, handle, stops, min_tokens, |p, _| {
+        // The logprobs entries are collected here, by the rule the streaming path uses (see `chat_logprobs`), so a
+        // streamed and a non-streamed response carry the same entries.
+        let mut kept_lp: Vec<(u32, TokenLogprobs)> = Vec::new();
+        let out = drive_stream(&st, handle, stops, min_tokens, |p, lp| {
+            let hidden = !prep.include_reasoning && sp.in_reasoning();
+            if let (Some(_), Some((tid, l)), false) = (want_lp, lp, hidden) {
+                kept_lp.push((tid, l.clone()));
+            }
             match p.id {
                 Some(i) => sp.push(&st.qwen3, &st.tok, i, &p.text),
                 None => sp.push_text(&st.qwen3, &p.text),
@@ -1024,7 +1700,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiRe
         let has_calls = msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
         let mut choice = json!({
             "index": 0, "message": msg,
-            "logprobs": want_lp.filter(|_| prep.include_reasoning).map(|k| chat_logprobs(&st, &out.logprobs, k, as_ids)),
+            "logprobs": want_lp.map(|k| chat_logprobs(&st, &kept_lp, k, as_ids)),
             "finish_reason": resolve_finish(out.finish, has_calls, &prep.tool_choice),
             "stop_reason": out.stop_reason,
         });
@@ -1045,17 +1721,19 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiRe
     // Streaming: a task drives generation and sends SSE events; when the
     // client disconnects, the receiver is dropped, and `until_closed` drops
     // the generation future (or a failed send ends it), which drops the
-    // handle and cancels the request.
-    let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    // handle and cancels the request. The channel counts the bytes the client has not read: over the budget
+    // (`stream_budget`), a send fails like a disconnect, after one error event and `[DONE]`.
+    let (tx, rx) = crate::stream_budget::channel(crate::stream_budget::stream_budget_bytes(), crate::stream_budget::openai_terminal());
     let st2 = st.clone();
     tokio::spawn(async move {
+        // The data of one chunk event.
         let chunk = |delta: Value, finish: Option<Value>, extra: Option<(&str, Value)>| {
             let mut c = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                                "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]});
             if let Some((k, v)) = extra {
                 c["choices"][0][k] = v;
             }
-            Event::default().data(c.to_string())
+            c.to_string()
         };
         // The role chunk goes out with the first generated piece, on the
         // first engine output, not when the request is accepted. Clients
@@ -1089,20 +1767,35 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiRe
             }
             let lp = want_lp.map(|k| ("logprobs", chat_logprobs(&st2, &pending_lp[..], k, as_ids)));
             pending_lp.clear();
-            tx2.send(Ok(chunk(Value::Object(delta), None, lp))).is_ok()
+            tx2.send_data(chunk(Value::Object(delta), None, lp))
         };
         let mut alive = true;
-        let generation = drive_full(&st2, handle, stops, min_tokens, |p, lp| {
+        // Streaming keeps no per-token logprobs in the outcome: each chunk carries the ones behind its delta
+        // (`pending_lp`), and the final chunk the rest. The outcome keeps the token ids (`return_ids`) and counts.
+        let generation = drive_stream(&st2, handle, stops, min_tokens, |p, lp| {
             if !alive || tx.is_closed() {
                 alive = false;
                 return false;
             }
-            if let (Some(_), Some((tid, l))) = (want_lp, lp) {
+            // A token sampled while the parser is in reasoning that the request hides (include_reasoning off) has
+            // no logprobs entry: the entry names the token and its top alternatives, which are hidden reasoning
+            // text. (The non-streaming response sends no logprobs at all for such a request.) This covers the
+            // `</think>` token, sampled at a reasoning position, and tokens whose text the parser holds back.
+            let hidden = !include_reasoning && sp.in_reasoning();
+            if let (Some(_), Some((tid, l)), false) = (want_lp, lp, hidden) {
                 pending_lp.push((tid, l.clone()));
+            }
+            // Logprobs held for the next chunk (a tool call or a stop string being held) count against the
+            // stream's budget with the queued events.
+            if let Some(k) = want_lp
+                && !tx.check_held(pending_lp.len() * held_entry_bytes(k))
+            {
+                alive = false;
+                return false;
             }
             if !role_sent {
                 role_sent = true;
-                if tx.send(Ok(role_chunk.clone())).is_err() {
+                if !tx.send_data(role_chunk.clone()) {
                     alive = false;
                     return false;
                 }
@@ -1119,11 +1812,11 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiRe
             return;
         }
         if let Some(e) = &out.error {
-            let _ = tx.send(Ok(Event::default().data(json!({"error": {"message": e, "code": out.error_status().as_u16()}}).to_string())));
-            let _ = tx.send(Ok(Event::default().data("[DONE]")));
+            tx.send_data(json!({"error": {"message": e, "code": out.error_status().as_u16()}}).to_string());
+            tx.send_data("[DONE]".into());
             return;
         }
-        if !role_sent && tx.send(Ok(role_chunk)).is_err() {
+        if !role_sent && !tx.send_data(role_chunk) {
             return;
         }
         let d = sp.finish(&st2.qwen3, "");
@@ -1137,18 +1830,41 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiRe
             if return_ids {
                 c["choices"][0]["token_ids"] = json!(out.token_ids);
             }
-            last = Event::default().data(c.to_string());
+            last = c.to_string();
         }
-        let _ = tx.send(Ok(last));
+        tx.send_data(last);
         if include_usage {
             let u = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [],
                            "usage": {"prompt_tokens": prompt_len, "total_tokens": prompt_len + out.completion_tokens,
                                      "completion_tokens": out.completion_tokens, "prompt_tokens_details": {"cached_tokens": out.cached_tokens}}});
-            let _ = tx.send(Ok(Event::default().data(u.to_string())));
+            tx.send_data(u.to_string());
         }
-        let _ = tx.send(Ok(Event::default().data("[DONE]")));
+        tx.send_data("[DONE]".into());
     });
-    Ok(Sse::new(UnboundedReceiverStream::new(rx)).into_response())
+    Ok(Sse::new(rx).into_response())
+}
+
+/// The serialized size, estimated, of one held token's logprobs with `k` top alternatives in a chat chunk (the token, its
+/// logprob and bytes, and per alternative a token string, a logprob and a bytes array: 70 to 100 bytes). For the
+/// stream budget; the queued events are counted exactly, these are held and not yet serialized.
+fn held_entry_bytes(k: u32) -> usize {
+    120 + 90 * k as usize
+}
+
+#[cfg(test)]
+mod pending_logprobs_tests {
+    use super::held_entry_bytes;
+
+    // By the estimate held_entry_bytes(20) = 1,920 bytes, held tool-call logprobs reach the default 16 MiB budget after
+    // 16,777,216 / 1,920 = 8,738 tokens at top-20, not at max_tokens. The estimate is above the measured 1,655-byte
+    // top-20 event with its envelope (tests/stream_budget.rs), so the held count trips the budget early, not late.
+    #[test]
+    fn held_entries_reach_the_default_budget_long_before_max_tokens() {
+        let budget = crate::stream_budget::DEFAULT_STREAM_BUDGET_BYTES;
+        assert!(held_entry_bytes(20) * 8_800 > budget && held_entry_bytes(20) * 8_000 < budget);
+        assert!(held_entry_bytes(20) * 262_144 > budget * 20);
+        assert!(held_entry_bytes(0) < held_entry_bytes(1));
+    }
 }
 
 /// The reported finish reason: "stop" becomes "tool_calls" when the output made tool calls that tool_choice did not name.
@@ -1179,7 +1895,10 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let prompt: Vec<u32> = match body.get("prompt") {
         Some(Value::String(s)) => st.tok.encode(s),
-        Some(Value::Array(a)) if a.iter().all(Value::is_u64) => st.tok.without_media(a.iter().map(|v| v.as_u64().unwrap() as u32).collect()),
+        Some(Value::Array(a)) if a.iter().all(Value::is_u64) => {
+            check_prompt_ids(a.iter().map(|v| v.as_u64().unwrap()), st.real_vocab)?;
+            st.tok.without_media(a.iter().map(|v| v.as_u64().unwrap() as u32).collect())
+        }
         Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => st.tok.encode(a[0].as_str().unwrap()),
         _ => return Err(ApiError::bad_param("prompt must be a string or a list of token ids (one prompt)", "prompt")),
     };
@@ -1197,7 +1916,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     let params = sampling(&st, &body, prompt.len(), false)?;
     let stops = stop_strings(&body)?;
     let grammar = match grammar_spec(&body, None)? {
-        Some(spec) => Some(st.grammars.compile(&spec).map_err(|e| ApiError::bad(format!("structured output: {e}")))?),
+        Some(spec) => Some(st.grammars.compile(&spec).map_err(ApiError::grammar)?),
         None => None,
     };
     let grammar = min_tokens_mask(grammar, &params);
@@ -1211,12 +1930,14 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     let id = format!("cmpl-{}", random_hex());
     let created = now();
     let model = st.cfg.model_name.clone();
-    let lp_json = |st: &AppState, lps: &[(u32, TokenLogprobs)], k: u32| {
-        let tokens: Vec<String> = lps.iter().map(|(i, _)| st.tok.decode(&[*i])).collect();
+    // As the chat route: "token_id:<id>" strings in place of decoded text (clients read output ids from here).
+    let as_ids = body.get("return_tokens_as_token_ids").and_then(Value::as_bool).unwrap_or(false);
+    let lp_json = move |st: &AppState, lps: &[(u32, TokenLogprobs)], k: u32| {
+        let tokens: Vec<String> = lps.iter().map(|(i, _)| token_str(st, *i, as_ids)).collect();
         let tlp: Vec<f32> = lps.iter().map(|(_, l)| l.logprob).collect();
         let top: Vec<Value> = lps
             .iter()
-            .map(|(_, l)| Value::Object(l.top.iter().take(k as usize).map(|(t, lp)| (st.tok.decode(&[*t]), json!(lp))).collect()))
+            .map(|(_, l)| Value::Object(l.top.iter().take(k as usize).map(|(t, lp)| (token_str(st, *t, as_ids), json!(lp))).collect()))
             .collect();
         json!({"tokens": tokens, "token_logprobs": tlp, "top_logprobs": top, "text_offset": null})
     };
@@ -1239,14 +1960,14 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
                       "prompt_tokens_details": {"cached_tokens": out.cached_tokens}}});
         return Ok(Json(resp).into_response());
     }
-    let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let (tx, rx) = crate::stream_budget::channel(crate::stream_budget::stream_budget_bytes(), crate::stream_budget::openai_terminal());
     let st2 = st.clone();
     tokio::spawn(async move {
         let mut alive = true;
         // With logprobs: those of the tokens no chunk has carried yet (an EOS
         // or an empty piece sends none; they go with the next chunk).
         let mut pending_lp: Vec<(u32, TokenLogprobs)> = Vec::new();
-        let generation = drive_full(&st2, handle, stops, min_tokens, |p, lp| {
+        let generation = drive_stream(&st2, handle, stops, min_tokens, |p, lp| {
             if !alive || tx.is_closed() {
                 alive = false;
                 return false;
@@ -1261,7 +1982,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
             pending_lp.clear();
             let c = json!({"id": id, "object": "text_completion", "created": created, "model": model,
                            "choices": [{"index": 0, "text": p.text, "logprobs": lps, "finish_reason": null}]});
-            alive = tx.send(Ok(Event::default().data(c.to_string()))).is_ok();
+            alive = tx.send_data(c.to_string());
             alive
         });
         let Some(out) = until_closed(&tx, generation).await else { return };
@@ -1269,30 +1990,30 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
             return;
         }
         if let Some(e) = &out.error {
-            let _ = tx.send(Ok(Event::default().data(json!({"error": {"message": e, "code": out.error_status().as_u16()}}).to_string())));
-            let _ = tx.send(Ok(Event::default().data("[DONE]")));
+            tx.send_data(json!({"error": {"message": e, "code": out.error_status().as_u16()}}).to_string());
+            tx.send_data("[DONE]".into());
             return;
         }
         let lps = want_lp.map(|k| lp_json(&st2, &pending_lp, k));
         let c = json!({"id": id, "object": "text_completion", "created": created, "model": model,
                        "choices": [{"index": 0, "text": "", "logprobs": lps, "finish_reason": finish_str(out.finish), "stop_reason": out.stop_reason}]});
-        let _ = tx.send(Ok(Event::default().data(c.to_string())));
+        tx.send_data(c.to_string());
         if include_usage {
             let u = json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [],
                            "usage": {"prompt_tokens": prompt_len, "total_tokens": prompt_len + out.completion_tokens, "completion_tokens": out.completion_tokens,
                                      "prompt_tokens_details": {"cached_tokens": out.cached_tokens}}});
-            let _ = tx.send(Ok(Event::default().data(u.to_string())));
+            tx.send_data(u.to_string());
         }
-        let _ = tx.send(Ok(Event::default().data("[DONE]")));
+        tx.send_data("[DONE]".into());
     });
-    Ok(Sse::new(UnboundedReceiverStream::new(rx)).into_response())
+    Ok(Sse::new(rx).into_response())
 }
 
 // ── /tokenize, /detokenize ───────────────────────────────────────────────────
 
-async fn tokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+async fn tokenize(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> ApiResult {
     let tokens = if body.get("messages").is_some() {
-        prepare_chat(&st, &body)?.prompt
+        prepare_chat(&st, &body, Some(&raw))?.prompt
     } else if let Some(Value::String(p)) = body.get("prompt") {
         st.tok.encode(p)
     } else {
@@ -1302,13 +2023,180 @@ async fn tokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> A
 }
 
 async fn detokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
-    let ids: Vec<u32> = body
+    let raw: Vec<u64> = body
         .get("tokens")
         .and_then(Value::as_array)
         .ok_or_else(|| ApiError::bad_param("tokens is required", "tokens"))?
         .iter()
         .filter_map(Value::as_u64)
-        .map(|x| x as u32)
         .collect();
+    // An id at or above the tokenizer's limit is a 400, not an empty string or a wrapped id.
+    check_prompt_ids(raw.iter().copied(), st.real_vocab).map_err(|mut e| {
+        e.param = Some("tokens".into());
+        e.message = e.message.replace("prompt token id", "token id");
+        e
+    })?;
+    let ids: Vec<u32> = raw.into_iter().map(|x| x as u32).collect();
     Ok(Json(json!({"prompt": st.tok.decode(&ids)})).into_response())
+}
+
+#[cfg(test)]
+mod robust_tests {
+    use super::{StatusCode, health_answer, robust_metrics};
+    use crate::engine::RobustCounters;
+
+    #[test]
+    fn health_keeps_its_codes_and_says_degraded_with_a_200() {
+        assert_eq!(health_answer(true, None), (StatusCode::OK, String::new()), "ok is an empty 200, as before");
+        assert_eq!(health_answer(false, None), (StatusCode::SERVICE_UNAVAILABLE, String::new()), "warm-up and a stopped worker stay 503");
+        let d = "degraded: worker reset at 2026-12-16T00:24:05Z, device error 0x1".to_string();
+        assert_eq!(health_answer(true, Some(d.clone())), (StatusCode::OK, d));
+        assert_eq!(health_answer(false, Some("degraded: x".into())).0, StatusCode::SERVICE_UNAVAILABLE, "a stopped worker wins");
+    }
+
+    #[test]
+    fn metrics_list_the_reset_and_lane_error_counters() {
+        let m = robust_metrics(&RobustCounters { worker_resets: 2, lane_errors_nonfinite: 3, lane_errors_catchup: 4, nonfinite_cache_rejects: 5, prompt_snap_rejected: 6, prompt_snap_check_busy: 7 });
+        assert!(m.contains("dgx_prompt_snap_skipped_total{reason=\"rejected\"} 6\ndgx_prompt_snap_skipped_total{reason=\"check_busy\"} 7\n"), "{m}");
+        assert!(m.contains("# TYPE dgx_nonfinite_cache_rejects_total counter\ndgx_nonfinite_cache_rejects_total 5\n"), "{m}");
+        assert!(m.contains("# TYPE dgx_worker_resets_total counter\ndgx_worker_resets_total 2\n"), "{m}");
+        assert!(m.contains("dgx_lane_errors_total{kind=\"nonfinite\"} 3\n"), "{m}");
+        assert!(m.contains("dgx_lane_errors_total{kind=\"catchup\"} 4\n"), "{m}");
+        assert!(robust_metrics(&RobustCounters::default()).contains("dgx_worker_resets_total 0\n"), "present at zero");
+    }
+}
+
+#[cfg(test)]
+mod tool_input_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn good_tools() -> Vec<Value> {
+        vec![
+            json!({"type": "function", "function": {"name": "read_file", "description": "Read.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}),
+            json!({"function": {"name": "no_type"}}),
+        ]
+    }
+
+    fn calls(args: Value) -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "f", "arguments": args}}]}),
+        ]
+    }
+
+    fn refused(tools: &[Value], msgs: &[Value]) -> ApiError {
+        let e = validate_qwen38_tool_input(tools, msgs).expect_err("must be refused");
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        e
+    }
+
+    #[test]
+    fn bare_tool_is_refused_with_its_index() {
+        let mut t = good_tools();
+        t.push(json!({"name": "bare", "description": "d", "parameters": {"type": "object"}}));
+        let e = refused(&t, &[]);
+        assert!(e.message.starts_with("tools[2].function: Field required"), "{}", e.message);
+        assert_eq!(e.param.as_deref(), Some("tools"));
+    }
+
+    #[test]
+    fn tool_without_a_function_name_is_refused() {
+        for f in [json!({"description": "d"}), json!({"name": ""}), json!({"name": 3})] {
+            let e = refused(&[json!({"type": "function", "function": f})], &[]);
+            assert!(e.message.starts_with("tools[0].function.name"), "{}", e.message);
+        }
+        assert!(refused(&[json!("read_file")], &[]).message.starts_with("tools[0]"));
+        assert!(refused(&[json!({"type": 7, "function": {"name": "x"}})], &[]).message.starts_with("tools[0].type"));
+    }
+
+    /// Agent clients send tool types other than "function" (OpenAI "custom", client-side tools): not malformed, so
+    /// they are returned for leaving out with a warning, not refused; the function tools around them are still checked.
+    #[test]
+    fn unknown_tool_types_are_left_out_not_refused() {
+        let mut t = good_tools();
+        t.insert(1, json!({"type": "custom", "name": "apply_patch", "description": "d"}));
+        t.push(json!({"type": "text_editor_20250124", "name": "str_replace_editor"}));
+        assert_eq!(validate_qwen38_tool_input(&t, &[]).unwrap(), vec![1, 3]);
+        assert_eq!(left_out_tools(&t, &[1, 3]), "tools[1] (type \"custom\"), tools[3] (type \"text_editor_20250124\")");
+        t.push(json!({"type": "function", "function": {"name": ""}}));
+        assert!(refused(&t, &[]).message.starts_with("tools[4].function.name"));
+    }
+
+    /// Qwen4 (v1.1): a tool that says "function" without a usable function object is the same 400 as on
+    /// Qwen3.8; the forms the Qwen4 encoder handles itself (no type, other types, bare dicts) pass through.
+    #[test]
+    fn qwen4_function_tool_without_a_function_is_refused() {
+        let e = validate_qwen4_tools(&[json!({"type": "function"})]).expect_err("R1: bare {type: function}");
+        assert_eq!((e.status, e.param.as_deref()), (StatusCode::BAD_REQUEST, Some("tools")));
+        assert!(e.message.starts_with("tools[0].function: Field required (a tool must be {\"type\": \"function\""), "{}", e.message);
+        let e = validate_qwen4_tools(&[good_tools()[0].clone(), json!({"type": "function", "name": "f", "parameters": {}})]).unwrap_err();
+        assert!(e.message.starts_with("tools[1].function: Field required"), "{}", e.message);
+        for f in [json!({"description": "d"}), json!({"name": ""}), json!({"name": 3}), json!("f")] {
+            let e = validate_qwen4_tools(&[json!({"type": "function", "function": f})]).unwrap_err();
+            assert!(e.message.starts_with("tools[0].function"), "{f}: {}", e.message);
+        }
+        // Left to the encoder: good tools, a tool with no type, another type, a non-object.
+        validate_qwen4_tools(&good_tools()).unwrap();
+        for t in [json!({"description": "no name"}), json!({"type": "custom", "name": "x"}), json!("read_file"), json!({"type": 7})] {
+            validate_qwen4_tools(&[t.clone()]).unwrap_or_else(|e| panic!("{t}: {}", e.message));
+        }
+    }
+
+    #[test]
+    fn arguments_that_are_not_a_json_object_are_refused_with_their_index() {
+        for bad in [json!("{not json"), json!("[1, 2]"), json!("3"), json!("\"s\""), json!("null"), json!([{"a": 1}]), json!(7), json!(true)] {
+            let e = refused(&[], &calls(bad.clone()));
+            assert!(e.message.starts_with("messages[1].tool_calls[1].function.arguments:"), "{bad}: {}", e.message);
+            assert_eq!(e.param.as_deref(), Some("messages"));
+        }
+        let m = [json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function"}]})];
+        assert!(refused(&[], &m).message.starts_with("messages[0].tool_calls[0].function"));
+    }
+
+    /// The thinking cap: an unforced budget is masked only
+    /// when max_tokens − budget > UNFORCED_THINK_SLACK (one side of the
+    /// boundary each way); a forced call always thinks under a cap that leaves
+    /// FORCED_CALL_RESERVE for the call; thinking off has no cap.
+    #[test]
+    fn think_cap_masks_only_a_budget_that_can_bind() {
+        let s = UNFORCED_THINK_SLACK;
+        assert_eq!(think_cap(false, true, Some(1000), 1000 + s + 1), Some(1000), "binds: masked");
+        assert_eq!(think_cap(false, true, Some(1000), 1000 + s), None, "max_tokens bounds it: drafting kept");
+        assert_eq!(think_cap(false, true, None, 4096), None);
+        assert_eq!(think_cap(false, false, Some(10), 4096), None);
+        let r = FORCED_CALL_RESERVE;
+        assert_eq!(think_cap(true, true, None, 4096), Some(4096 - r));
+        assert_eq!(think_cap(true, true, Some(100), 4096), Some(100));
+        assert_eq!(think_cap(true, true, Some(4000), 4096), Some(4096 - r));
+        assert_eq!(think_cap(true, true, None, r - 1), Some(0), "no room: only </think>, then the call");
+        assert_eq!(think_cap(true, false, None, 4096), None);
+    }
+
+    #[test]
+    fn well_formed_input_is_accepted_and_renders_as_before() {
+        for ok in [json!("{\"path\": \"x\"}"), json!({"path": "x"}), json!(""), json!("  "), Value::Null] {
+            validate_qwen38_tool_input(&good_tools(), &calls(ok.clone())).unwrap_or_else(|e| panic!("{ok}: {}", e.message));
+        }
+        // No arguments key at all, a tool message, and a non-assistant message with odd tool_calls are not checked.
+        let m = [
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f"}}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "r"}),
+            json!({"role": "user", "content": "x", "tool_calls": [1]}),
+        ];
+        validate_qwen38_tool_input(&[], &m).unwrap();
+        // What the template receives is unchanged by the validation: the tools rebuilt in OpenAI order, string
+        // arguments parsed into objects.
+        let t = tools_for_template(&good_tools());
+        assert_eq!(
+            serde_json::to_string(&t).unwrap(),
+            "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"no_type\",\"description\":null,\"parameters\":null}}]"
+        );
+        let msgs = messages_for_template(&calls(json!("{\"path\": \"x\"}")));
+        assert_eq!(msgs[1]["tool_calls"][1]["function"]["arguments"], json!({"path": "x"}));
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["arguments"], json!({}));
+    }
 }

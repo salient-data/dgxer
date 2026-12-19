@@ -6,6 +6,11 @@
 //! aligned span holding the row's 160 bytes (8 KiB when the row straddles a
 //! page boundary), bypassing the page cache.
 //!
+//! The Qwen4 build (`DGX_MODEL=qwen4`) reads RedHatAI's BF16 table the same way:
+//! 128 tensors `shard_i` of [1,250,028 × 128] BF16, so a row is 128 values = 256
+//! bytes ([`RowFormat::Bf16`], no scale, no repack). Each build reads one layout
+//! and refuses the others ([`PleTable::open`]).
+//!
 //! nvidia/Qwen3.8-Flash-Next-FP4-Local stores the table as NVFP4, codes and
 //! scales in separate tensors. The engine reads it from a row file built once
 //! by `tools/ple_repack_nvfp4.py` (96-byte rows: 80 code bytes, 10 E4M3
@@ -25,11 +30,19 @@ use std::path::PathBuf;
 use dgx_model::{CheckpointIndex, Component};
 use dgx_model::index::IndexError;
 
-pub const ROW_BYTES: usize = 160;
-/// Bytes per row in the NVFP4 row file.
+/// The largest row this build reads, in bytes: 160 for Qwen3.8 (FP8), 256 for Qwen4 (BF16; its FP8 rows are 128).
+/// `dgx_shapes::PLE_ROW_BYTES`, so the kernels' PLE_ROW_BYTES. It sizes buffers and arrays; the bytes a row really
+/// takes in a table, in the row cache and in the gather kernel's e8 are [`RowFormat::slot_bytes`].
+pub const ROW_BYTES: usize = dgx_shapes::PLE_ROW_BYTES;
+/// Bytes per row in the NVFP4 row file (Qwen3.8 only; its rows are copied into 160-byte cache slots).
 pub const NV_ROW_BYTES: usize = 96;
 /// O_DIRECT alignment for offset, length and buffer address.
 pub const DIRECT_ALIGN: usize = 4096;
+// A row must fit in the two pages `DirectBuf` holds, wherever it starts. (256 divides 4096, but a shard's
+// first row sits at an arbitrary 8-byte offset in its file, so a row may still straddle a page.)
+const _: () = assert!(ROW_BYTES <= DIRECT_ALIGN, "a PLE row must span at most two O_DIRECT pages");
+const _: () = assert!(crate::hash::NUM_HEADS == dgx_shapes::NGRAM_HEADS, "the hasher's heads are the shapes' n-gram heads");
+const _: () = assert!(ROW_BYTES == if dgx_shapes::IS_QWEN4 { 256 } else { 160 }, "PLE row bytes per model");
 
 const SHARD_PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
 
@@ -98,13 +111,52 @@ impl Drop for DirectBuf {
 /// How the table's rows are stored and dequantised.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RowFormat {
-    /// 160 FP8 E4M3 values; a value is bf16(bf16(fp8) * bf16(scale)).
-    /// `scale_bf16` is the table's global scale as stored (BF16 bits).
+    /// `PLE_HEAD` FP8 E4M3 values (160 at Qwen3.8, 128 at Qwen4, one byte each). The PLE dequant rule:
+    /// value = bf16_rne(f32(e4m3) * scale), the product in FP32 rounded once to BF16. The scale must be exactly
+    /// representable in BF16 (the table refuses it otherwise), so the rule equals bf16(bf16(fp8) * bf16(scale)) bit
+    /// for bit (E4M3 values are exact in BF16 and the FP32 product is exact).
+    /// `scale_bf16` is the table's global scale as BF16 bits (a checkpoint's F32 scale, narrowed exactly).
     Fp8 { scale_bf16: u16 },
     /// 160 NVFP4 values in 96 bytes: E2M1 codes (low nibble first), one E4M3
     /// scale per 16 values, then padding; a value is
     /// bf16(e2m1 * (e4m3 * scale2)) with both products in FP32.
     Nvfp4 { scale2: f32 },
+    /// Qwen4: `PLE_HEAD` (128) BF16 values in 256 bytes, little-endian, stored as they are: no scale and
+    /// no quantisation. A value is the stored bit pattern.
+    Bf16,
+}
+
+impl RowFormat {
+    /// Bytes of one row as stored in the table and as a row-cache slot and the gather kernel hold it. The Qwen4 build
+    /// serves two formats at different sizes (FP8 128, BF16 256), so this is the format's real stride; [`ROW_BYTES`]
+    /// is the largest of them, for array sizes. NVFP4 rows (Qwen3.8 only) sit in 160-byte slots.
+    pub const fn slot_bytes(self) -> usize {
+        match self {
+            RowFormat::Fp8 { .. } => dgx_shapes::PLE_HEAD,
+            RowFormat::Bf16 => 2 * dgx_shapes::PLE_HEAD,
+            RowFormat::Nvfp4 { .. } => ROW_BYTES,
+        }
+    }
+}
+
+/// Reads a table scale tensor's bytes: one BF16 (2 bytes) or one F32 (4 bytes, as the NVIDIA Qwen4 checkpoint stores
+/// it). Returns the BF16 bits. An F32 scale must be exactly representable in BF16 (the PLE dequant rule's premise);
+/// anything else is refused, naming the value.
+pub fn parse_table_scale(raw: &[u8]) -> Result<u16, TableError> {
+    match raw {
+        &[a, b] => Ok(u16::from_le_bytes([a, b])),
+        &[a, b, c, d] => {
+            let bits = u32::from_le_bytes([a, b, c, d]);
+            let v = f32::from_bits(bits);
+            if !v.is_finite() || bits & 0xFFFF != 0 {
+                return Err(TableError::Layout(format!(
+                    "weight_scale {v} (F32 0x{bits:08x}) is not exactly representable in BF16; the PLE dequant rule needs a BF16-exact scale"
+                )));
+            }
+            Ok((bits >> 16) as u16)
+        }
+        _ => Err(TableError::Layout(format!("weight_scale is {} bytes, expected one BF16 or one F32", raw.len()))),
+    }
 }
 
 /// The PLE table's location plus open file handles.
@@ -123,29 +175,73 @@ pub struct PleTable {
 impl PleTable {
     pub fn open(idx: &CheckpointIndex) -> Result<Self, TableError> {
         let mut shard_entries: Vec<_> = idx.tensors.iter().filter(|t| t.component() == Component::PleTable).collect();
+        // Qwen3.8's shards are `shard_i.weight` only. In the Qwen4 build a bare `shard_i` also parses (the
+        // checkpoint's tensor naming is unconfirmed). NVFP4 tables also list `shard_i.weight_scale`, which is
+        // not a number and is dropped.
         let shard_no = |name: &str| -> Option<usize> {
-            name.strip_prefix(SHARD_PREFIX)?.strip_prefix("shard_")?.strip_suffix(".weight")?.parse().ok()
+            let rest = name.strip_prefix(SHARD_PREFIX)?.strip_prefix("shard_")?;
+            match rest.strip_suffix(".weight") {
+                Some(n) => n.parse().ok(),
+                None if dgx_shapes::PLE_BF16 => rest.parse().ok(),
+                None => None,
+            }
         };
-        // NVFP4 tables also list `shard_i.weight_scale`; the shards are the `.weight` tensors.
         shard_entries.retain(|t| shard_no(&t.name).is_some());
         shard_entries.sort_by_key(|t| shard_no(&t.name));
         if shard_entries.is_empty() {
             return Err(TableError::Layout("no PLE shards in the checkpoint".into()));
         }
         if shard_entries[0].dtype == safetensors::Dtype::U8 {
+            if dgx_shapes::PLE_BF16 {
+                return Err(TableError::Layout(format!(
+                    "{} is an NVFP4 (U8) PLE table; the {} build reads only BF16 or FP8 rows",
+                    shard_entries[0].name,
+                    dgx_shapes::MODEL
+                )));
+            }
             return Self::open_nvfp4(idx, &shard_entries);
         }
+        // The row layout is chosen by the shard dtype: FP8 [rows][PLE_HEAD] (both builds) or, in the Qwen4 build only,
+        // BF16 [rows][PLE_HEAD]. A table of a dtype this build cannot read is refused by name.
+        let want_dtype = match shard_entries[0].dtype {
+            safetensors::Dtype::F8_E4M3 => safetensors::Dtype::F8_E4M3,
+            safetensors::Dtype::BF16 if dgx_shapes::PLE_BF16 => safetensors::Dtype::BF16,
+            _ if dgx_shapes::PLE_BF16 => {
+                return Err(TableError::Layout(format!(
+                    "{} is {:?}: the {} build reads only BF16 or F8_E4M3 PLE rows",
+                    shard_entries[0].name,
+                    shard_entries[0].dtype,
+                    dgx_shapes::MODEL
+                )));
+            }
+            _ => safetensors::Dtype::F8_E4M3, // the shard loop below refuses it by name
+        };
         let rows_per_shard = shard_entries[0].shape[0] as u64;
         let mut paths: Vec<PathBuf> = Vec::new();
         let mut file_of: HashMap<PathBuf, usize> = HashMap::new();
         let mut shards = Vec::with_capacity(shard_entries.len());
         let mut num_rows = 0;
         for (i, t) in shard_entries.iter().enumerate() {
-            if shard_no(&t.name) != Some(i) || t.shape.len() != 2 || t.shape[1] != ROW_BYTES {
-                return Err(TableError::Layout(format!("unexpected tensor {} {:?}", t.name, t.shape)));
+            // A shard is [rows][PLE_HEAD] values of `want_dtype` (160 FP8 bytes, or 128 BF16 values = 256 bytes).
+            // The dtype is checked first so that a table of the other model's format is refused by name.
+            if t.dtype != want_dtype {
+                return Err(TableError::Layout(format!(
+                    "{} is {:?}, not {:?}: the {} build reads only {:?} PLE rows",
+                    t.name,
+                    t.dtype,
+                    want_dtype,
+                    dgx_shapes::MODEL,
+                    want_dtype
+                )));
             }
-            if t.dtype != safetensors::Dtype::F8_E4M3 {
-                return Err(TableError::Layout(format!("{} is {:?}, not F8_E4M3", t.name, t.dtype)));
+            if shard_no(&t.name) != Some(i) || t.shape.len() != 2 || t.shape[1] != dgx_shapes::PLE_HEAD {
+                return Err(TableError::Layout(format!(
+                    "unexpected tensor {} {:?}: the {} build reads [rows][{}]",
+                    t.name,
+                    t.shape,
+                    dgx_shapes::MODEL,
+                    dgx_shapes::PLE_HEAD
+                )));
             }
             let is_last = i + 1 == shard_entries.len();
             if t.shape[0] as u64 != rows_per_shard && !is_last {
@@ -170,13 +266,14 @@ impl PleTable {
         let direct = paths.iter().map(|p| open(p, true)).collect::<Result<_, _>>()?;
         let buffered = paths.iter().map(|p| open(p, false)).collect::<Result<_, _>>()?;
 
-        let scale = idx.read_small(&format!("{SHARD_PREFIX}weight_scale"))?;
-        if scale.len() != 2 {
-            return Err(TableError::Layout(format!("weight_scale is {} bytes, expected one BF16", scale.len())));
-        }
-        let scale_bf16 = u16::from_le_bytes([scale[0], scale[1]]);
-        let format = RowFormat::Fp8 { scale_bf16 };
-        Ok(Self { paths, direct, buffered, shards, rows_per_shard, num_rows, row_stride: ROW_BYTES as u64, format })
+        let format = if want_dtype == safetensors::Dtype::BF16 {
+            RowFormat::Bf16
+        } else {
+            let scale = idx.read_small(&format!("{SHARD_PREFIX}weight_scale"))?;
+            RowFormat::Fp8 { scale_bf16: parse_table_scale(&scale)? }
+        };
+        let row_stride = format.slot_bytes() as u64;
+        Ok(Self { paths, direct, buffered, shards, rows_per_shard, num_rows, row_stride, format })
     }
 
     /// The NVFP4 table (`shard_i.weight` [rows][80] U8 in the checkpoint) from
@@ -259,12 +356,12 @@ impl PleTable {
     }
 
     /// The O_DIRECT read that fetches `row`: the 4 KiB-aligned span holding
-    /// its 160 bytes.
+    /// its [`RowFormat::slot_bytes`] bytes.
     pub fn direct_span(&self, row: u64) -> Result<DirectSpan, TableError> {
         let (file, off) = self.locate(row)?;
         let align = DIRECT_ALIGN as u64;
         let start = off & !(align - 1);
-        let end = (off + ROW_BYTES as u64).next_multiple_of(align);
+        let end = (off + self.format.slot_bytes() as u64).next_multiple_of(align);
         Ok(DirectSpan { file, start, len: (end - start) as u32, in_page: (off - start) as u32 })
     }
 
@@ -274,8 +371,10 @@ impl PleTable {
         self.direct.iter().map(|f| f.as_raw_fd()).collect()
     }
 
-    /// Reads one row with a single O_DIRECT pread into `buf`.
+    /// Reads one row with a single O_DIRECT pread into `buf`. The row's [`RowFormat::slot_bytes`] bytes come first;
+    /// the rest of the [`ROW_BYTES`] array (FP8 rows at Qwen4) is zero.
     pub fn read_row_direct(&self, row: u64, buf: &mut DirectBuf) -> Result<[u8; ROW_BYTES], TableError> {
+        let slot = self.format.slot_bytes();
         let DirectSpan { file: fi, start, len, in_page } = self.direct_span(row)?;
         let len = len as usize;
         debug_assert!(len <= DirectBuf::LEN);
@@ -286,41 +385,44 @@ impl PleTable {
         }
         // The last page of a file may be short; the row must still be inside what was read.
         let in_page = in_page as usize;
-        if (n as usize) < in_page + ROW_BYTES {
+        if (n as usize) < in_page + slot {
             return Err(TableError::Io(
                 self.paths[fi].clone(),
                 io::Error::new(io::ErrorKind::UnexpectedEof, format!("short O_DIRECT read: {n} of {len} bytes")),
             ));
         }
         let mut row_bytes = [0u8; ROW_BYTES];
-        // SAFETY: in_page + ROW_BYTES <= n <= LEN bytes were just written.
-        unsafe { std::ptr::copy_nonoverlapping(buf.ptr.add(in_page), row_bytes.as_mut_ptr(), ROW_BYTES) };
+        // SAFETY: in_page + slot <= n <= LEN bytes were just written, and slot <= ROW_BYTES.
+        unsafe { std::ptr::copy_nonoverlapping(buf.ptr.add(in_page), row_bytes.as_mut_ptr(), slot) };
         Ok(row_bytes)
     }
 
-    /// Reads one row through the page cache. For tests and tools only.
+    /// Reads one row through the page cache. For tests and tools only. Same layout as [`read_row_direct`](Self::read_row_direct).
     pub fn read_row_buffered(&self, row: u64) -> Result<[u8; ROW_BYTES], TableError> {
         let (fi, off) = self.locate(row)?;
         let mut b = [0u8; ROW_BYTES];
-        self.buffered[fi].read_exact_at(&mut b, off).map_err(|e| TableError::Io(self.paths[fi].clone(), e))?;
+        self.buffered[fi].read_exact_at(&mut b[..self.format.slot_bytes()], off).map_err(|e| TableError::Io(self.paths[fi].clone(), e))?;
         Ok(b)
     }
 
-    /// Dequantises a row (as read: 160 bytes) per [`RowFormat`].
-    /// Returns BF16 bit patterns.
-    pub fn dequantize(&self, raw: &[u8; ROW_BYTES]) -> [u16; ROW_BYTES] {
+    /// Dequantises a row (as read: [`ROW_BYTES`] bytes) per [`RowFormat`].
+    /// Returns the row's `PLE_HEAD` values (160 at Qwen3.8, 128 at Qwen4) as BF16 bit patterns.
+    pub fn dequantize(&self, raw: &[u8; ROW_BYTES]) -> [u16; dgx_shapes::PLE_HEAD] {
         match self.format {
             RowFormat::Fp8 { scale_bf16 } => {
                 let scale = bf16_to_f32(scale_bf16);
-                // FP8 E4M3 has 4 significant bits and the BF16 scale 8, so the f32
-                // product is exact and the only rounding is the final one to BF16.
-                raw.map(|b| f32_to_bf16_rne(fp8_e4m3fn_to_f32(b) * scale))
+                // The PLE dequant rule: bf16_rne(f32(e4m3) * scale). FP8 E4M3 has 4 significant bits and the
+                // BF16-exact scale 8, so the f32 product is exact and the only rounding is the final one to BF16;
+                // the same bits as bf16(bf16(fp8) * bf16(scale)). The kernels apply this rule in registers.
+                std::array::from_fn(|i| f32_to_bf16_rne(fp8_e4m3fn_to_f32(raw[i]) * scale))
             }
             RowFormat::Nvfp4 { scale2 } => std::array::from_fn(|i| {
                 let code = (raw[i / 2] >> (4 * (i % 2))) & 15;
                 let sc = fp8_e4m3fn_to_f32(raw[80 + i / 16]) * scale2;
                 f32_to_bf16_rne(e2m1_to_f32(code) * sc)
             }),
+            // BF16 rows are the values themselves (little-endian pairs); a plain conversion, no rounding.
+            RowFormat::Bf16 => std::array::from_fn(|i| u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])),
         }
     }
 }

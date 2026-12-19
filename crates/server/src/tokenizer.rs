@@ -27,6 +27,9 @@ pub struct Tokenizer {
     /// plain text. dgxer runs neither tower, so [`encode`](Self::encode)
     /// never returns these ids.
     media: Vec<(u32, Vec<u32>)>,
+    /// The same tokenizer with no added tokens, for segments whose control-token names are plain text
+    /// ([`encode_segments`](Self::encode_segments)); loaded only for Qwen4 ([`load_data_mode`](Self::load_data_mode)).
+    data: Option<HfTokenizer>,
     pub im_end: u32,
     pub endoftext: u32,
 }
@@ -49,7 +52,50 @@ impl Tokenizer {
             })
             .collect();
         media.sort_unstable_by_key(|m| m.0);
-        Ok(Self { im_end: id("<|im_end|>")?, endoftext: id("<|endoftext|>")?, hf, special_ids, media })
+        Ok(Self { im_end: id("<|im_end|>")?, endoftext: id("<|endoftext|>")?, hf, special_ids, media, data: None })
+    }
+
+    /// Builds the data-mode tokenizer from `path` (the tokenizer.json this tokenizer was loaded from): the file's
+    /// JSON with `added_tokens` emptied, so every control-token name in a text encodes as ordinary text. This is
+    /// how G1's data-mode file (`tokenizer-data.json`) relates to `tokenizer.json`; gate G2 (iii) checks the
+    /// in-memory result against that file's ids.
+    pub fn load_data_mode(&mut self, path: &Path) -> anyhow::Result<()> {
+        let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let mut j: serde_json::Value = serde_json::from_str(&text)?;
+        let obj = j.as_object_mut().ok_or_else(|| anyhow::anyhow!("{}: not a JSON object", path.display()))?;
+        obj.insert("added_tokens".into(), serde_json::Value::Array(Vec::new()));
+        let data: HfTokenizer = serde_json::to_string(&j)?.parse().map_err(|e| anyhow::anyhow!("{} (data mode): {e}", path.display()))?;
+        self.data = Some(data);
+        Ok(())
+    }
+
+    /// The ids of a prompt given as encoder segments (Qwen4, [`crate::encoder_qwen4`]): each segment encoded on its
+    /// own, a special segment as [`encode`](Self::encode) does, any other in data mode; then concatenated. Needs
+    /// [`load_data_mode`](Self::load_data_mode).
+    pub fn encode_segments(&self, segments: &[crate::encoder_qwen4::Segment]) -> anyhow::Result<Vec<u32>> {
+        let data = self.data.as_ref().ok_or_else(|| anyhow::anyhow!("the data-mode tokenizer is not loaded"))?;
+        let mut ids = Vec::with_capacity(segments.iter().map(|s| s.text.len() / 3 + 1).sum());
+        for s in segments {
+            if s.special {
+                ids.extend(self.encode(&s.text));
+            } else {
+                ids.extend_from_slice(data.encode(s.text.as_str(), false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The spellings of the tokenizer's added tokens (`<|im_start|>`, `<think>`, ...): the strings that encode to
+    /// one control id when added tokens are recognized.
+    pub fn control_strings(&self) -> Vec<String> {
+        self.hf.get_added_tokens_decoder().into_values().map(|t| t.content).collect()
+    }
+
+    /// `text` as plain text: no added token is recognized, so a control spelling encodes as its ordinary pieces.
+    /// Needs [`load_data_mode`](Self::load_data_mode).
+    pub fn encode_plain(&self, text: &str) -> anyhow::Result<Vec<u32>> {
+        let data = self.data.as_ref().ok_or_else(|| anyhow::anyhow!("the data-mode tokenizer is not loaded"))?;
+        Ok(data.encode(text, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids().to_vec())
     }
 
     pub fn hf(&self) -> &HfTokenizer {
@@ -71,6 +117,19 @@ impl Tokenizer {
     /// `<|vision_end|>`. Returns the ids and, per image, the index of its first
     /// pad id. The text must hold exactly `tokens.len()` sentinels.
     pub fn encode_with_media(&self, text: &str, sentinel: &str, tokens: &[usize]) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
+        self.encode_with_media_masked(text, sentinel, tokens, None)
+    }
+
+    /// [`encode_with_media`](Self::encode_with_media) for a prompt rendered from marked input
+    /// ([`crate::segment::Masker`]); the text between sentinels is encoded by
+    /// [`encode_masked`](Self::encode_masked).
+    pub fn encode_with_media_masked(
+        &self,
+        text: &str,
+        sentinel: &str,
+        tokens: &[usize],
+        mask: Option<&crate::segment::Masker>,
+    ) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
         let id = |s: &str| self.hf.token_to_id(s).ok_or_else(|| anyhow::anyhow!("the tokenizer has no {s}"));
         let (start, pad, end) = (id("<|vision_start|>")?, id("<|image_pad|>")?, id("<|vision_end|>")?);
         let pieces: Vec<&str> = text.split(sentinel).collect();
@@ -84,7 +143,10 @@ impl Tokenizer {
         let mut offsets = Vec::with_capacity(tokens.len());
         for (k, piece) in pieces.iter().enumerate() {
             if !piece.is_empty() {
-                ids.extend(self.encode(piece));
+                match mask {
+                    Some(m) => ids.extend(self.encode_masked(piece, m)?),
+                    None => ids.extend(self.encode(piece)),
+                }
             }
             if let Some(&n) = tokens.get(k) {
                 ids.push(start);
@@ -140,6 +202,13 @@ impl Tokenizer {
 
     pub fn vocab_size(&self) -> u32 {
         self.hf.get_vocab_size(true) as u32
+    }
+
+    /// One past the largest token id the tokenizer defines (added tokens included): every id the model can
+    /// emit as a token is below it, and the logits' padding ([`MODEL_VOCAB`]) starts at it. Equals
+    /// [`vocab_size`](Self::vocab_size) unless the ids have gaps; never smaller than it.
+    pub fn id_limit(&self) -> u32 {
+        self.hf.get_vocab(true).values().copied().max().map_or(0, |m| m + 1)
     }
 }
 

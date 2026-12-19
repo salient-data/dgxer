@@ -44,12 +44,13 @@
 
 #include "common.cuh"
 #include "stream.cuh"
+#include "shapes.cuh"
 
 namespace gdn_chunk {
 using stream::ld_act_bf16;
 using stream::ld_act_u32;
 
-constexpr int NK = 16, NV = 48, D = 128;
+constexpr int NK = dgx_shape::NK, NV = dgx_shape::NV, D = dgx_shape::GDN_DIM;
 constexpr int QKV = 2 * NK * D + NV * D;  // 10240 conv channels
 constexpr int Z_OFF = QKV, A_OFF = Z_OFF + NV * D, B_OFF = A_OFF + NV;
 constexpr int C = 64;                     // chunk
@@ -124,7 +125,7 @@ __device__ __forceinline__ void unpack_bf2(uint32_t p, float& lo, float& hi) {
 // ([3][10240] bf16). At every boundary (slot -1 included) the running state is then rounded
 // to BF16. Unused (not read) when snap_every == 0.
 // Grid 48 x 256 threads, cluster (3, 1, 1), SMEM bytes of dynamic shared memory.
-extern "C" __global__ void __cluster_dims__(3, 1, 1) __launch_bounds__(256, 1)
+extern "C" __global__ void __cluster_dims__(dgx_shape::GDN_RATIO, 1, 1) __launch_bounds__(256, 1)
 gdn_chunk_fwd(const __nv_bfloat16* proj, int proj_stride, int T, __nv_bfloat16* conv, const __nv_bfloat16* conv_w,
               const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_w,
               __nv_bfloat16* state, __nv_bfloat16* core, __nv_bfloat16* snaps, int pos0, int snap_every,
@@ -149,7 +150,7 @@ gdn_chunk_fwd(const __nv_bfloat16* proj, int proj_stride, int T, __nv_bfloat16* 
     float* ewt = gs + C;
     float* rsq = reinterpret_cast<float*>(smem + SM_RSQ);
 
-    const int hv = blockIdx.x, kh = hv / 3, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int hv = blockIdx.x, kh = hv / dgx_shape::GDN_RATIO, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int g8 = lane >> 2, c2 = (lane & 3) * 2;  // mma fragment row and column pair
     const int v0 = warp * 16;                       // this warp's value rows of S
     const float a_log = __bfloat162float(A_log[hv]), dtb = __bfloat162float(dt_bias[hv]);
@@ -508,7 +509,7 @@ gdn_chunk_fwd(const __nv_bfloat16* proj, int proj_stride, int T, __nv_bfloat16* 
                     *reinterpret_cast<__nv_bfloat162*>(sp + (size_t)(v0 + g8 + 8) * D + nt * 8 + c2) = __floats2bfloat162_rn(s[nt][2], s[nt][3]);
                 }
                 // The conv window: v channels by every head, q and k by the key head's first.
-                if (conv_thread && (grp == 2 || hv % 3 == 0)) {
+                if (conv_thread && (grp == 2 || hv % dgx_shape::GDN_RATIO == 0)) {
                     __nv_bfloat16* cp = snap_conv + (size_t)slot * conv_stride;
 #pragma unroll
                     for (int t = 0; t < 3; ++t)
@@ -535,7 +536,7 @@ gdn_chunk_fwd(const __nv_bfloat16* proj, int proj_stride, int T, __nv_bfloat16* 
         }
     }
     // The new conv window: v channels by every head, q and k channels by the first head of the key head.
-    if (conv_thread && (grp == 2 || hv % 3 == 0))
+    if (conv_thread && (grp == 2 || hv % dgx_shape::GDN_RATIO == 0))
 #pragma unroll
         for (int t = 0; t < 3; ++t)
             *reinterpret_cast<__nv_bfloat162*>(conv + (size_t)t * QKV + gch) = __floats2bfloat162_rn(win[t][0], win[t][1]);

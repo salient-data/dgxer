@@ -81,6 +81,12 @@ fn ptr<T: Copy>(b: &Option<DeviceBuffer<T>>) -> u64 {
 
 impl Gpu {
     fn run(&self, b: &Batch, tag: u32) -> Results {
+        self.run_with_last(b, tag, None)
+    }
+
+    /// [`run`](Self::run) with `last_token` preset to `last_init` (otherwise it is uninitialised device memory), to
+    /// tell a sequence whose last_token the kernel left alone from one it overwrote.
+    fn run_with_last(&self, b: &Batch, tag: u32, last_init: Option<&[i32]>) -> Results {
         let ctx = &self.ctx;
         let (r, s) = (b.row_seq.len(), b.seqs.len());
         let seqs = up(ctx, &b.seqs);
@@ -98,7 +104,11 @@ impl Gpu {
         // sample_prep writes only the fields its mode uses; to_vec copies them all.
         rows.memset_u8(0).unwrap();
         let n_emitted = DeviceBuffer::<u32>::alloc(ctx, s).unwrap();
-        let last_token = DeviceBuffer::<i32>::alloc(ctx, s).unwrap();
+        let mut last_token = DeviceBuffer::<i32>::alloc(ctx, s).unwrap();
+        if let Some(init) = last_init {
+            assert_eq!(init.len(), s);
+            last_token.copy_from_host(init).unwrap();
+        }
         let ring = HostBuffer::<SampleOut>::alloc_zeroed(ctx, s).unwrap();
 
         let q = SampleDraft {
@@ -628,6 +638,176 @@ fn deterministic_for_seed_and_position() {
         (0..n).filter(|&s| b.seqs[s].temperature <= 0.0 && first.tokens(s) != other.tokens(s)).count();
     eprintln!("reseeded: {changed} of {n} sequences changed, {changed_greedy} greedy");
     assert!(changed > 0 && changed_greedy == 0);
+}
+
+// ---- non-finite containment -------------------------------------------
+
+/// Every field of two rows, bit for bit.
+fn rows_identical(a: &SampleRow, b: &SampleRow) -> bool {
+    (a.mode, a.status, a.argmax, a.n, a.temp.to_bits(), a.m.to_bits(), a.thr_key, a.inv_z.to_bits())
+        == (b.mode, b.status, b.argmax, b.n, b.temp.to_bits(), b.m.to_bits(), b.thr_key, b.inv_z.to_bits())
+        && a.ids == b.ids
+        && a.p.map(f32::to_bits) == b.p.map(f32::to_bits)
+}
+
+/// Runs `base` and then `base` after `poison`, with `last_token` preset to 1000 + s, and checks that sequence `seq`
+/// (poisoned at its row `row`) reports STATUS_NONFINITE with nothing emitted and last_token untouched, that every
+/// other sequence is bit-identical to the clean run, and that `neg_inf_seq` (which carries -Inf logits in `base`
+/// itself) is STATUS_OK.
+fn check_nonfinite(g: &Gpu, label: &str, base: &Batch, poison: impl Fn(&mut Batch), seq: usize, row: usize, neg_inf_seq: Option<usize>) {
+    const TAG: u32 = 7;
+    let n = base.seqs.len();
+    let init: Vec<i32> = (0..n as i32).map(|s| 1000 + s).collect();
+    // The clean launch first, so that stale device state would show in the poisoned one.
+    let clean = g.run_with_last(base, TAG, Some(&init));
+    for s in 0..n {
+        assert_eq!(clean.ring[s].status, STATUS_OK, "{label}: clean run, seq {s}");
+        assert!(clean.ring[s].n_tokens > 0, "{label}: clean run, seq {s} emitted nothing");
+        assert_eq!(clean.last_token[s], clean.tokens(s).last().copied().unwrap(), "{label}: clean run, seq {s} last_token");
+    }
+    let mut bad = base.clone();
+    poison(&mut bad);
+    let hit = g.run_with_last(&bad, TAG, Some(&init));
+
+    let o = &hit.ring[seq];
+    assert_eq!(o.tag, TAG, "{label}: seq {seq} tag");
+    assert_eq!(o.status, STATUS_NONFINITE, "{label}: seq {seq} status");
+    assert_eq!(o.n_tokens, 0, "{label}: seq {seq} n_tokens");
+    assert_eq!(o.n_accepted, 0, "{label}: seq {seq} n_accepted");
+    assert_eq!(hit.n_emitted[seq], 0, "{label}: seq {seq} n_emitted");
+    assert_eq!(hit.last_token[seq], init[seq], "{label}: seq {seq} last_token changed");
+    let prow = &hit.rows[bad.seqs[seq].row_start as usize + row];
+    assert_eq!((prow.mode, prow.status, prow.argmax), (MODE_GREEDY, STATUS_NONFINITE, 0), "{label}: seq {seq} row {row}");
+
+    for s in (0..n).filter(|&s| s != seq) {
+        let (a, b) = (&clean.ring[s], &hit.ring[s]);
+        assert_eq!((a.tag, a.n_tokens, a.status, a.n_accepted), (b.tag, b.n_tokens, b.status, b.n_accepted), "{label}: seq {s} ring entry");
+        assert_eq!(a.tokens, b.tokens, "{label}: seq {s} tokens");
+        assert_eq!(clean.n_emitted[s], hit.n_emitted[s], "{label}: seq {s} n_emitted");
+        assert_eq!(clean.last_token[s], hit.last_token[s], "{label}: seq {s} last_token");
+        let r0 = base.seqs[s].row_start as usize;
+        for r in r0..=r0 + base.seqs[s].n_draft as usize {
+            assert!(rows_identical(&clean.rows[r], &hit.rows[r]), "{label}: seq {s} row {r} differs from the clean run");
+        }
+    }
+    let neg = neg_inf_seq.map_or(String::new(), |k| {
+        assert_eq!(hit.ring[k].status, STATUS_OK, "{label}: -Inf seq {k} must stay STATUS_OK");
+        assert!(hit.ring[k].n_tokens > 0, "{label}: -Inf seq {k} emitted nothing");
+        format!(", -Inf seq {k}: status {} n_tokens {}", hit.ring[k].status, hit.ring[k].n_tokens)
+    });
+    eprintln!("nonfinite seq {seq} ({label}): status {}, others identical ({n} seqs){neg}", o.status);
+}
+
+/// Six sequences of three rows (two drafts) on the candidate path, sampled and greedy mixed. Sequence 4's row 1 holds
+/// a -Inf padding candidate (id -1) and a -Inf candidate with a valid id: not poison, so it stays in the clean batch.
+fn nonfinite_candidate_batch() -> Batch {
+    const NEG_INF_SEQ: usize = 4;
+    let (vocab, depth) = (2048usize, 2usize);
+    let mut rng = Rng(0xD6E8_0089);
+    let mut b = Batch { nc: 64, vocab: vocab as i32, q_mode: 1, q_k: 32, ..Default::default() };
+    for s in 0..6 {
+        b.seqs.push(SampleSeq {
+            row_start: (s * (depth + 1)) as u32,
+            n_draft: depth as u32,
+            pos0: 500 + s as u32,
+            temperature: if s % 3 == 0 { 0.0 } else { 0.6 },
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            _pad: 0,
+            seed: 0x4E46_0000 + s as u64,
+        });
+        for i in 0..=depth {
+            b.row_seq.push(s as u32);
+            let l = peaked_logits(&mut rng, vocab, 1.0);
+            // Ascending by logit: index 63 is the top candidate, which the drafts propose (greedy sequences accept).
+            let (mut cl, mut ci) = top_candidates(&l, 64);
+            b.draft_tok.push(if i < depth { ci[63] } else { 0 });
+            b.q_ids.extend(&ci[32..]);
+            b.q_p.extend((0..32).map(|_| if i < depth { 1.0f32 / 32.0 } else { 0.0 }));
+            if s == NEG_INF_SEQ && i == 1 {
+                (cl[0], ci[0]) = (f32::NEG_INFINITY, -1);
+                cl[1] = f32::NEG_INFINITY;
+            }
+            b.cand_logit.extend(cl);
+            b.cand_id.extend(ci);
+        }
+    }
+    b
+}
+
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn nonfinite_candidates_contained() {
+    let g = gpu();
+    let base = nonfinite_candidate_batch();
+    // Candidate j of sequence s's row `row` (three rows per sequence, 64 candidates per row).
+    let (rows_per_seq, nc) = (base.seqs[0].n_draft as usize + 1, base.nc as usize);
+    let cand = |s: usize, row: usize, j: usize| (s * rows_per_seq + row) * nc + j;
+    // A NaN in the middle row of a sampled sequence (after an accepted draft).
+    check_nonfinite(&g, "NaN, candidates, mid row", &base, |b| b.cand_logit[cand(1, 1, 7)] = f32::NAN, 1, 1, Some(4));
+    // +Inf in the first row of a greedy sequence.
+    check_nonfinite(&g, "+Inf, candidates, first row, greedy", &base, |b| b.cand_logit[cand(3, 0, 63)] = f32::INFINITY, 3, 0, Some(4));
+    // A NaN in the bonus row of a sampled sequence whose drafts were accepted.
+    check_nonfinite(&g, "NaN, candidates, bonus row", &base, |b| b.cand_logit[cand(5, 2, 0)] = f32::NAN, 5, 2, Some(4));
+    // A NaN with the sign bit set (a poison byte 0xff gives these).
+    check_nonfinite(&g, "-NaN, candidates, first row", &base, |b| b.cand_logit[cand(1, 0, 3)] = -f32::NAN, 1, 0, Some(4));
+    // Every candidate of a row -Inf: no finite logit (a poisoned Qwen4 lane emitted token 0 this way).
+    check_nonfinite(
+        &g,
+        "all -Inf, candidates, mid row, greedy",
+        &base,
+        |b| (0..nc).for_each(|j| b.cand_logit[cand(3, 1, j)] = f32::NEG_INFINITY),
+        3,
+        1,
+        Some(4),
+    );
+}
+
+/// Five sequences of one row on the full-logits path (no candidates, nc = 0), greedy and sampled mixed. Sequence 1
+/// holds two -Inf logits: not poison, so it stays in the clean batch.
+fn nonfinite_full_batch() -> Batch {
+    const NEG_INF_SEQ: usize = 1;
+    let vocab = 1024usize;
+    let mut rng = Rng(0xF011_0089);
+    let mut b = Batch { nc: 0, vocab: vocab as i32, ..Default::default() };
+    let mut full = Vec::new();
+    for s in 0..5 {
+        b.seqs.push(SampleSeq {
+            row_start: s as u32,
+            n_draft: 0,
+            pos0: 900 + s as u32,
+            temperature: if s % 2 == 0 { 0.0 } else { 0.9 },
+            top_k: 0,
+            top_p: 0.9,
+            min_p: 0.0,
+            _pad: 0,
+            seed: 0xF011_8900 + s as u64,
+        });
+        b.row_seq.push(s as u32);
+        let mut l = peaked_logits(&mut rng, vocab, 1.5);
+        if s == NEG_INF_SEQ {
+            l[7] = f32::NEG_INFINITY;
+            l[8] = f32::NEG_INFINITY;
+        }
+        full.extend(l);
+    }
+    b.full = Some(full);
+    b
+}
+
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn nonfinite_full_logits_contained() {
+    let g = gpu();
+    let base = nonfinite_full_batch();
+    let v = base.vocab as usize;
+    // A NaN in a greedy sequence's full logits.
+    check_nonfinite(&g, "NaN, full logits, greedy", &base, |b| b.full.as_mut().unwrap()[2 * v + 100] = f32::NAN, 2, 0, Some(1));
+    // +Inf in a sampled sequence's full logits.
+    check_nonfinite(&g, "+Inf, full logits, sampled", &base, |b| b.full.as_mut().unwrap()[3 * v + 1023] = f32::INFINITY, 3, 0, Some(1));
+    // Every logit of a row -Inf: no finite logit.
+    check_nonfinite(&g, "all -Inf, full logits, sampled", &base, |b| b.full.as_mut().unwrap()[3 * v..4 * v].fill(f32::NEG_INFINITY), 3, 0, Some(1));
 }
 
 /// Times one round's sample_prep + sample_accept at R = 32 (8 sequences x 3

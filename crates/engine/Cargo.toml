@@ -13,7 +13,23 @@ dgx-model.workspace = true
 dgx-moe.workspace = true
 dgx-parity.workspace = true
 dgx-ple.workspace = true
+dgx-shapes.workspace = true
 dgx-spec = { path = "../spec" }
 thiserror.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+[features]
+# Test builds only (engine poison test): Engine::debug_poison_lane. Release builds never enable it; the release
+# gate checks the server binary holds no "DGX_DEBUG_POISON_LANE" string.
+debug-poison = []
+
+# Diagnosis: what the sampler sees when a lane's state holds NaN. Needs Engine::debug_poison_lane.
+[[bin]]
+name = "poison_trace"
+required-features = ["debug-poison"]
+
+# Diagnosis: the same through the speculative round graph (MultiRound), as the server runs it.
+[[bin]]
+name = "poison_round_trace"
+required-features = ["debug-poison"]

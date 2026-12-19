@@ -1,5 +1,9 @@
 target/
+# Per-model and per-variant cargo target dirs (target-qwen4, target-qwen38, target-qwen4-poison, ...).
+target-*/
 __pycache__/
 *.pyc
 # Test fixtures are generated locally from your own checkpoint (crates/TEST-FIXTURES.md); never commit them.
 crates/*/tests/data/
+# Raw local recordings some tests read (crates/ple/tests/reader.rs: results/raw/ple/pv1-tokens.jsonl); never commit them.
+results/raw/

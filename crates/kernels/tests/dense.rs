@@ -50,8 +50,8 @@ impl Array {
 }
 
 fn fixture() -> HashMap<String, Array> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dense_ref.bin");
-    let b = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
+    let path = format!("{}/tests/data/{}dense_ref.bin", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
+    let b = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
     assert_eq!(&b[..4], b"DGXF");
     let mut p = 4;
     let u32_at = |p: &mut usize| {
@@ -219,6 +219,11 @@ fn cfg(threads: u32, smem: u32) -> LaunchConfig {
     LaunchConfig { grid: (dense::GRID, 1, 1), block: (threads, 1, 1), shared_mem_bytes: smem, pdl: true }
 }
 
+/// The `gemv_proj_out_*` launch: PROJ_OUT_GRID blocks (48 at Qwen3.8, as GRID; 32 at Qwen4).
+fn cfg_po(threads: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), ..cfg(threads, smem) }
+}
+
 /// Asserts that every M gives bit-identical rows (the reduction order does not
 /// depend on the batch).
 fn assert_batch_invariant(outs: &[(usize, Vec<u16>)], width: usize, what: &str) {
@@ -248,7 +253,8 @@ fn gemv_in_case(tag: &str, tensors: &[&str]) {
             (p.w.device_ptr(), p.s.device_ptr(), p.strips as i32, xd.device_ptr(), 2560i32, m as i32, out.device_ptr(),
              n as i32);
         unsafe {
-            e.stream.launch(&f, &cfg(dense::IN_THREADS, 0), &mut args![wp, sp, st, xp, ldx, mm, op, ldo]).unwrap()
+            // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
+            dgx_gpu::launch_plus!(e.stream, &f, &cfg(dense::IN_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64; wp, sp, st, xp, ldx, mm, op, ldo).unwrap()
         };
         e.stream.synchronize().unwrap();
         let got = out.to_vec().unwrap();
@@ -315,9 +321,9 @@ fn proj_out_case(tag: &str, tensor: &str) {
             injd.device_ptr(), 4i32, partial.device_ptr(), counters.device_ptr(),
         );
         unsafe {
-            e.stream
-                .launch(&f, &cfg(dense::PROJ_OUT_THREADS, 0), &mut args![wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp])
-                .unwrap()
+            dgx_gpu::launch_plus!(e.stream, &f, &cfg_po(dense::PROJ_OUT_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
+                wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp)
+            .unwrap()
         };
         e.stream.synchronize().unwrap();
         let got = res.to_vec().unwrap();
@@ -498,17 +504,17 @@ fn lm_head_matches_reference() {
         let ti = zeros::<u32>(&e.ctx, m * k);
         let lse = zeros::<f32>(&e.ctx, m);
         let f = e.module.function(names::GEMV_LM_HEAD[dense::variant(m)]).unwrap();
-        let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp) = (
+        let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rv) = (
             p.w.device_ptr(), p.s.device_ptr(), vocab as i32, xd.device_ptr(), 2560i32, m as i32, logits.device_ptr(),
             vocab as i32, ck.device_ptr(), ci.device_ptr(), st.device_ptr(), counter.device_ptr(), tv.device_ptr(),
-            ti.device_ptr(), lse.device_ptr(),
+            ti.device_ptr(), lse.device_ptr(), vocab as i32,
         );
         unsafe {
             e.stream
                 .launch(
                     &f,
                     &cfg(dense::LM_HEAD_THREADS, 0),
-                    &mut args![wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp],
+                    &mut args![wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rv],
                 )
                 .unwrap()
         };
@@ -566,6 +572,43 @@ fn lm_head_matches_reference() {
         }
         prev = Some((lg, ti));
     }
+
+    // Item 10: with real_vocab below the padded vocabulary the padded columns are -inf, no top-64 id reaches them,
+    // the real columns are bit-identical, and the lse sums the real columns only.
+    {
+        let m = 8usize;
+        let real = vocab - 77;
+        let run = |rv: usize| {
+            let logits = zeros::<f32>(&e.ctx, m * vocab);
+            let tv = zeros::<f32>(&e.ctx, m * k);
+            let ti = zeros::<u32>(&e.ctx, m * k);
+            let lse = zeros::<f32>(&e.ctx, m);
+            let f = e.module.function(names::GEMV_LM_HEAD[dense::variant(m)]).unwrap();
+            let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rvv) = (
+                p.w.device_ptr(), p.s.device_ptr(), vocab as i32, xd.device_ptr(), 2560i32, m as i32, logits.device_ptr(),
+                vocab as i32, ck.device_ptr(), ci.device_ptr(), st.device_ptr(), counter.device_ptr(), tv.device_ptr(),
+                ti.device_ptr(), lse.device_ptr(), rv as i32,
+            );
+            unsafe {
+                e.stream
+                    .launch(&f, &cfg(dense::LM_HEAD_THREADS, 0), &mut args![wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rvv])
+                    .unwrap()
+            };
+            e.stream.synchronize().unwrap();
+            (logits.to_vec().unwrap(), ti.to_vec().unwrap(), lse.to_vec().unwrap())
+        };
+        let (full_lg, _, _) = run(vocab);
+        let (lg, ti, lse) = run(real);
+        for r in 0..m {
+            let (a, b) = (&full_lg[r * vocab..(r + 1) * vocab], &lg[r * vocab..(r + 1) * vocab]);
+            assert!(a[..real].iter().zip(&b[..real]).all(|(x, y)| x.to_bits() == y.to_bits()), "padded run changed a real logit, row {r}");
+            assert!(b[real..].iter().all(|&v| v == f32::NEG_INFINITY), "row {r}: a padded column is not -inf");
+            assert!(ti[r * k..(r + 1) * k].iter().all(|&i| (i as usize) < real), "row {r}: top-64 holds a padded id");
+            let mx = b[..real].iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let own = mx + b[..real].iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
+            assert!((lse[r] as f64 - own).abs() <= 1e-5 * own.abs().max(1.0), "row {r}: lse {} vs real-columns {own}", lse[r]);
+        }
+    }
 }
 
 // --- PDL chain ------------------------------------------------------------------------------
@@ -622,18 +665,17 @@ fn pdl_chain_equals_serial_launches() {
                 e.stream.synchronize().unwrap();
             }
             let (wp, sp, st, op) = (pin.w.device_ptr(), pin.s.device_ptr(), pin.strips as i32, proj.device_ptr());
-            e.stream
-                .launch(&fi, &cfg(dense::IN_THREADS, 0), &mut args![wp, sp, st, bp, 2560i32, mm, op, n_in as i32])
-                .unwrap();
+            dgx_gpu::launch_plus!(e.stream, &fi, &cfg(dense::IN_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
+                wp, sp, st, bp, 2560i32, mm, op, n_in as i32)
+            .unwrap();
             if !graph {
                 e.stream.synchronize().unwrap();
             }
             // proj_out reads the first 6144 gdn_in outputs as its input.
             let (wp, sp, pa, cp) = (pout.w.device_ptr(), pout.s.device_ptr(), partial.device_ptr(), counters.device_ptr());
-            e.stream
-                .launch(&fo, &cfg(dense::PROJ_OUT_THREADS, 0),
-                        &mut args![wp, sp, op, n_in as i32, mm, xp, 10240i32, ip, 4i32, pa, cp])
-                .unwrap();
+            dgx_gpu::launch_plus!(e.stream, &fo, &cfg_po(dense::PROJ_OUT_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
+                wp, sp, op, n_in as i32, mm, xp, 10240i32, ip, 4i32, pa, cp)
+            .unwrap();
         };
         if graph {
             e.stream.begin_capture().unwrap();

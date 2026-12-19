@@ -6,7 +6,8 @@
 #   1. the CSF-decoded snapshot  (tools/csf_decode.py)          OUT/models--nvidia--Qwen3.8-Flash-Next-FP4-Local-csfdecoded/
 #   2. the PLE row table         (tools/ple_repack_nvfp4.py)    OUT/packed/ple-b9ce18a6-nvfp4.rows
 #   3. the packed weight file    (dgx-weights cold, on the GPU) OUT/packed/qwen38-flash-next-fp4local.dgxw
-# and writes OUT/weights.env, the MODEL_HOST, MODEL_REV, PACKED and DGX_PLE_ROWS settings for tools/serve-engine.sh.
+# and writes OUT/weights.env, the MODEL_HOST, MODEL_REV, PACKED and DGX_PLE_ROWS settings for tools/serve-engine.sh
+# (and TOKENIZER and CHAT_TEMPLATE empty: see --checkpoint qwen4).
 #
 # --checkpoint nvfp4: nvidia/Qwen3.8-Flash-Next-NVFP4 at revision fc694b54fb0174e0913e6adf86691ef85a4ead47. Nothing
 # is decoded or repacked, so there is one step:
@@ -17,22 +18,31 @@
 # snapshot must be a Hub-cache snapshot (from `hf download`), not a --local-dir copy, because the server opens it by
 # revision.
 #
-# One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for the other.
+# --checkpoint qwen4: nvidia/Qwen4-35B-NVFP4 at revision 8e5a3e908c39c939720386f56dccabdcc4da79d1, in two steps:
+#   1. the tokenizer             (tools/qwen4_tokenizer.py)     OUT/tokenizer/tokenizer.json, tokenizer-data.json
+#   2. the packed weight file    (dgx-weights cold, on the GPU) OUT/packed/qwen4-35b-nvidia-8e5a3e90.dgxw
+# and writes OUT/weights.env as for nvfp4 (keep the Hub-cache snapshot: the server reads its PLE rows), plus
+# TOKENIZER (the converted tokenizer) and CHAT_TEMPLATE (the snapshot's tokenizer-compat/chat_template.jinja). The
+# prep image must be built for Qwen4 (DGX_MODEL=qwen4), so that its dgx-weights packs this model.
+#
+# One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for another.
 #
 # Every step runs inside the dgxer prep image (docker/prep.Dockerfile: python3, NumPy, the decode and repack scripts
 # and the dgx-weights binary), so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit.
 #
-#   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4] [--hub SNAPSHOT_DIR] [--image IMAGE] [options]
+#   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4|qwen4] [--hub SNAPSHOT_DIR] [--image IMAGE] [options]
 #
 #   --out DIR          where the outputs go (created if absent)
-#   --checkpoint NAME  fp4local (the default) or nvfp4; any other value is refused
+#   --checkpoint NAME  fp4local (the default), nvfp4 or qwen4; any other value is refused
 #   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
-#                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...
-#                      or .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...)
+#                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
+#                      .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...
+#                      or .../models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e90...)
 #   --image IMAGE      the prep image (default $PREP_IMAGE; required one way or the other)
-#   --skip-hub-verify  do not hash the Hub snapshot (95 GiB read; 124 GiB for nvfp4); sizes are still checked
+#   --skip-hub-verify  do not hash the Hub snapshot (95 GiB read; 124 GiB for nvfp4, 44 GiB for qwen4); sizes are
+#                      still checked
 #   --redo STEP        run STEP again even if it is marked done (fp4local: hub-verify, decode, ple, pack; nvfp4:
-#                      hub-verify, pack). For decode this re-hashes the decoded shards already there and decodes
+#                      hub-verify, pack; qwen4: hub-verify, tokenizer, pack). For decode this re-hashes the decoded shards already there and decodes
 #                      only missing ones; delete OUT/models--*-csfdecoded to decode from scratch
 #   --jobs N           files hashed at once (default 4)
 #   --dry-run          print the plan, the disk budget and the docker commands; write nothing
@@ -42,13 +52,14 @@
 # decode step, finished shards are kept and only the missing ones are decoded. A step that fails leaves no
 # marker, so rerunning the same command continues from it.
 #
-# Checks (pinned sizes and sha256 in the checkpoint's manifest: tools/weights/fp4local-b9ce18a6.manifest or
-# tools/weights/nvfp4-fc694b54.manifest):
+# Checks (pinned sizes and sha256 in the checkpoint's manifest: tools/weights/fp4local-b9ce18a6.manifest,
+# tools/weights/nvfp4-fc694b54.manifest or tools/weights/qwen4-nvfp4-8e5a3e90.manifest):
 #   - before anything runs: the Hub snapshot has every pinned file at its pinned size, and the output file system
 #     has room for every output still to be written plus a margin (2% + 4 GiB);
 #   - hub-verify: the sha256 of every Hub file;
 #   - decode (fp4local): each decoded shard's sha256, computed while it is written, and the sha256 of the other
 #     decoded files, against the manifest's `decoded` rows (the hashes of a reference decode of this revision);
+#   - tokenizer (qwen4): each output's size and sha256, against the manifest's `tokenizer` rows;
 #   - ple (fp4local) and pack: the output's size (when the manifest does not pin it yet, that the file is not
 #     empty); its sha256 is recorded in OUT/packed/SHA256SUMS and compared with the manifest when the manifest pins
 #     one;
@@ -101,7 +112,14 @@ case "$CHECKPOINT" in
     DGXW_EST=76620234752
     MANIFEST="$ROOT/tools/weights/nvfp4-fc694b54.manifest"
     STEPS=(hub-verify pack) ;;
-  *) echo "prepare-weights: --checkpoint takes fp4local or nvfp4, not '$CHECKPOINT'" >&2; exit 64 ;;
+  qwen4)
+    REV=8e5a3e908c39c939720386f56dccabdcc4da79d1
+    REPO=nvidia/Qwen4-35B-NVFP4
+    DGXW=qwen4-35b-nvidia-8e5a3e90.dgxw
+    DGXW_EST=22582132736
+    MANIFEST="$ROOT/tools/weights/qwen4-nvfp4-8e5a3e90.manifest"
+    STEPS=(hub-verify tokenizer pack) ;;
+  *) echo "prepare-weights: --checkpoint takes fp4local, nvfp4 or qwen4, not '$CHECKPOINT'" >&2; exit 64 ;;
 esac
 [[ -n "$OUT" ]] || { echo "prepare-weights: --out DIR is required" >&2; exit 64; }
 [[ -n "$IMAGE" ]] || { echo "prepare-weights: --image IMAGE (or PREP_IMAGE) is required" >&2; exit 64; }
@@ -111,11 +129,11 @@ HUB="${HUB:-${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}/models--${REPO//\//--}
 [[ -d "$HUB" ]] || { echo "prepare-weights: no Hub snapshot at $HUB (hf download $REPO --revision $REV)" >&2; exit 3; }
 HUB="$(cd "$HUB" && pwd)"
 [[ "$(basename "$HUB")" == "$REV" ]] || { echo "prepare-weights: $HUB is not a snapshot of revision $REV" >&2; exit 3; }
-[[ "$CHECKPOINT" != nvfp4 || "$(basename "$(dirname "$HUB")")" == snapshots ]] || {
-  echo "prepare-weights: --checkpoint nvfp4 needs a Hub-cache snapshot (models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/$REV, from hf download): the server reads the PLE rows from it" >&2; exit 3; }
+[[ "$CHECKPOINT" == fp4local || "$(basename "$(dirname "$HUB")")" == snapshots ]] || {
+  echo "prepare-weights: --checkpoint $CHECKPOINT needs a Hub-cache snapshot (models--${REPO//\//--}/snapshots/$REV, from hf download): the server reads the PLE rows from it" >&2; exit 3; }
 (( DRY )) || mkdir -p "$OUT" || { echo "prepare-weights: cannot create $OUT" >&2; exit 3; }
 OUT="$(realpath -m "$OUT")"
-DEC_REPO="$OUT/$DEC_REPO_NAME"; DEC="$DEC_REPO/snapshots/$REV"; PK="$OUT/packed"; ST="$OUT/prepare"
+DEC_REPO="$OUT/$DEC_REPO_NAME"; DEC="$DEC_REPO/snapshots/$REV"; PK="$OUT/packed"; ST="$OUT/prepare"; TK="$OUT/tokenizer"
 
 # The container sees the Hub snapshot at /hub/snapshots/$REV. An HF-cache snapshot holds relative symlinks into
 # ../../blobs, so the whole repository directory is mounted; a plain directory (hf download --local-dir) is mounted
@@ -124,7 +142,7 @@ if [[ "$(basename "$(dirname "$HUB")")" == snapshots ]]; then HUB_MOUNT=(-v "$(d
 else HUB_MOUNT=(-v "$HUB:/hub/snapshots/$REV:ro"); fi
 C_DEC="/out/$DEC_REPO_NAME/snapshots/$REV"
 # What the pack reads: the decoded snapshot (fp4local), or the Hub snapshot itself (nvfp4).
-C_CKPT="$C_DEC"; [[ "$CHECKPOINT" == nvfp4 ]] && C_CKPT="/hub/snapshots/$REV"
+C_CKPT="$C_DEC"; [[ "$CHECKPOINT" != fp4local ]] && C_CKPT="/hub/snapshots/$REV"
 # One step at a time (the lock below), so one container name: `docker rm -f dgxer-prep` stops a step.
 RUN=(docker run --rm --name dgxer-prep --user "$(id -u):$(id -g)" -e HOME=/tmp "${HUB_MOUNT[@]}" -v "$OUT:/out")
 
@@ -159,6 +177,7 @@ outputs_ok() {
     hub-verify) return 0 ;;
     decode) mf decoded | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DEC/$p")" == "$s" ]] || { echo "$DEC/$p"; exit 1; }; done >/dev/null ;;
     ple) [[ "$(fsize "$PK/$ROWS")" == "$(msize packed "$ROWS")" ]] ;;
+    tokenizer) mf tokenizer | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$TK/$p")" == "$s" ]] || exit 1; done ;;
     pack) size_ok "$PK/$DGXW" "$DGXW" ;;
   esac
 }
@@ -182,14 +201,17 @@ log "prepare-weights: checkpoint $CHECKPOINT: $REPO @ $REV"
 log "hub snapshot $HUB; out $OUT; image $IMAGE ($IMAGE_ID)"
 # The image's apt packages are not pinned (docker/prep.Dockerfile), so log the two that the outputs depend on.
 (( DRY )) || log "image packages: $("${RUN[@]}" --network none "$IMAGE" grep -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
-# One checkpoint per --out directory. An nvfp4 preparation leaves prepare/checkpoint; an fp4local one leaves its
-# decode and ple markers or its decoded snapshot.
-if [[ "$CHECKPOINT" == nvfp4 ]]; then
+# One checkpoint per --out directory. An nvfp4 or qwen4 preparation leaves its name in prepare/checkpoint; an
+# fp4local one leaves its decode and ple markers or its decoded snapshot.
+PREV_CKPT="$(cat "$ST/checkpoint" 2>/dev/null || true)"
+if [[ "$CHECKPOINT" != fp4local ]]; then
   if [[ -e "$ST/decode.done" || -e "$ST/ple.done" || -d "$DEC_REPO" ]]; then
-    log "$OUT holds an fp4local preparation; use another --out for nvfp4"; exit 3; fi
-  (( DRY )) || echo nvfp4 > "$ST/checkpoint"
-elif [[ "$(cat "$ST/checkpoint" 2>/dev/null)" == nvfp4 ]]; then
-  log "$OUT holds an nvfp4 preparation; use another --out for fp4local"; exit 3
+    log "$OUT holds an fp4local preparation; use another --out for $CHECKPOINT"; exit 3; fi
+  if [[ -n "$PREV_CKPT" && "$PREV_CKPT" != "$CHECKPOINT" ]]; then
+    log "$OUT holds a $PREV_CKPT preparation; use another --out for $CHECKPOINT"; exit 3; fi
+  (( DRY )) || echo "$CHECKPOINT" > "$ST/checkpoint"
+elif [[ -n "$PREV_CKPT" ]]; then
+  log "$OUT holds a $PREV_CKPT preparation; use another --out for fp4local"; exit 3
 fi
 
 missing=$(mf hub | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$HUB/$p")" == "$s" ]] || echo "$p ($(fsize "$HUB/$p") bytes, want $s)"; done)
@@ -202,6 +224,7 @@ if [[ "$CHECKPOINT" == fp4local ]]; then
   is_done decode quiet || need=$(( need + $(mf decoded | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DEC/$p")" == "$s" ]] || echo "$s"; done | sum_sizes) ))
   is_done ple quiet || need=$(( need + $(msize packed "$ROWS") ))
 fi
+if [[ "$CHECKPOINT" == qwen4 ]]; then is_done tokenizer quiet || need=$(( need + $(mf tokenizer | cut -f3 | sum_sizes) )); fi
 is_done pack quiet || need=$(( need + $(dgxw_bytes) ))
 want=$(( need + need / 50 + (4 << 30) ))
 probe="$OUT"; while [[ ! -d "$probe" ]]; do probe="$(dirname "$probe")"; done
@@ -266,6 +289,30 @@ else
   else finish ple failed; exit 5; fi
 fi
 
+# --- 3b. tokenizer (qwen4) ---------------------------------------------------------------------------------------
+# tools/qwen4_tokenizer.py (standard-library Python) reads the snapshot's tiktoken.model, tokenizer_config.json and
+# the pre-tokenize pattern in tokenization_qwen4.py as data: it imports and runs nothing from the checkpoint. It runs
+# without the GPU (runc, no NVIDIA devices) and without the network. Its outputs' sha256 must equal the manifest's.
+if [[ "$CHECKPOINT" != qwen4 ]]; then log "step tokenizer: not needed for $CHECKPOINT"
+elif is_done tokenizer; then log "step tokenizer: done earlier, skipped"
+else
+  begin tokenizer
+  (( DRY )) || mkdir -p "$TK"
+  if run "${RUN[@]}" --runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --entrypoint python3 "$IMAGE" \
+       -I -B /opt/dgxer/tools/qwen4_tokenizer.py "/hub/snapshots/$REV" /out/tokenizer; then
+    ok=1
+    if (( ! DRY )); then
+      while IFS=$'\t' read -r _ p s h; do
+        got=$(sha256sum "$TK/$p" 2>/dev/null | cut -d' ' -f1)
+        if [[ "$(fsize "$TK/$p")" == "$s" && "$got" == "$h" ]]; then log "tokenizer/$p sha256 $got matches the manifest"
+        else log "tokenizer/$p: $(fsize "$TK/$p") bytes, sha256 ${got:-none}; want $s bytes, $h"; ok=0; fi
+      done < <(mf tokenizer)
+    fi
+    if (( ok )); then finish tokenizer done; mark tokenizer
+    else finish tokenizer failed; exit 5; fi
+  else finish tokenizer failed; exit 5; fi
+fi
+
 # --- 4. pack (GPU) -----------------------------------------------------------------------------------------------
 if is_done pack; then log "step pack: done earlier, skipped"
 else
@@ -303,26 +350,36 @@ else
 fi
 
 # --- weights.env -------------------------------------------------------------------------------------------------
-if (( DRY )); then log "would write $OUT/weights.env"
-elif [[ "$CHECKPOINT" == fp4local ]]; then
-  cat > "$OUT/weights.env" <<EOF
-# Written by tools/prepare-weights.sh $(date -Iseconds). Source it before tools/serve-engine.sh.
-MODEL_HOST=$DEC_REPO
-MODEL_REV=$REV
-PACKED=$PK/$DGXW
-DGX_PLE_ROWS=/packed/$ROWS
-EOF
-  log "wrote $OUT/weights.env"
+# fp4local: the decoded snapshot and the repacked PLE rows. nvfp4 and qwen4: the server reads the PLE rows from the
+# checkpoint's shards under MODEL_HOST; DGX_PLE_ROWS is written empty so that sourcing this file clears a value an
+# fp4local weights.env left in the shell (empty = unset to the server). qwen4 adds the converted tokenizer and the
+# checkpoint's chat template (host paths; tools/serve-engine.sh mounts each read-only).
+weights_env() {
+  if [[ "$CHECKPOINT" == fp4local ]]; then
+    echo "# Written by tools/prepare-weights.sh $(date -Iseconds). Source it before tools/serve-engine.sh."
+    echo "MODEL_HOST=$DEC_REPO"
+  else
+    echo "# Written by tools/prepare-weights.sh --checkpoint $CHECKPOINT $(date -Iseconds). Source it before tools/serve-engine.sh."
+    echo "MODEL_HOST=$(dirname "$(dirname "$HUB")")"
+  fi
+  echo "MODEL_REV=$REV"
+  echo "PACKED=$PK/$DGXW"
+  if [[ "$CHECKPOINT" == fp4local ]]; then echo "DGX_PLE_ROWS=/packed/$ROWS"; else echo "DGX_PLE_ROWS="; fi
+  # The Qwen3.8 checkpoints write both empty, for the same reason as DGX_PLE_ROWS: a Qwen4 weights.env sourced earlier
+  # in the shell must not hand its tokenizer to a Qwen3.8 server.
+  if [[ "$CHECKPOINT" == qwen4 ]]; then
+    echo "TOKENIZER=$TK/tokenizer.json"
+    echo "CHAT_TEMPLATE=$HUB/tokenizer-compat/chat_template.jinja"
+  else
+    echo "TOKENIZER="
+    echo "CHAT_TEMPLATE="
+  fi
+}
+if (( DRY )); then
+  log "would write $OUT/weights.env"
+  weights_env | grep -v '^#' | sed 's/^/weights.env: /'
 else
-  # The server reads the PLE rows from the checkpoint's shards under MODEL_HOST. DGX_PLE_ROWS is written empty so
-  # that sourcing this file clears a value an fp4local weights.env left in the shell (empty = unset to the server).
-  cat > "$OUT/weights.env" <<EOF
-# Written by tools/prepare-weights.sh --checkpoint $CHECKPOINT $(date -Iseconds). Source it before tools/serve-engine.sh.
-MODEL_HOST=$(dirname "$(dirname "$HUB")")
-MODEL_REV=$REV
-PACKED=$PK/$DGXW
-DGX_PLE_ROWS=
-EOF
+  weights_env > "$OUT/weights.env"
   log "wrote $OUT/weights.env"
 fi
 log "prepare-weights: finished"

@@ -39,6 +39,7 @@ fn main() -> anyhow::Result<()> {
     let mut api_key: Option<String> = None;
     let mut api_key_file: Option<std::path::PathBuf> = None;
     let mut vision = dgx_server::vision::VisionConfig::default();
+    let mut files = dgx_server::ModelFiles::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| anyhow::anyhow!("{a} needs a value"));
@@ -49,6 +50,13 @@ fn main() -> anyhow::Result<()> {
             "--host" => host = v()?,
             "--port" => port = v()?.parse()?,
             "--checkpoint" => ckpt = Some(v()?.into()),
+            "--chat-template" => files.chat_template = Some(v()?.into()),
+            "--tokenizer" => files.tokenizer = Some(v()?.into()),
+            "--qwen4-default-effort" => {
+                let s = v()?;
+                files.qwen4_default_effort = dgx_server::api::DefaultEffort::parse(&s)
+                    .ok_or_else(|| anyhow::anyhow!("--qwen4-default-effort must be off, low, high or xhigh, got {s:?}"))?;
+            }
             "--model" => model = v()?,
             "--max-model-len" => max_len = v()?.parse()?,
             "--mock" => mock = v()?,
@@ -73,7 +81,7 @@ fn main() -> anyhow::Result<()> {
         }
         e => anyhow::bail!("unknown engine {e}"),
     }
-    let tok = dgx_server::tokenizer::Tokenizer::from_file(&ckpt.join("tokenizer.json"))?;
+    let tok = dgx_server::tokenizer::Tokenizer::from_file(&files.tokenizer_path(&ckpt))?;
     let mode = match mock.as_str() {
         "echo" => MockMode::Echo { eos_after_echo: false },
         "echo-eos" => MockMode::Echo { eos_after_echo: true },
@@ -82,7 +90,7 @@ fn main() -> anyhow::Result<()> {
     let engine = dgx_server::mock_engine(&tok, mode, Duration::from_millis(delay_ms))?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
-        let state = dgx_server::app_state_with_vision(&ckpt, engine, &model, max_len, vision)?;
+        let state = dgx_server::app_state_with_files(&ckpt, files, engine, &model, max_len, vision)?;
         let auth = if api_key.is_some() { "API key required" } else { "no API key" };
         let app = dgx_server::auth::protect(dgx_server::api::router(state), api_key);
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;

@@ -391,13 +391,35 @@ fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[String]) -> Result<O
     }))
 }
 
+/// Both models: a `tool_use` block's `input` that is present and not an object is a 400, as on Anthropic's API
+/// (Qwen3.8; Qwen4 since v1.1). [`assistant_blocks`] would otherwise
+/// replace it with `{}` and drop every parameter. A missing or null `input` still means no parameters.
+fn check_tool_use_inputs(req: &Map<String, Value>) -> Result<()> {
+    let Some(Value::Array(msgs)) = req.get("messages") else { return Ok(()) };
+    for (i, m) in msgs.iter().enumerate() {
+        let Some(Value::Array(blocks)) = m.get("content") else { continue };
+        for (j, b) in blocks.iter().enumerate() {
+            if block_type(b) == "tool_use" && b.get("input").is_some_and(|v| !v.is_null() && !v.is_object()) {
+                return Err(AnthropicError::invalid(format!(
+                    "messages.{i}.content.{j}.input: Input should be a valid dictionary (send the tool's arguments as a JSON object, such as {{\"path\": \"a.txt\"}}; omit input or send {{}} for a call with no arguments)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The Anthropic request as an OpenAI chat request body for
 /// [`crate::api::submit_chat`] / [`crate::api::render_chat`]; `generation`
 /// as in [`chat_messages`].
 fn chat_body(st: &AppState, req: &Map<String, Value>, generation: bool) -> Result<Value> {
     let mut body = Map::new();
+    check_tool_use_inputs(req)?;
     body.insert("messages".into(), Value::Array(chat_messages(req, generation, st.cfg.vision.enabled)?));
     let (tools, dropped) = chat_tools(req)?;
+    if !dropped.is_empty() {
+        eprintln!("dgx-server: warning: left out of the prompt, a server or client tool this server does not run: {}", dropped.join(", "));
+    }
     if let Some(tc) = req.get("tool_choice")
         && let Some(c) = chat_tool_choice(tc, &tools, &dropped)? {
             body.insert("tool_choice".into(), c);
@@ -432,15 +454,14 @@ fn chat_body(st: &AppState, req: &Map<String, Value>, generation: bool) -> Resul
     let effort = req.get("output_config").and_then(|o| o.get("effort")).filter(|e| !e.is_null()).or_else(|| req.get("effort").filter(|e| !e.is_null()));
     let effort = match effort {
         None => None,
-        Some(Value::String(e)) if template_effort(e).is_some() => Some(e.clone()),
-        Some(e) => return Err(AnthropicError::invalid(format!("output_config.effort: must be one of {REASONING_EFFORTS:?}, got {e}"))),
+        Some(e) => Some(checked_effort(st.cfg.chat_format, e)?),
     };
     // enable_thinking goes in chat_template_kwargs so that the effort only
     // picks the level: here thinking follows the `thinking` field (or the
     // server default), not the effort, except that effort none turns it off.
+    let qwen4_default = (st.cfg.chat_format == crate::api::ChatFormat::Qwen4).then_some(st.cfg.qwen4_default_effort);
     let default_thinking = st.cfg.default_template_kwargs.get("enable_thinking").and_then(Value::as_bool).unwrap_or(true);
-    let off = effort.as_deref().and_then(template_effort).is_some_and(|e| !e.thinking);
-    let enable = thinking.unwrap_or(default_thinking) && !off;
+    let (enable, effort) = thinking_and_effort(thinking, effort, default_thinking, qwen4_default);
     body.insert("chat_template_kwargs".into(), json!({"enable_thinking": enable}));
     if let Some(e) = effort {
         body.insert("reasoning_effort".into(), json!(e));
@@ -477,8 +498,52 @@ impl LeadTrim {
     }
 }
 
+/// The effort an Anthropic request asks for (`output_config.effort` or `effort`), checked for the model, as the
+/// chat route checks `reasoning_effort`. Qwen3.8: one of [`REASONING_EFFORTS`], forwarded as given (the chat route
+/// maps it through [`template_effort`]). Qwen4: a name in [`crate::api::QWEN4_EFFORT_MAP`], forwarded as its encoder
+/// level, so "medium" reaches the encoder as "high" instead of being treated as absent. Anything else, or a value
+/// that is not a string, is HTTP 400 naming the accepted values.
+fn checked_effort(format: crate::api::ChatFormat, e: &Value) -> Result<String> {
+    let qwen4 = format == crate::api::ChatFormat::Qwen4;
+    let level = match e {
+        Value::String(s) if qwen4 => crate::api::qwen4_effort(s).map(str::to_string),
+        Value::String(s) => template_effort(s).is_some().then(|| s.clone()),
+        _ => None,
+    };
+    level.ok_or_else(|| {
+        let accepted = if qwen4 { crate::api::qwen4_effort_accepted() } else { format!("{REASONING_EFFORTS:?}") };
+        AnthropicError::invalid(format!(
+            "output_config.effort: unsupported value {e}; accepted: {accepted}. Send one of these as a string, or leave effort out for the server's default"
+        ))
+    })
+}
+
 /// Whether tool calls in the output are returned: not with tool_choice
 /// none, and not when the request defines no tools.
+/// The forwarded chat body's `enable_thinking` and `reasoning_effort` for an Anthropic request with `thinking` (None:
+/// no `thinking` field; Some(true): enabled or adaptive; Some(false): disabled) and `effort` (already checked).
+/// `default_thinking`: the server default, used on Qwen3.8 (unchanged). `qwen4_default`: Some on Qwen4
+/// (the reasoning-default rules):
+/// - neither field: the default effort, thinking unless it is off;
+/// - thinking enabled, no effort: the default effort, unless it is off (then none is forwarded: the encoder's high);
+/// - an effort, no thinking field: a request for that effort, at any default: thinking unless the effort is none;
+/// - thinking disabled: thinking off; with an effort that thinks it stays the encoder's conflict refusal.
+fn thinking_and_effort(thinking: Option<bool>, effort: Option<String>, default_thinking: bool, qwen4_default: Option<crate::api::DefaultEffort>) -> (bool, Option<String>) {
+    // An effort that turns thinking off: Qwen3.8's "none" (template_effort), or Qwen4's encoder level "off" (what
+    // checked_effort forwards for "off" and "none").
+    let off = effort.as_deref().is_some_and(|e| e == "off" || template_effort(e).is_some_and(|t| !t.thinking));
+    let Some(d) = qwen4_default else {
+        return (thinking.unwrap_or(default_thinking) && !off, effort);
+    };
+    let d_on = d.as_str() != "off";
+    match (thinking, effort) {
+        (Some(false), e) => (false, e),
+        (Some(true), None) => (true, crate::api::enabled_without_effort(d).map(str::to_string)),
+        (Some(true), Some(e)) | (None, Some(e)) => (!off, Some(e)),
+        (None, None) => (d_on, Some(d.as_str().to_string())),
+    }
+}
+
 fn emits_calls(prep: &ChatPrep) -> bool {
     !matches!(prep.tool_choice, ToolChoice::None) && !prep.tools.is_empty()
 }
@@ -518,6 +583,24 @@ pub async fn messages(State(st): State<Arc<AppState>>, body: Bytes) -> Response 
     }
 }
 
+/// `thinking.budget_tokens` of a request that thinks: an
+/// integer of at least 1 and below max_tokens (which the caller has checked),
+/// or absent. There is no floor of 1024 as on Anthropic's hosted API; every
+/// request it accepts passes here. A request with thinking disabled ignores
+/// the field, as the hosted API does. Enforced by [`crate::api::think_cap`].
+fn budget_tokens(req: &Map<String, Value>) -> Result<Option<u32>> {
+    let Some(v) = req.get("thinking").and_then(|t| t.get("budget_tokens")).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let max = req.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+    match v.as_u64() {
+        Some(b) if b >= 1 && b < max => Ok(Some(b.min(u32::MAX as u64) as u32)),
+        _ => Err(AnthropicError::invalid(format!(
+            "thinking.budget_tokens: must be an integer of at least 1 and below max_tokens ({max}), got {v}; set budget_tokens below max_tokens, or leave it out"
+        ))),
+    }
+}
+
 async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let req = parse_body(&body)?;
@@ -529,7 +612,10 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let cbody = chat_body(&st, &req, true)?;
-    let prep = render_chat(&st, &cbody)?;
+    let mut prep = render_chat(&st, &cbody)?;
+    if prep.thinking {
+        prep.think_budget = budget_tokens(&req)?;
+    }
     if prep.prompt.len() >= st.cfg.max_model_len {
         // Claude Code recognises this wording (and then compacts).
         return Err(AnthropicError::invalid(format!("prompt is too long: {} tokens > {} maximum", prep.prompt.len(), st.cfg.max_model_len - 1)));
@@ -568,11 +654,13 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         return Ok(Json(resp).into_response());
     }
 
-    let (tx, rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
+    // The channel counts the bytes the client has not read; over the budget a send fails like a disconnect, after
+    // one `error` event (crate::stream_budget).
+    let (tx, rx) = crate::stream_budget::channel(crate::stream_budget::stream_budget_bytes(), crate::stream_budget::anthropic_terminal());
     let start = json!({"type": "message_start", "message": {"id": id, "type": "message", "role": "assistant", "model": model,
         "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage(prompt_len, 0, 0)}});
-    let _ = tx.send(Ok(sse("message_start", &start)));
-    let _ = tx.send(Ok(sse("ping", &json!({"type": "ping"}))));
+    tx.send_event("message_start", start.to_string());
+    tx.send_event("ping", json!({"type": "ping"}).to_string());
     // Pings until the generation task ends (it drops `done`).
     let (done, mut done_rx) = oneshot::channel::<()>();
     let ptx = tx.clone();
@@ -581,7 +669,7 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             tokio::select! {
                 _ = &mut done_rx => break,
                 _ = tokio::time::sleep(ping_every()) => {
-                    if ptx.send(Ok(sse("ping", &json!({"type": "ping"})))).is_err() {
+                    if !ptx.send_event("ping", json!({"type": "ping"}).to_string()) {
                         break;
                     }
                 }
@@ -614,7 +702,7 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         }
         if let Some(e) = &out.error {
             let kind = if out.unavailable { "overloaded_error" } else { "api_error" };
-            let _ = w.tx.send(Ok(sse("error", &json!({"type": "error", "error": {"type": kind, "message": e}}))));
+            w.tx.send_event("error", json!({"type": "error", "error": {"type": kind, "message": e}}).to_string());
             return;
         }
         let d = sp.finish(&st2.qwen3, "");
@@ -625,14 +713,10 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         let (reason, seq) = stop_reason(&out, w.calls_sent > 0);
         let md = json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": seq},
                         "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
-        let _ = w.tx.send(Ok(sse("message_delta", &md)));
-        let _ = w.tx.send(Ok(sse("message_stop", &json!({"type": "message_stop"}))));
+        w.tx.send_event("message_delta", md.to_string());
+        w.tx.send_event("message_stop", json!({"type": "message_stop"}).to_string());
     });
-    Ok(Sse::new(UnboundedReceiverStream::new(rx)).into_response())
-}
-
-fn sse(name: &str, data: &Value) -> Event {
-    Event::default().event(name).data(data.to_string())
+    Ok(Sse::new(rx).into_response())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -645,7 +729,7 @@ enum BlockKind {
 /// stays open while deltas of its kind arrive; a tool call is one block with
 /// a single `input_json_delta`.
 struct BlockWriter {
-    tx: mpsc::UnboundedSender<std::result::Result<Event, Infallible>>,
+    tx: crate::stream_budget::SseTx,
     next_index: usize,
     open: Option<(usize, BlockKind)>,
     think: LeadTrim,
@@ -656,7 +740,7 @@ struct BlockWriter {
 
 impl BlockWriter {
     fn send(&self, name: &str, v: Value) -> bool {
-        self.tx.send(Ok(sse(name, &v))).is_ok()
+        self.tx.send_event(name, v.to_string())
     }
 
     fn close(&mut self) -> bool {
@@ -738,4 +822,170 @@ pub async fn count_tokens(State(st): State<Arc<AppState>>, body: Bytes) -> Respo
         Ok(Json(json!({"input_tokens": prep.prompt.len()})).into_response())
     };
     run().unwrap_or_else(IntoResponse::into_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::DefaultEffort;
+
+    /// REASONING-DEFAULT-SPEC item 3: Qwen4's no-`thinking` default follows qwen4_default_effort; Qwen3.8 is unchanged.
+    #[test]
+    fn thinking_and_effort_defaults() {
+        let s = |e: &str| Some(e.to_string());
+        let q4 = |d: &str| Some(DefaultEffort::parse(d).unwrap());
+        // Qwen4, no thinking field, no effort: enable_thinking true and the default effort forwarded.
+        assert_eq!(thinking_and_effort(None, None, false, q4("high")), (true, s("high")));
+        assert_eq!(thinking_and_effort(None, None, false, q4("low")), (true, s("low")));
+        assert_eq!(thinking_and_effort(None, None, false, q4("off")), (false, s("off")));
+        // Qwen4, thinking disabled: false and no effort, as before.
+        assert_eq!(thinking_and_effort(Some(false), None, false, q4("high")), (false, None));
+        // Ruling d: thinking enabled with no effort: the default effort; the encoder's high only when the default is off.
+        assert_eq!(thinking_and_effort(Some(true), None, false, q4("high")), (true, s("high")));
+        assert_eq!(thinking_and_effort(Some(true), None, false, q4("low")), (true, s("low")));
+        assert_eq!(thinking_and_effort(Some(true), None, false, q4("xhigh")), (true, s("xhigh")));
+        assert_eq!(thinking_and_effort(Some(true), None, false, q4("off")), (true, None));
+        // Ruling e: an effort with no thinking field is a request for thinking at any default; effort none is off.
+        assert_eq!(thinking_and_effort(None, s("low"), false, q4("high")), (true, s("low")));
+        assert_eq!(thinking_and_effort(None, s("high"), false, q4("off")), (true, s("high")));
+        assert_eq!(thinking_and_effort(None, s("xhigh"), false, q4("off")), (true, s("xhigh")));
+        assert_eq!(thinking_and_effort(None, s("none"), false, q4("high")), (false, s("none")));
+        // Thinking disabled with an effort that thinks: forwarded as sent (the encoder refuses the conflict).
+        assert_eq!(thinking_and_effort(Some(false), s("high"), false, q4("high")), (false, s("high")));
+        // Qwen3.8 (no Qwen4 default): the server default decides thinking; no effort is added.
+        assert_eq!(thinking_and_effort(None, None, false, None), (false, None));
+        assert_eq!(thinking_and_effort(None, None, true, None), (true, None));
+        assert_eq!(thinking_and_effort(Some(true), s("medium"), false, None), (true, s("medium")));
+        assert_eq!(thinking_and_effort(None, s("none"), true, None), (false, s("none")));
+    }
+
+    /// Ruling d on the chat route: enable_thinking true and no effort resolves exactly as the Anthropic route's
+    /// forwarded body does, at every qwen4_default_effort (not only the shipped high); explicit efforts are unchanged.
+    #[test]
+    fn chat_route_effort_matches_anthropic_route() {
+        use crate::api::qwen4_prompt;
+        use crate::encoder_qwen4::EFFORTS;
+        let msgs = json!([{"role": "user", "content": "x"}]);
+        let effort_line = |b: &Value, d: DefaultEffort| {
+            let q = qwen4_prompt(b, None, &Map::new(), d).unwrap();
+            (q.segments[1].text.clone(), q.thinking)
+        };
+        for def in EFFORTS {
+            let d = DefaultEffort::parse(def).unwrap();
+            let efforts = std::iter::once(None).chain(EFFORTS.iter().map(|e| Some(*e)));
+            for effort in efforts {
+                // The chat route as a client sends it.
+                let mut chat = json!({"messages": msgs, "chat_template_kwargs": {"enable_thinking": true}});
+                if let Some(e) = effort {
+                    chat["reasoning_effort"] = json!(e);
+                }
+                // The Anthropic route: thinking enabled, the same effort, forwarded then encoded.
+                let a_effort = effort.filter(|e| *e != "off").map(str::to_string);
+                let (enable, fwd) = thinking_and_effort(Some(true), a_effort.clone(), false, Some(d));
+                let mut fwd_body = json!({"messages": msgs, "chat_template_kwargs": {"enable_thinking": enable}});
+                if let Some(e) = &fwd {
+                    fwd_body["reasoning_effort"] = json!(e);
+                }
+                if effort == Some("off") {
+                    continue; // effort off with enable_thinking true is the encoder's conflict, not an Anthropic input
+                }
+                assert_eq!(effort_line(&chat, d), effort_line(&fwd_body, d), "default {def}, effort {effort:?}");
+                if let Some(e) = effort {
+                    assert_eq!(effort_line(&chat, d).0, format!("Reasoning effort is set to {e}."), "explicit effort wins at default {def}");
+                } else {
+                    let want = if def == "off" { "high" } else { def };
+                    assert_eq!(effort_line(&chat, d).0, format!("Reasoning effort is set to {want}."), "default {def}");
+                }
+            }
+        }
+    }
+
+    /// Rulings d and e end to end on Qwen4, through the route's own effort check: every Anthropic thinking setting
+    /// with every effort name the route accepts (Qwen4's table: off, low, high, xhigh, none, minimal, medium, max),
+    /// checked, forwarded and encoded at every qwen4_default_effort. Only thinking disabled plus an effort that
+    /// thinks is a ThinkingConflict; the effort line is the default for neither field and for enabled-without-effort
+    /// (high when the default is off), and otherwise the name's mapped level (v1.1 effort table).
+    #[test]
+    fn qwen4_forwarded_settings_conflict_only_when_disabled_with_an_effort() {
+        use crate::api::{ChatFormat, QWEN4_EFFORT_MAP, qwen4_prompt};
+        use crate::encoder_qwen4::{EFFORTS, RefusalClass};
+        for def in EFFORTS {
+            let d = DefaultEffort::parse(def).unwrap();
+            for thinking in [None, Some(true), Some(false)] {
+                for (name, level) in std::iter::once((None, None)).chain(QWEN4_EFFORT_MAP.iter().map(|(n, l)| (Some(*n), Some(*l)))) {
+                    let effort = name.map(|n| checked_effort(ChatFormat::Qwen4, &json!(n)).unwrap());
+                    assert_eq!(effort.as_deref(), level, "the route forwards the mapped level");
+                    let (enable, fwd) = thinking_and_effort(thinking, effort.clone(), false, Some(d));
+                    let mut b = json!({"messages": [{"role": "user", "content": "x"}], "chat_template_kwargs": {"enable_thinking": enable}});
+                    if let Some(e) = &fwd {
+                        b["reasoning_effort"] = json!(e);
+                    }
+                    let got = qwen4_prompt(&b, None, &Map::new(), d);
+                    let case = format!("default {def}, thinking {thinking:?}, effort {name:?}");
+                    if thinking == Some(false) && matches!(level, Some("low" | "high" | "xhigh")) {
+                        assert_eq!(got.unwrap_err().class, RefusalClass::ThinkingConflict, "{case}");
+                        continue;
+                    }
+                    let q = got.unwrap_or_else(|r| panic!("{case}: refused: {}", r.message));
+                    let want = match (thinking, level) {
+                        (Some(false), _) => "off",
+                        (_, Some(l)) => l,
+                        (None, None) => def,
+                        (Some(true), None) => if def == "off" { "high" } else { def },
+                    };
+                    assert_eq!(q.segments[1].text, format!("Reasoning effort is set to {want}."), "{case}");
+                    assert_eq!(q.thinking, want != "off", "{case}");
+                }
+            }
+        }
+    }
+
+    /// v1.1 effort table on /v1/messages: each Qwen4 name maps to its level; Qwen3.8 keeps its
+    /// own names as given; a typo, a Qwen4-only name on Qwen3.8 and a non-string are HTTP 400 naming what is accepted.
+    #[test]
+    fn checked_effort_maps_qwen4_names_and_refuses_the_rest() {
+        use crate::api::ChatFormat::{Qwen38, Qwen4};
+        let ok = |f, e: &str| checked_effort(f, &json!(e)).unwrap();
+        let err = |f, e: Value| checked_effort(f, &e).unwrap_err().message;
+        for (name, level) in [("off", "off"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("none", "off"), ("minimal", "low"), ("medium", "high"), ("max", "xhigh")] {
+            assert_eq!(ok(Qwen4, name), level, "Qwen4 {name}");
+        }
+        for name in REASONING_EFFORTS {
+            assert_eq!(ok(Qwen38, name), name, "Qwen3.8 {name} is forwarded as given");
+        }
+        for (f, bad) in [(Qwen4, json!("hgih")), (Qwen4, json!("")), (Qwen4, json!(3)), (Qwen38, json!("hgih")), (Qwen38, json!("off")), (Qwen38, json!(true))] {
+            let e = err(f, bad.clone());
+            assert!(e.contains("output_config.effort: unsupported value") && e.contains("accepted:"), "{f:?} {bad}: {e}");
+        }
+        let e = err(Qwen4, json!("hgih"));
+        assert!(e.contains("off, low, high, xhigh; mapped: none -> off, minimal -> low, medium -> high, max -> xhigh"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod tool_use_input_tests {
+    use super::*;
+
+    fn req(input: Option<Value>) -> Map<String, Value> {
+        let mut b = json!({"type": "tool_use", "id": "t", "name": "f"});
+        if let Some(i) = input {
+            b["input"] = i;
+        }
+        json!({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": [{"type": "text", "text": "x"}, b]}]})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_tool_use_input_that_is_not_an_object_is_refused() {
+        for bad in [json!([1]), json!("{\"a\": 1}"), json!(5), json!(true)] {
+            let e = check_tool_use_inputs(&req(Some(bad.clone()))).expect_err("refused");
+            assert!(e.message.starts_with("messages.1.content.1.input: Input should be a valid dictionary (send the tool's arguments as a JSON object"), "{bad}: {e:?}");
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        }
+        for ok in [Some(json!({"a": 1})), Some(Value::Null), None] {
+            check_tool_use_inputs(&req(ok)).unwrap();
+        }
+    }
 }

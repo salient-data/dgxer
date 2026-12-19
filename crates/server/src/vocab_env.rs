@@ -198,7 +198,7 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// SPEC.md section 7.1, ordinary vocabulary rows: token string and expected bytes.
+    /// The parser specification, section 7.1, ordinary vocabulary rows: token string and expected bytes.
     const VOCAB_VECTORS: &[(u32, &str, &str)] = &[
         (0, "!", "21"),
         (1, "\"", "22"),
@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(fnv1a64(0xcbf2_9ce4_8422_2325, b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 
-    /// SPEC.md section 7.3: each entry, marker dropped, as a 4-byte little-endian length then
+    /// The parser specification, section 7.3: each entry, marker dropped, as a 4-byte little-endian length then
     /// its bytes, hashed in id order.
     #[test]
     fn whole_table_digest() {
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(hash, 0x7073_fb76_9131_d3f3);
     }
 
-    /// SPEC.md section 7.4.
+    /// The parser specification, section 7.4.
     #[test]
     fn tokenize_bytes_vectors() {
         let Some(tok) = checkpoint_tokenizer() else { return eprintln!("no checkpoint; skipped") };

@@ -118,14 +118,26 @@ fn run_at(env: &Run, t: usize, pos0: usize, sid: u32, k_scale: f32, v_scale: f32
 /// As `run_at`; groups of `share` consecutive rows use one indexer query (identical selections).
 #[allow(clippy::too_many_arguments)]
 fn run_at_shared(env: &Run, t: usize, pos0: usize, sid: u32, k_scale: f32, v_scale: f32, ix16: bool, kv16: bool, share: usize) -> (Vec<u32>, usize, Vec<u16>, [f64; 4]) {
+    run_at_poisoned(env, t, pos0, sid, k_scale, v_scale, ix16, kv16, share, false, false)
+}
+
+/// As `run_at_shared`; with `poison`, every KV slot past the last row (the unwritten tail of the last page, as a
+/// reused page holds stale values) is NaN, alternating with Inf in BF16 KV (FP8 E4M3 has no Inf). With `cow` too,
+/// the last page reaches the cache as a completion-hit follow-up's does ([`cow_page`]): a whole-page copy of the
+/// cached completion (stale past max(pos0, page start)), then this prompt's rows written into the copy.
+#[allow(clippy::too_many_arguments)]
+fn run_at_poisoned(env: &Run, t: usize, pos0: usize, sid: u32, k_scale: f32, v_scale: f32, ix16: bool, kv16: bool, share: usize, poison: bool, cow: bool) -> (Vec<u32>, usize, Vec<u16>, [f64; 4]) {
+    assert!(poison || !cow);
     let ctx = &env.ctx;
     let end = pos0 + t;
     let pages = end.div_ceil(PAGE);
+    // The COW source is one more physical page, past the table's.
+    let alloc_pages = pages + cow as usize;
     // Logical page lp lives in physical page pages - 1 - lp.
     let table: Vec<i32> = (0..pages).map(|lp| (pages - 1 - lp) as i32).collect();
     let kvb = if kv16 { 2 } else { 1 };
     let ixb = if ix16 { 2 } else { 1 };
-    let mut kv = vec![0u8; pages * NKV * PAGE * 2 * HD * kvb];
+    let mut kv = vec![0u8; alloc_pages * NKV * PAGE * 2 * HD * kvb];
     for p in 0..end {
         let page = pages - 1 - p / PAGE;
         for h in 0..NKV {
@@ -136,6 +148,20 @@ fn run_at_shared(env: &Run, t: usize, pos0: usize, sid: u32, k_scale: f32, v_sca
                     kv[2 * (base + j)..2 * (base + j) + 2].copy_from_slice(&synth_bf16(S_KV, sid, idx).to_le_bytes());
                 } else {
                     kv[base + j] = synth_fp8(S_KV, sid, idx);
+                }
+            }
+        }
+    }
+    for p in end..if poison { pages * PAGE } else { end } {
+        let page = pages - 1 - p / PAGE;
+        for h in 0..NKV {
+            let base = ((page * NKV + h) * PAGE + p % PAGE) * 2 * HD;
+            for j in 0..2 * HD {
+                if kv16 {
+                    let code: u16 = if j % 2 == 0 { 0x7fc0 } else { 0x7f80 };
+                    kv[2 * (base + j)..2 * (base + j) + 2].copy_from_slice(&code.to_le_bytes());
+                } else {
+                    kv[base + j] = 0x7f;
                 }
             }
         }
@@ -174,6 +200,12 @@ fn run_at_shared(env: &Run, t: usize, pos0: usize, sid: u32, k_scale: f32, v_sca
     let score_stride = vis_max.div_ceil(64) * 64;
     let mask_words = vis_max.div_ceil(32);
     let (table_d, kv_d, ck_d, iq_d, q_d, proj_d) = (upload(ctx, &table), upload(ctx, &kv), upload(ctx, &ck), upload(ctx, &iq), upload(ctx, &q), upload(ctx, &proj));
+    if cow {
+        // The last logical page lives in physical page 0; the cached completion's copy source is page `pages`.
+        let (first, page_bytes) = ((end - 1) / PAGE * PAGE, NKV * PAGE * 2 * HD * kvb);
+        let split = pos0.max(first) - first;
+        cow_page(&kv_d, &kv[..page_bytes], &stale_row(2 * HD, kv16), pages, 0, NKV, PAGE, split, end - first);
+    }
     let scores = zeros::<f32>(ctx, t * score_stride);
     let mask = zeros::<u32>(ctx, t * mask_words);
     let out = zeros::<u16>(ctx, t * NQ * HD);
@@ -235,6 +267,32 @@ fn qsa_prefill_matches_reference() {
         let d = compare(&got, &want, 2.0 / 128.0, 1.0 / 256.0);
         println!("{what}: selection exact for {} sampled rows ({sparse} sparse); attention {d:?}; {ms:.2} ms for {} rows (unlocked)", fx.rows.len(), fx.t);
         assert_eq!(d.bad, 0, "{what}: attention output {d:?}");
+    }
+}
+
+/// Regression test: the unwritten tail of a reused KV page holds stale values. Prefill attention must not
+/// read them: with every slot past the last row set to NaN or Inf, the outputs must equal the clean run's bit for
+/// bit. The prompts end inside a block (end % 4 != 0) and inside a page, dense (vis <= TOPK) and sparse. The last
+/// three start inside their last page and also run with that page built by a completion-hit COW ([`cow_page`]).
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn qsa_prefill_ignores_stale_page_tails() {
+    let (ctx, module) = setup();
+    let env = Run { stream: Stream::new(&ctx).unwrap(), ctx, module };
+    for (t, pos0) in [(203usize, 1000usize), (61, 5000), (130, 9000), (20, 1290), (40, 5130), (9, 9001)] {
+        let end = pos0 + t;
+        assert!(end % 4 != 0 && end % PAGE != 0);
+        let cows: &[bool] = if pos0 / PAGE == (end - 1) / PAGE { &[false, true] } else { &[false] };
+        for (ix16, kv16) in [(true, false), (true, true)] {
+            let (m, _, clean, _) = run_at_poisoned(&env, t, pos0, 11, 1.0, 1.0, ix16, kv16, 1, false, false);
+            for &cow in cows {
+                let (m_p, _, dirty, _) = run_at_poisoned(&env, t, pos0, 11, 1.0, 1.0, ix16, kv16, 1, true, cow);
+                assert_eq!(m, m_p, "the selection reads no KV");
+                let bad = clean.iter().zip(&dirty).filter(|(a, b)| a != b).count();
+                println!("t {t} pos0 {pos0} kv{} cow {cow}: poisoned page tail changes {bad} outputs", if kv16 { 16 } else { 8 });
+                assert_eq!(bad, 0, "t {t} pos0 {pos0} kv16 {kv16} cow {cow}: a stale KV slot reached the attention output");
+            }
+        }
     }
 }
 

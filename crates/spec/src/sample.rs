@@ -21,6 +21,11 @@ pub const STATUS_OK: i32 = 0;
 pub const STATUS_NEED_FULL: i32 = 1;
 /// The grammar mask allows no token at all.
 pub const STATUS_NO_TOKEN: i32 = 2;
+/// The sequence is off this round (sample_accept emits nothing).
+pub const STATUS_LANE_OFF: i32 = 3;
+/// The row's logits hold a NaN or +Inf (non-finite containment): its hidden state is not finite. The sequence
+/// emits nothing; the host fails that request alone ([`crate::driver::RoundDriver`] collects it per lane).
+pub const STATUS_NONFINITE: i32 = 4;
 
 /// Per-sequence sampling parameters for one round.
 #[repr(C)]

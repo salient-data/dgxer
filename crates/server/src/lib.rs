@@ -6,13 +6,16 @@
 pub mod anthropic;
 pub mod api;
 pub mod auth;
+pub mod encoder_qwen4;
 pub mod engine;
 pub mod grammar;
 pub mod mock;
 pub mod parser;
 pub mod pyjson;
 pub mod responses;
+pub mod segment;
 pub mod stop;
+pub mod stream_budget;
 pub mod template;
 pub mod tokenizer;
 mod vocab_env;
@@ -41,8 +44,72 @@ pub fn app_state_with_vision(
     max_model_len: usize,
     vision: vision::VisionConfig,
 ) -> anyhow::Result<Arc<api::AppState>> {
-    let tok = Arc::new(tokenizer::Tokenizer::from_file(&ckpt.join("tokenizer.json"))?);
-    let template_path = ckpt.join("chat_template.jinja");
+    app_state_with_files(ckpt, ModelFiles::default(), engine, model_name, max_model_len, vision)
+}
+
+/// Where the tokenizer and chat template come from (the `tokenizer` and `chat_template` settings). `None`: the
+/// checkpoint directory's `tokenizer.json` / `chat_template.jinja`. A checkpoint can ship neither or a wrong one
+/// (RedHatAI's Qwen4 NVFP4 snapshot has no tokenizer.json and a placeholder template), so both can be given.
+#[derive(Clone, Debug, Default)]
+pub struct ModelFiles {
+    pub tokenizer: Option<std::path::PathBuf>,
+    pub chat_template: Option<std::path::PathBuf>,
+    /// Not a file: the `qwen4_default_effort` setting (default "high"), which reaches the server state by the same
+    /// path.
+    pub qwen4_default_effort: api::DefaultEffort,
+}
+
+impl ModelFiles {
+    pub fn tokenizer_path(&self, ckpt: &Path) -> std::path::PathBuf {
+        self.tokenizer.clone().unwrap_or_else(|| ckpt.join("tokenizer.json"))
+    }
+
+    pub fn chat_template_path(&self, ckpt: &Path) -> std::path::PathBuf {
+        self.chat_template.clone().unwrap_or_else(|| ckpt.join("chat_template.jinja"))
+    }
+}
+
+/// The real vocabulary of the tokenizer read from `path`: one past the largest id it defines
+/// ([`tokenizer::Tokenizer::id_limit`]). Logit columns at or above it are padding of the engine's
+/// [`api::DEFAULT_REAL_VOCAB`]-wide lm_head. dgx-serve-cuda gives this one value to the engine's `Options::real_vocab`,
+/// to [`api::AppState::real_vocab`] (through [`app_state_with_files`]) and to the worker, so they cannot disagree. A limit
+/// of zero or wider than the logits fails startup: the padding exclusion is never silently off or clamped.
+pub fn real_vocab(tok: &tokenizer::Tokenizer, path: &Path) -> anyhow::Result<usize> {
+    let limit = tok.id_limit() as usize;
+    anyhow::ensure!(
+        limit > 0 && limit <= api::DEFAULT_REAL_VOCAB,
+        "{}: the tokenizer's id limit is {limit}, outside 1..={} (the engine's logits width)",
+        path.display(),
+        api::DEFAULT_REAL_VOCAB
+    );
+    Ok(limit)
+}
+
+/// [`app_state_with_vision`] with the tokenizer and chat template taken from `files`.
+pub fn app_state_with_files(
+    ckpt: &Path,
+    files: ModelFiles,
+    engine: Arc<dyn engine::Engine>,
+    model_name: &str,
+    max_model_len: usize,
+    vision: vision::VisionConfig,
+) -> anyhow::Result<Arc<api::AppState>> {
+    // A checkpoint directory without a readable config.json keeps Qwen3.8's path, as before.
+    let chat_format = api::ChatFormat::from_model_type(
+        std::fs::read(ckpt.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .as_ref()
+            .and_then(|c| c["model_type"].as_str()),
+    );
+    let tokenizer_path = files.tokenizer_path(ckpt);
+    let mut tok = tokenizer::Tokenizer::from_file(&tokenizer_path)?;
+    // Qwen4 encodes prompts as segments, the non-special ones with no added tokens; Qwen3.8
+    // encodes the request's own text the same way (segment.rs).
+    tok.load_data_mode(&tokenizer_path)?;
+    let rv = real_vocab(&tok, &tokenizer_path)?;
+    let tok = Arc::new(tok);
+    let template_path = files.chat_template_path(ckpt);
     let template_src = std::fs::read_to_string(&template_path).map_err(|e| anyhow::anyhow!("{}: {e}", template_path.display()))?;
     let vision_template = if vision.enabled {
         vision.validate()?;
@@ -69,6 +136,8 @@ pub fn app_state_with_vision(
         eos_token_ids: eos,
         max_body_bytes: api::max_body_bytes_from_env(),
         vision,
+        chat_format,
+        qwen4_default_effort: files.qwen4_default_effort,
     };
     Ok(Arc::new(api::AppState {
         qwen3: parser::Qwen3Grammar::new(&tok)?,
@@ -81,6 +150,7 @@ pub fn app_state_with_vision(
         prompt_tokens_total: AtomicU64::new(0),
         generation_tokens_total: AtomicU64::new(0),
         requests_total: AtomicU64::new(0),
+        real_vocab: rv,
     }))
 }
 

@@ -223,7 +223,7 @@ async fn stream_emits_the_event_sequence() {
     let reply = format!("Let me look.\n</think>\n\n{READ_CALL}");
     let Some(f) = fixture(&reply) else { return };
     let body = json!({"model": "claude-opus-4-1", "max_tokens": 300, "stream": true, "tools": tools(),
-                      "thinking": {"type": "enabled", "budget_tokens": 1024},
+                      "thinking": {"type": "enabled", "budget_tokens": 200},
                       "messages": [{"role": "user", "content": "first 20 lines of src/main.py"}]});
     let (s, raw) = post_raw(&f.app, "/v1/messages", body.to_string()).await;
     assert_eq!(s, StatusCode::OK, "{raw}");
@@ -324,7 +324,7 @@ async fn effort_levels_are_accepted_on_both_apis() {
         assert_eq!(f.last_prompt(), p, "{effort}: both APIs render the same prompt");
     }
     // A top-level effort is read too; effort none turns thinking off.
-    let body = json!({"model": "m", "max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 2048}, "effort": "none",
+    let body = json!({"model": "m", "max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 4}, "effort": "none",
                       "messages": [{"role": "user", "content": "hi"}]});
     let (s, _) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(s, StatusCode::OK);
@@ -452,6 +452,53 @@ async fn context_overflow_uses_the_wording_claude_code_knows() {
     assert_eq!(s, StatusCode::OK, "{r}");
 }
 
+/// dgx-serve-cuda gives the server the usable context as its max_model_len:
+/// 262,080 with copy drafts on and 262,112 off (dgx_serving::usable_context; its unit test pins the same
+/// two values). On /v1/messages, /v1/chat/completions and /v1/completions, a prompt of usable - 1 tokens
+/// is served and prompts of usable and usable + 1 tokens are a 400 before anything reaches the engine.
+/// The old edge case, a 262,113-token prompt (accepted at 262,144, then refused by admission with an
+/// HTTP 500), is a 400 at both.
+#[tokio::test]
+async fn the_usable_context_is_the_edge_on_every_route() {
+    let Some(probe) = fixture_len("ok", 1 << 20) else { return eprintln!("no checkpoint; skipped") };
+    let msg = |text: &str| json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": text}]});
+    let chat = |text: &str| json!({"max_tokens": 1, "messages": [{"role": "user", "content": text}]});
+    // The rendered prompt's length for `n` words on `path`, from the prompt the mock engine was given.
+    async fn rendered(f: &Fixture, path: &str, body: Value) -> usize {
+        let (s, r) = post(&f.app, path, body).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        f.prompt.lock().unwrap().len()
+    }
+    let words = |n: usize| "word ".repeat(n);
+    for (path, body) in [("/v1/messages", &msg as &dyn Fn(&str) -> Value), ("/v1/chat/completions", &chat)] {
+        // Each "word " is one token after the first: the template's overhead is the rest.
+        let base = 261_000;
+        let over = rendered(&probe, path, body(&words(base))).await - base;
+        for usable in [262_080usize, 262_112] {
+            let f = fixture_len("ok", usable).unwrap();
+            for (len, served) in [(usable - 1, true), (usable, false), (usable + 1, false), (262_113, false)] {
+                let text = words(len - over);
+                assert_eq!(rendered(&probe, path, body(&text)).await, len, "{path}: the prompt has {len} tokens");
+                let (s, r) = post(&f.app, path, body(&text)).await;
+                let want = if served { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+                assert_eq!(s, want, "{path} at usable {usable}: a prompt of {len} tokens: {r}");
+            }
+        }
+    }
+    // /v1/completions takes token ids, so the lengths are exact.
+    for usable in [262_080usize, 262_112] {
+        let f = fixture_len("ok", usable).unwrap();
+        for (len, served) in [(usable - 1, true), (usable, false), (usable + 1, false), (262_113, false)] {
+            let (s, r) = post(&f.app, "/v1/completions", json!({"prompt": vec![1000u32; len], "max_tokens": 1})).await;
+            let want = if served { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+            assert_eq!(s, want, "/v1/completions at usable {usable}: a prompt of {len} tokens: {r}");
+        }
+        // max_tokens beyond the room left is a 400 on the OpenAI routes.
+        let (s, r) = post(&f.app, "/v1/completions", json!({"prompt": vec![1000u32; usable - 1], "max_tokens": 2})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    }
+}
+
 #[tokio::test]
 async fn output_format_json_schema_is_enforced() {
     let Some(f) = fixture("not json at all") else { return };
@@ -576,4 +623,91 @@ async fn disconnect_before_the_first_token_cancels() {
         assert_eq!(engine.cancels.load(Ordering::SeqCst), 1, "{path}: not cancelled {:?} after the disconnect", t0.elapsed());
         assert_eq!(engine.running(), 0, "{path}");
     }
+}
+
+/// A forced tool call with thinking on thinks before its call: the
+/// tool grammar applies from `</think>` and accepts the blank line after it.
+/// With thinking off the grammar applies from the first token, as before.
+#[tokio::test]
+async fn forced_tool_call_thinks_first() {
+    let bare = READ_CALL.trim_start_matches("I'll read it.\n\n");
+    let Some(f) = fixture(&format!("Let me look.\n</think>\n\n{bare}")) else { return };
+    let body = json!({"model": "m", "max_tokens": 1000, "tools": tools(), "tool_choice": {"type": "tool", "name": "read_file"},
+                      "thinking": {"type": "enabled"}, "messages": [{"role": "user", "content": "first 20 lines of src/main.py"}]});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let c = r["content"].as_array().unwrap();
+    assert_eq!(c[0]["type"], "thinking", "{r}");
+    assert!(c[0]["thinking"].as_str().unwrap().contains("Let me look."), "{r}");
+    let call = c.iter().find(|b| b["type"] == "tool_use").unwrap_or_else(|| panic!("no tool_use block: {r}"));
+    assert_eq!(call["name"], "read_file", "{r}");
+    assert_eq!(call["input"]["path"], "src/main.py", "{r}");
+
+    // A `<tool_call>` inside thinking ends it (as the response parser reads
+    // it) and is the call's first token.
+    let Some(f) = fixture(&format!("Let me look.\n{bare}")) else { return };
+    let body = json!({"model": "m", "max_tokens": 1000, "tools": tools(), "tool_choice": {"type": "tool", "name": "read_file"},
+                      "thinking": {"type": "enabled"}, "messages": [{"role": "user", "content": "first 20 lines of src/main.py"}]});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let c = r["content"].as_array().unwrap();
+    assert!(c.iter().any(|b| b["type"] == "tool_use" && b["input"]["path"] == "src/main.py"), "{r}");
+
+    let Some(f) = fixture(bare) else { return };
+    let body = json!({"model": "m", "max_tokens": 1000, "tools": tools(), "tool_choice": {"type": "tool", "name": "read_file"},
+                      "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "first 20 lines of src/main.py"}]});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let c = r["content"].as_array().unwrap();
+    assert!(c.iter().all(|b| b["type"] != "thinking"), "{r}");
+    assert!(c.iter().any(|b| b["type"] == "tool_use" && b["name"] == "read_file"), "{r}");
+}
+
+/// thinking.budget_tokens on an unforced request is
+/// enforced only where it can bind before max_tokens: max_tokens − budget >
+/// 256 makes the request a masked lane that allows only `</think>` once the
+/// budget is spent; at 256 or less there is no mask (the real engine keeps
+/// drafting) and max_tokens bounds thinking.
+#[tokio::test]
+async fn budget_tokens_is_enforced_only_where_it_can_bind() {
+    let reply = "one two three four five six seven eight\n</think>\n\nDone.";
+    let Some(f) = fixture(reply) else { return };
+    let ids = f.tok.encode(reply);
+    let think = |max: u32| {
+        let app = f.app.clone();
+        async move {
+            let body = json!({"model": "m", "max_tokens": max, "thinking": {"type": "enabled", "budget_tokens": 4},
+                              "messages": [{"role": "user", "content": "count"}]});
+            let (s, r) = post(&app, "/v1/messages", body).await;
+            assert_eq!(s, StatusCode::OK, "{r}");
+            assert_eq!(r["content"][0]["type"], "thinking", "{r}");
+            r["content"][0]["thinking"].as_str().unwrap().trim().to_string()
+        }
+    };
+    // 261 − 4 = 257 > 256: enforced; thinking ends after 4 tokens.
+    assert_eq!(think(261).await, f.tok.decode(&ids[..4]).trim());
+    // 260 − 4 = 256: not masked; thinking runs to its own `</think>`.
+    assert_eq!(think(260).await, "one two three four five six seven eight");
+}
+
+/// thinking.budget_tokens must be an integer of at least 1 and below
+/// max_tokens, and the 400 says how to fix it; thinking disabled ignores it.
+#[tokio::test]
+async fn budget_tokens_is_validated() {
+    let Some(f) = fixture("ok") else { return };
+    for b in [json!(8), json!(9), json!(0), json!(-1), json!(2.5), json!("4")] {
+        let body = json!({"model": "m", "max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": b},
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let (s, r) = post(&f.app, "/v1/messages", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "budget {b}: {r}");
+        assert_eq!(r["error"]["type"], "invalid_request_error", "{r}");
+        let m = r["error"]["message"].as_str().unwrap();
+        assert!(m.contains("set budget_tokens below max_tokens, or leave it out"), "{m}");
+    }
+    let body = json!({"model": "m", "max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 7},
+                      "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(post(&f.app, "/v1/messages", body).await.0, StatusCode::OK);
+    let body = json!({"model": "m", "max_tokens": 8, "thinking": {"type": "disabled", "budget_tokens": 9},
+                      "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(post(&f.app, "/v1/messages", body).await.0, StatusCode::OK, "ignored with thinking disabled");
 }

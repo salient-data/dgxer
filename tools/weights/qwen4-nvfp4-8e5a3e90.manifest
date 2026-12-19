@@ -1,0 +1,42 @@
+# Pinned inputs and outputs of tools/prepare-weights.sh --checkpoint qwen4, for nvidia/Qwen4-35B-NVFP4 at
+# revision 8e5a3e908c39c939720386f56dccabdcc4da79d1. Tab-separated: kind, path, bytes, sha256.
+#   hub        the Hub snapshot, paths relative to snapshots/<revision>/. Hashes of the four shards, the index,
+#              tiktoken.model and tokenizer-compat/tokenizer.json are the Hub's LFS sha256 (their blob names in the HF
+#              cache); the other small files were hashed on 2026-12-18.
+#   tokenizer  files in OUT/tokenizer, written by tools/qwen4_tokenizer.py from the snapshot. Pinned from a conversion
+#              on 2026-12-14 (its convert.txt prints the same two hashes); the step fails on a different hash.
+#   packed     files in the packed directory. "-" means not pinned yet. A "-" hash: prepare-weights.sh records the
+#              hash it computes and does not fail on it. A "-" size: it checks only that the file is not empty, and
+#              budgets the disk with the estimate in tools/prepare-weights.sh. Both are pinned here only after a
+#              fresh preparation has been measured.
+#
+hub	.gitattributes	2481	3232abc9b14d29313ed8d961a7474594e0f46dc6221a9ac83bde7aaf54b05b85
+hub	LICENSE	11544	bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a
+hub	README-tokenizer.md	7431	2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75
+hub	README.md	5782	fe2c64f698833050bdafe8de8b739bbc3bb73b5fb2d4db034fdecdaa6180c50d
+hub	config.json	26082	1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79
+hub	configuration.json	29	8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa
+hub	encoding_qwen4.py	32745	65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7
+hub	generation_config.json	201	fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc
+hub	hf_quant_config.json	21944	0748e1791d339962c1654745ac25544bb17528fe63f47b8a0dbd48dc2c3ff87e
+hub	model-00001-of-00004.safetensors	20480479940	18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7
+hub	model-00002-of-00004.safetensors	10006116632	861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27
+hub	model-00003-of-00004.safetensors	10007327728	b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e
+hub	model-00004-of-00004.safetensors	6384025288	3096b3b6ce39b9752dd2edb86e92d2edfc54dae96f70724c32bbf5164c81230f
+hub	model.safetensors.index.json	13708861	9e6f00c4c192b22d7afefff639fd8cbe6d55d4f8d7585aad53f8759778c01b52
+hub	preprocessor_config.json	476	87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b
+hub	processing_qwen4.py	31336	8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8
+hub	processor_config.json	132	7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af
+hub	qwen4_detector.py	7781	c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05
+hub	tiktoken.model	4827458	0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315
+hub	tokenization_qwen4.py	14766	ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18
+hub	tokenizer-compat/chat_template.jinja	11897	33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0
+hub	tokenizer-compat/merges.txt	3600846	c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd
+hub	tokenizer-compat/tokenizer.json	13305274	acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e
+hub	tokenizer-compat/tokenizer_config.json	8645	316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9
+hub	tokenizer-compat/vocab.json	6970804	af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42
+hub	tokenizer_config.json	7334	905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15
+hub	video_preprocessor_config.json	471	c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a
+tokenizer	tokenizer.json	9122387	1f8f5caf7bf5803a8ad71d0ff6528724d30aba6069a5e7b905ec396dc254e84a
+tokenizer	tokenizer-data.json	9085232	ee17f1d25c7f5c2d60d476b02e4e0cccb3096a5acea320526e756ec0ef494b7e
+packed	qwen4-35b-nvidia-8e5a3e90.dgxw	-	-

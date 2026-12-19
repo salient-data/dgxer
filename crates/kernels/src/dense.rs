@@ -61,21 +61,30 @@ pub fn pack_grid(rows: usize, k: usize) -> (u32, u32, u32) {
 }
 pub const PACK_THREADS: u32 = 256;
 
-/// `gemv_in_*`: K = 2560 inputs, BF16 out.
-pub const IN_K: usize = 2560;
+/// `gemv_in_*`: K = HIDDEN inputs, BF16 out.
+pub const IN_K: usize = dgx_shapes::HIDDEN;
 pub const IN_THREADS: u32 = 256;
 
-/// `gemv_proj_out_*`: 6144 -> 2560.
-pub const PROJ_OUT_K: usize = 6144;
-pub const PROJ_OUT_N: usize = 2560;
+/// `gemv_proj_out_*`: GDN_VDIM -> HIDDEN (Qwen3.8: 6144 -> 2560).
+pub const PROJ_OUT_K: usize = dgx_shapes::GDN_VDIM;
+pub const PROJ_OUT_N: usize = dgx_shapes::HIDDEN;
 pub const PROJ_OUT_THREADS: u32 = 512;
+/// K splits of `gemv_proj_out_*` (gemv.cu PO_KSPLIT = shapes.def T_PO_KSPLIT): one `partial` slice each.
+/// Qwen3.8: 3 (96 K chunks = 3 x 16 x 2). Qwen4: 2 (PO_K 4096 gives 64 chunks, which 3 does not divide).
+pub const PROJ_OUT_KSPLIT: usize = dgx_shapes::T_PO_KSPLIT;
+/// Output row groups of `gemv_proj_out_*` (gemv.cu PO_RG): one `counters` entry each.
+pub const PROJ_OUT_RG: usize = dgx_shapes::T_PO_RG;
+/// Blocks of a `gemv_proj_out_*` launch: PO_KSPLIT x PO_RG (Qwen3.8: 48, as [`GRID`]; Qwen4: 32). The
+/// kernel derives its row group from `blockIdx.x / PO_KSPLIT`, so launching [`GRID`] blocks at Qwen4
+/// would index counters 16.. and `partial` slices past the end.
+pub const PROJ_OUT_GRID: u32 = (PROJ_OUT_KSPLIT * PROJ_OUT_RG) as u32;
 /// FP32 scratch `partial`.
-pub const PROJ_OUT_PARTIAL_FLOATS: usize = 3 * MAX_ROWS * PROJ_OUT_N;
+pub const PROJ_OUT_PARTIAL_FLOATS: usize = PROJ_OUT_KSPLIT * MAX_ROWS * PROJ_OUT_N;
 /// u32 scratch `counters`, zeroed once.
-pub const PROJ_OUT_COUNTERS: usize = 16;
+pub const PROJ_OUT_COUNTERS: usize = PROJ_OUT_RG;
 
 /// `gemv_lm_head_*`.
-pub const LM_HEAD_K: usize = 2560;
+pub const LM_HEAD_K: usize = dgx_shapes::HIDDEN;
 pub const LM_HEAD_THREADS: u32 = 256;
 pub const LM_TOPK: usize = 64;
 /// u32 scratch `cand_key` and `cand_idx`, each.
@@ -83,20 +92,69 @@ pub const LM_CAND: usize = MAX_ROWS * GRID as usize * LM_TOPK;
 /// float2 scratch `stats`.
 pub const LM_STATS: usize = MAX_ROWS * GRID as usize;
 
-/// `hc_pre_*`: 4 streams x 2560, rank 320.
-pub const HC_STREAMS: usize = 4;
-pub const HC_HIDDEN: usize = 2560;
-pub const HC_RANK: usize = 320;
+/// `hc_pre_*`: HC streams x HIDDEN, rank RANK (Qwen3.8: 4 x 2560, 320).
+pub const HC_STREAMS: usize = dgx_shapes::HC;
+pub const HC_HIDDEN: usize = dgx_shapes::HIDDEN;
+pub const HC_RANK: usize = dgx_shapes::RANK;
 pub const HC_PRE_THREADS: u32 = 512;
-/// Dynamic shared memory per block (`sizeof(hc::Smem)`).
-pub const HC_PRE_SMEM_BYTES: u32 = 98304;
-/// `hc_pre_x2_*`: `sizeof(hc::Smem) + sizeof(hc::SmemLo)` (the lo terms' scales).
-pub const HC_PRE_X2_SMEM_BYTES: u32 = 99200;
+/// hc.cu tuning (shapes.def T_HC_*): K slices of the down projection (KSLICES, one `P` slice each),
+/// down-strip groups (ROW_GROUPS), warps that own a down strip (COMPUTE_WARPS; the other warps of the
+/// 16 load the up weights) and the most phase C column strips a block owns (MAX_JS).
+/// Qwen3.8: 16, 3, 14, 7. Qwen4: 16, 3, 12, 6 (derivations beside the constants in hc.cu).
+pub const HC_KSLICES: usize = dgx_shapes::T_HC_KSLICES;
+pub const HC_ROW_GROUPS: usize = dgx_shapes::T_HC_ROW_GROUPS;
+pub const HC_COMPUTE_WARPS: usize = dgx_shapes::T_HC_COMPUTE_WARPS;
+pub const HC_MAX_JS: usize = dgx_shapes::T_HC_MAX_JS;
+
+/// `sizeof(hc::Smem)` of hc.cu, field by field (every field's alignment divides its offset, and the
+/// uint4 `up` makes the struct 16-aligned, so the sum rounds up to 16):
+///   up       uint4[MAX_JS * HC * UP_KCH * 32]          UP_KCH = RANK / 64
+///   up_scale float[MAX_JS * HC][UP_KSB]                UP_KSB = ceil(RANK / 128)
+///   u        union { bf16 xs[16][SLICE + 8]; bf16 xmix[32][HC][MAX_JS * 8]; }   the larger
+///   down_scale float[COMPUTE_WARPS][SLICE_CH]          SLICE = HC * HIDDEN / KSLICES, SLICE_CH = SLICE / 64
+///   mix_half float[MAX_JS][16][8]
+///   norm     bf16[SLICE]
+///   rrms     float[32]
+/// Qwen3.8: 71680 + 336 + 20736 + 560 + 3584 + 1280 + 128 = 98304.
+/// Qwen4:   49152 + 192 + 16640 + 384 + 3072 + 1024 + 128 = 70592.
+const fn hc_smem_bytes() -> usize {
+    let (max_js, cw, hc) = (HC_MAX_JS, HC_COMPUTE_WARPS, HC_STREAMS);
+    let slice = hc * HC_HIDDEN / HC_KSLICES;
+    let slice_ch = slice / CHUNK_K;
+    let up_kch = HC_RANK / CHUNK_K;
+    let up_ksb = HC_RANK.div_ceil(SCALE_K);
+    let up = max_js * hc * up_kch * 32 * 16;
+    let up_scale = max_js * hc * up_ksb * 4;
+    let xs = 16 * (slice + 8) * 2;
+    let xmix = 32 * hc * max_js * 8 * 2;
+    let u = if xs > xmix { xs } else { xmix };
+    let down_scale = cw * slice_ch * 4;
+    let mix_half = max_js * 16 * 8 * 4;
+    let norm = slice * 2;
+    let rrms = 32 * 4;
+    (up + up_scale + u + down_scale + mix_half + norm + rrms).div_ceil(16) * 16
+}
+
+/// `sizeof(hc::SmemLo)`: the lo terms' scales, `down_scale[COMPUTE_WARPS][SLICE_CH]` and
+/// `up_scale[MAX_JS * HC][UP_KSB]`, as floats. Qwen3.8: 560 + 336 = 896. Qwen4: 384 + 192 = 576.
+const fn hc_smem_lo_bytes() -> usize {
+    let slice_ch = HC_STREAMS * HC_HIDDEN / HC_KSLICES / CHUNK_K;
+    HC_COMPUTE_WARPS * slice_ch * 4 + HC_MAX_JS * HC_STREAMS * HC_RANK.div_ceil(SCALE_K) * 4
+}
+
+/// Dynamic shared memory per block (`sizeof(hc::Smem)`): 98304 for Qwen3.8, 70592 for Qwen4.
+pub const HC_PRE_SMEM_BYTES: u32 = hc_smem_bytes() as u32;
+/// `hc_pre_x2_*`: `sizeof(hc::Smem) + sizeof(hc::SmemLo)` (the lo terms' scales): 99200 for Qwen3.8,
+/// 71168 (70592 + 576) for Qwen4.
+pub const HC_PRE_X2_SMEM_BYTES: u32 = (hc_smem_bytes() + hc_smem_lo_bytes()) as u32;
+// The formulas against the values hc.cu's static_asserts hold (hand-derived per model).
+const _: () = assert!(HC_PRE_SMEM_BYTES == if dgx_shapes::IS_QWEN4 { 70592 } else { 98304 }, "hc::Smem size mirror");
+const _: () = assert!(HC_PRE_X2_SMEM_BYTES == if dgx_shapes::IS_QWEN4 { 71168 } else { 99200 }, "hc::Smem + SmemLo size mirror");
 /// Down strips with and without the injection rows (4 rows padded to a strip).
-pub const HC_DOWN_STRIPS: usize = 41;
-pub const HC_DOWN_STRIPS_FINAL: usize = 40;
-/// FP32 scratch `P`, FP32 scratch `rrms`, BF16 scratch `act`.
-pub const HC_P_FLOATS: usize = 16 * MAX_ROWS * 328;
+pub const HC_DOWN_STRIPS: usize = dgx_shapes::RANK / STRIP_ROWS + 1;
+pub const HC_DOWN_STRIPS_FINAL: usize = dgx_shapes::RANK / STRIP_ROWS;
+/// FP32 scratch `P` (hc.cu P_LD = HC_DOWN_STRIPS x STRIP_ROWS: 328 for Qwen3.8), FP32 scratch `rrms`, BF16 scratch `act`.
+pub const HC_P_FLOATS: usize = HC_KSLICES * MAX_ROWS * (HC_DOWN_STRIPS * STRIP_ROWS);
 pub const HC_RRMS_FLOATS: usize = MAX_ROWS * HC_STREAMS;
 pub const HC_ACT_ELEMS: usize = MAX_ROWS * HC_RANK;
 

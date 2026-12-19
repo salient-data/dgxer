@@ -32,6 +32,7 @@ fn main() -> Result<()> {
     let n = prompt.len();
     let mut sr = SpecRound::new(&mut eng, head, &prompt, SampleSeq { temperature: 0.0, ..Default::default() }, depth, 0.0)?;
     sr.driver.adapt = false;
+    sr.driver.draft_log_cap = 64;
     let out = sr.generate(&mut eng, 1, &[])?;
     let log = sr.driver.draft_log.clone();
     eprintln!("round 1 emitted {out:?}; drafts after it {:?}", log[0]);

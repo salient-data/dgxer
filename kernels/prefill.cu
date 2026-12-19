@@ -36,6 +36,8 @@
 #include <cuda.h>
 #include <cuda_fp8.h>
 
+#include "shapes.cuh"
+
 namespace pf {
 
 using bf16 = __nv_bfloat16;
@@ -191,7 +193,7 @@ template <int MODE>
 struct BPolicy {
     static constexpr int BOXES = MODE == STREAMS ? 4 : MODE == PAIRS ? 2 : 1;
     static constexpr int BOX = NSTRIP / BOXES;
-    static constexpr int JS = 320;  // column strips per stream (hc_pre up)
+    static constexpr int JS = dgx_shape::HIDDEN / stream::STRIP_ROWS;  // column strips per stream (hc_pre up)
     __device__ static int tiles(int S) {
         return MODE == STREAMS ? JS / 8 : MODE == PAIRS ? (S / 2 + BOX - 1) / BOX : (S + NSTRIP - 1) / NSTRIP;
     }
@@ -217,7 +219,8 @@ static_assert(BM_UP * TLD * 2 <= (int)sizeof(Stage<BM_UP>) * ST_UP, "epilogue st
 // epilogue can move 16-byte vectors of whole rows.
 template <int TM, int NS, int MODE, class Epi>
 __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx, int ldsx,
-                                          int M, int K, const float* swT, int ldsw, int S, int band, Epi&& epi) {
+                                          int M, int K, const float* swT, int ldsw, int S, int band DGX_RS_PARAM,
+                                          Epi&& epi) {
     using BP = BPolicy<MODE>;
     extern __shared__ __align__(1024) unsigned char smem_raw[];
     Smem<TM, NS>& sm = *reinterpret_cast<Smem<TM, NS>*>(smem_raw);
@@ -390,8 +393,20 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
             for (int h = 0; h < 2; h++) {
                 const int r = wm * (TM / WM) + mi * 16 + (lane >> 2) + h * 8;
                 const float f = fx[mi][h] * fw[ni];
+#if DGX_MODEL == DGX_MODEL_QWEN4
+                // Per-channel row scales: weight row n = 8 * strip + 2 (lane & 3) + {0, 1}, the strip of B slot
+                // `sl` (BPolicy). Applied to the K-complete FP32 sum, before the BF16 store every epilogue reads.
+                // Slots past the weight's last strip (a partial last tile) keep their value; the epilogues drop them.
+                const int sl = BP::slot(wn, ni), strip = BP::strip(tn, sl / BP::BOX, S) + sl % BP::BOX;
+                const bool rs_on = rowscale != nullptr && strip < S;
+                const int n = strip * 8 + 2 * (lane & 3);
+                const float v0 = acc[mi][ni][2 * h] * f, v1 = acc[mi][ni][2 * h + 1] * f;
+                *reinterpret_cast<__nv_bfloat162*>(T + r * TLD + sl * 8 + 2 * (lane & 3)) = __floats2bfloat162_rn(
+                    rs_on ? v0 * __ldg(rowscale + n) : v0, rs_on ? v1 * __ldg(rowscale + n + 1) : v1);
+#else
                 *reinterpret_cast<__nv_bfloat162*>(T + r * TLD + BP::slot(wn, ni) * 8 + 2 * (lane & 3)) =
                     __floats2bfloat162_rn(acc[mi][ni][2 * h] * f, acc[mi][ni][2 * h + 1] * f);
+#endif
             }
     __syncthreads();
     epi(T, m0, tn);
@@ -421,8 +436,8 @@ __device__ __forceinline__ uint4 pack8(const float (&v)[8]) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(NT, 1)
 pf_gemm_bf16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
-             int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* out, int ldo, int band) {
-    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band, [&](const bf16* T, int m0, int tn) {
+             int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* out, int ldo, int band DGX_RS_PARAM) {
+    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
         const int N = S * 8, n0 = tn * BN;
         for (int v = threadIdx.x; v < BM * (BN / 8); v += NT) {
             const int r = v / (BN / 8), c = (v % (BN / 8)) * 8;
@@ -439,8 +454,8 @@ pf_gemm_bf16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ C
 extern "C" __global__ void __launch_bounds__(NT, 1)
 pf_proj_out(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
             int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* X, int ldX, const bf16* inj, int ldinj,
-            int band) {
-    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band, [&](const bf16* T, int m0, int tn) {
+            int band DGX_RS_PARAM) {
+    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
         const int N = S * 8, n0 = tn * BN;
         // Per-row stream gates, in the shared memory after the staged tile.
         float(*gate)[4] = reinterpret_cast<float(*)[4]>(const_cast<bf16*>(T) + BM * TLD);
@@ -473,7 +488,7 @@ pf_proj_out(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CU
 // ---------------------------------------------------------------------------
 // hc_pre
 // ---------------------------------------------------------------------------
-constexpr int HC = 4, HS = 2560, HD = HC * HS, RANK = 320;
+constexpr int HC = dgx_shape::HC, HS = dgx_shape::HIDDEN, HD = HC * HS, RANK = dgx_shape::RANK;
 
 // Grouped Gemma RMS of the residual X [M][10240] and FP8 quantisation of
 //   xn = bf16(y + y * hc_norm),  y = x * rrms_s
@@ -494,15 +509,17 @@ __device__ __forceinline__ void hc_norm_body(bf16* X, int ldX, int M, const bf16
     __shared__ float part[8];
     __shared__ float rr[HC];
     // Each warp: half a stream (1280 inputs = 10 groups of 128).
+    constexpr int HALF = HS / 2, NG = HALF / QK;  // inputs and quantisation groups per warp
+    static_assert(HALF % QK == 0, "a warp's half stream must be whole quantisation groups");
     const int s = warp >> 1;
     bf16* row = X + (size_t)m * ldX;
     float gate = 1.f;
     if (COMBINE && inj != nullptr) gate = 2.f / (1.f + __expf(-stream::ld_act_bf16(inj + (size_t)m * HC + s) * 0.25f));
-    float v[10][4];
+    float v[NG][4];
     float ss = 0.f;
 #pragma unroll
-    for (int g = 0; g < 10; g++) {
-        const int k = warp * 1280 + g * QK + 4 * lane;
+    for (int g = 0; g < NG; g++) {
+        const int k = warp * HALF + g * QK + 4 * lane;
         const uint2 u = make_uint2(stream::ld_act_u32(row + k), stream::ld_act_u32(row + k + 2));
         const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
         const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
@@ -535,15 +552,15 @@ __device__ __forceinline__ void hc_norm_body(bf16* X, int ldX, int M, const bf16
     const float r = rr[s];
     const int KSB = HD / QK;
 #pragma unroll
-    for (int g = 0; g < 10; g++) {
-        const int k = warp * 1280 + g * QK + 4 * lane;
+    for (int g = 0; g < NG; g++) {
+        const int k = warp * HALF + g * QK + 4 * lane;
         float xn[4];
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             const float y = v[g][i] * r;
             xn[i] = stream::bf16_round(fmaf(y, __bfloat162float(norm_w[k + i]), y));
         }
-        const int kb = warp * 10 + g;
+        const int kb = warp * NG + g;
         quant_group(xn, QK, q + (size_t)m * HD + kb * QK, sx + (size_t)kb * ldsx + m, sx + (size_t)(KSB + kb) * ldsx + m,
                     1.f);
     }
@@ -578,7 +595,7 @@ extern "C" __global__ void __launch_bounds__(256)
 pf_moe_finalize_hc(const bf16* y, const int* pos_of, const float* w, const bf16* shared_y, int ld_shared,
                    const float* shared_w, bf16* X, int ldX, int M, const bf16* inj, const bf16* __restrict__ norm_w,
                    float eps, uint8_t* __restrict__ q, float* __restrict__ sx, int ldsx, float* __restrict__ rrms) {
-    constexpr int TOPK = 10;
+    constexpr int TOPK = dgx_shape::TOPK;
     __shared__ __align__(16) uint16_t brow[HS];  // b as BF16 bits
     pdl_wait();
     const int m = blockIdx.x;
@@ -625,8 +642,8 @@ pf_moe_finalize_hc(const bf16* y, const int* pos_of, const float* w, const bf16*
 extern "C" __global__ void __launch_bounds__(NT, 1)
 pf_hc_down(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
            int M, const float* __restrict__ swT, int ldsw, int S, bf16* act, int ldact, bf16* inj, int band) {
-    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, HD, swT, ldsw, S, band, [&](const bf16* T, int m0, int tn) {
-        const int nout = S >= 41 ? RANK + HC : RANK, n0 = tn * BN;
+    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, HD, swT, ldsw, S, band DGX_RS_NULL, [&](const bf16* T, int m0, int tn) {
+        const int nout = S >= RANK / stream::STRIP_ROWS + 1 ? RANK + HC : RANK, n0 = tn * BN;  // 41 strips = down + inject
         for (int v = threadIdx.x; v < BM * (BN / 8); v += NT) {
             const int r = v / (BN / 8), c = (v % (BN / 8)) * 8, n = n0 + c;
             if (m0 + r >= M || n >= nout) continue;
@@ -653,7 +670,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2)
 pf_hc_up(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
          int M, const float* __restrict__ swT, int ldsw, const bf16* X, int ldX, const float* rrms,
          const bf16* __restrict__ norm_w, bf16* block_in, int ldb, int band) {
-    gemm_tile<BM_UP, ST_UP, STREAMS>(&amap, &bmap, sx, ldsx, M, RANK, swT, ldsw, HC * BPolicy<STREAMS>::JS, band,
+    gemm_tile<BM_UP, ST_UP, STREAMS>(&amap, &bmap, sx, ldsx, M, RANK, swT, ldsw, HC * BPolicy<STREAMS>::JS, band DGX_RS_NULL,
                     [&](const bf16* T, int m0, int tn) {
                         const int j0 = tn * 64;
                         // 1024 vectors (128 rows x 8) over 256 threads: each thread's 4
@@ -702,7 +719,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2)
 pf_hc_up_q(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
            int M, const float* __restrict__ swT, int ldsw, const uint8_t* qx, const float* sxx, bf16* block_in, int ldb,
            int band) {
-    gemm_tile<BM_UP, ST_UP, STREAMS>(&amap, &bmap, sx, ldsx, M, RANK, swT, ldsw, HC * BPolicy<STREAMS>::JS, band,
+    gemm_tile<BM_UP, ST_UP, STREAMS>(&amap, &bmap, sx, ldsx, M, RANK, swT, ldsw, HC * BPolicy<STREAMS>::JS, band DGX_RS_NULL,
                     [&](const bf16* T, int m0, int tn) {
                         const int j0 = tn * 64;
                         constexpr int PER = BM_UP * 8 / NT;
@@ -750,8 +767,8 @@ pf_hc_up_q(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUt
 //   h[m][j] = bf16(silu(g) * u),  g = bf16(x Wg^T)[j], u = bf16(x Wu^T)[j],  j < S/2 * 8.
 extern "C" __global__ void __launch_bounds__(NT, 1)
 pf_gemm_swiglu(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx,
-               int ldsx, int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* h, int ldh, int band) {
-    gemm_tile<BM, ST, PAIRS>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band, [&](const bf16* T, int m0, int tn) {
+               int ldsx, int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* h, int ldh, int band DGX_RS_PARAM) {
+    gemm_tile<BM, ST, PAIRS>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
         const int NH = S / 2 * 8, j0 = tn * 128;  // 16 pairs x 8 columns per tile
         for (int v = threadIdx.x; v < BM * 16; v += NT) {
             const int r = v >> 4, c = (v & 15) * 8;

@@ -30,7 +30,7 @@ struct Fixture {
 /// as crates/TEST-FIXTURES.md describes. A missing fixture skips the test, unless
 /// `DGX_REQUIRE_FIXTURES=1`, which makes it fail.
 fn local_fixture(name: &str) -> Option<Vec<u8>> {
-    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/tests/data/{}{name}", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
     match std::fs::read(&path) {
         Ok(b) => Some(b),
         Err(e) if std::env::var_os("DGX_REQUIRE_FIXTURES").is_none() => {
@@ -101,7 +101,7 @@ fn check(f: Fixture) {
         slot[e] = i as i32;
     }
     let (router, experts) = mtp_experts_from_checkpoint(&ctx, &stream, &module, &index, &used).unwrap();
-    let layer = Fp8LayerRef { router: router.device_ptr(), experts: experts.device_ptr() };
+    let layer = Fp8LayerRef { router: router.device_ptr(), experts: experts.device_ptr(), rowscales: 0 };
     let pf = Prefill::new_fp8(&ctx, f.rows).unwrap();
     let remapped: Vec<i32> = f.ids.iter().map(|&e| slot[e as usize]).collect();
     let (x, ids, w) = (upload(&ctx, &f.x), upload(&ctx, &remapped), upload(&ctx, &f.w));

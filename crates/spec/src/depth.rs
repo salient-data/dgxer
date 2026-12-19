@@ -173,9 +173,119 @@ impl CostModel {
     }
 }
 
+/// Rounds a lane may sit at depth 0 under the adaptive cost model before it probes.
+pub const REEXPLORE_ROUNDS: u32 = 16;
+/// The depth a probe round drafts at.
+pub const PROBE_DEPTH: usize = 1;
+
+/// Per-lane re-exploration for the adaptive path only. At depth 0 no drafts are verified, so
+/// [`CostModel::observe_accept`] never runs and the acceptance estimate that chose 0 cannot change.
+/// After [`REEXPLORE_ROUNDS`] consecutive rounds at 0, one round drafts at [`PROBE_DEPTH`] so
+/// acceptance is measured again; the cost model then decides from the fresh estimate (high
+/// acceptance lifts the cap above 0, low acceptance returns to 0 for another interval).
+/// The probe costs at most one short round in 17 for a lane the model wants at 0.
+#[derive(Debug, Clone, Default)]
+pub struct Reexplore {
+    zero_rounds: u32,
+}
+
+impl Reexplore {
+    /// The cap to use this round given the cost model's choice `best` and the `max_depth` limit.
+    pub fn cap(&mut self, best: usize, max_depth: usize) -> usize {
+        if best > 0 {
+            self.zero_rounds = 0;
+            return best;
+        }
+        self.zero_rounds += 1;
+        if self.zero_rounds > REEXPLORE_ROUNDS && max_depth > 0 {
+            self.zero_rounds = 0;
+            return PROBE_DEPTH.min(max_depth);
+        }
+        0
+    }
+
+    /// Forget the run (a lane that starts a new sequence).
+    pub fn reset(&mut self) {
+        self.zero_rounds = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cost model whose verify rows are cheap enough that depth pays only with high acceptance.
+    fn model(prior: f64, alpha: f64) -> CostModel {
+        let mut m = CostModel::new(alpha, prior);
+        for r in 1..=16 {
+            m.observe_verify(r, 1000, 10_000.0 + 400.0 * (r - 1) as f64);
+        }
+        m.observe_draft(4, 4_000.0);
+        m
+    }
+
+    /// One adaptive round as the driver runs it: choose the cap, and if it is above 0 the drafts
+    /// are verified and observed (`accepted` of them accepted).
+    fn round(m: &mut CostModel, r: &mut Reexplore, accepted_frac: f64) -> usize {
+        let cap = r.cap(m.best_cap(1000, 0, 8), 8);
+        if cap > 0 {
+            m.observe_accept(cap, (cap as f64 * accepted_frac).round() as usize);
+        }
+        cap
+    }
+
+    #[test]
+    fn depth0_reexplores_and_recovers() {
+        let mut m = model(0.0, 0.3);
+        let mut r = Reexplore::default();
+        // Acceptance prior 0: the model picks depth 0 and, with nothing observed, stays there.
+        assert_eq!(m.best_cap(1000, 0, 8), 0);
+        let mut seen = 0;
+        for _ in 0..REEXPLORE_ROUNDS {
+            seen = round(&mut m, &mut r, 1.0);
+            assert_eq!(seen, 0, "before the interval");
+        }
+        // High acceptance from now on: within the interval plus a few rounds the lane drafts again.
+        let mut back = None;
+        for i in 0..REEXPLORE_ROUNDS + 30 {
+            if round(&mut m, &mut r, 1.0) > 0 && back.is_none() {
+                back = Some(i);
+            }
+        }
+        assert!(back.is_some_and(|i| i <= REEXPLORE_ROUNDS), "first depth > 0 at round {back:?}");
+        // It stays above 0 once acceptance is high.
+        let tail: Vec<usize> = (0..10).map(|_| round(&mut m, &mut r, 1.0)).collect();
+        assert!(tail.iter().all(|&c| c > 0), "{tail:?} (last before: {seen})");
+    }
+
+    #[test]
+    fn depth0_stays_when_acceptance_is_low() {
+        let mut m = model(0.0, 0.3);
+        let mut r = Reexplore::default();
+        let caps: Vec<usize> = (0..4 * (REEXPLORE_ROUNDS as usize + 1)).map(|_| round(&mut m, &mut r, 0.0)).collect();
+        // One probe per interval, and every other round at 0.
+        assert_eq!(caps.iter().filter(|&&c| c > 0).count(), 4);
+        assert!(caps.iter().all(|&c| c <= PROBE_DEPTH));
+    }
+
+    #[test]
+    fn nonzero_choice_passes_through_unchanged() {
+        // What the cost model picks above 0 is never altered, and the run counter resets.
+        let mut r = Reexplore::default();
+        for best in 1..=8 {
+            assert_eq!(r.cap(best, 8), best);
+        }
+        for _ in 0..REEXPLORE_ROUNDS {
+            r.cap(0, 8);
+        }
+        assert_eq!(r.cap(3, 8), 3);
+        for _ in 0..REEXPLORE_ROUNDS {
+            assert_eq!(r.cap(0, 8), 0);
+        }
+        // max_depth 0 never probes.
+        let mut z = Reexplore::default();
+        assert!((0..100).all(|_| z.cap(0, 0) == 0));
+    }
 
     #[test]
     fn buckets() {

@@ -330,6 +330,15 @@ enum Attend {
 }
 
 fn run_context(env: &Ctx, case: &CtxCase, mode: Attend) -> (Vec<Vec<i32>>, Vec<Vec<u16>>, f32) {
+    run_context_poisoned(env, case, mode, false, false)
+}
+
+/// As `run_context`; with `poison`, every KV slot past a sequence's last row (the unwritten tail of its pages, as a
+/// reused page holds stale values) is NaN, alternating with Inf in BF16 KV (FP8 E4M3 has no Inf). With `cow` too,
+/// each sequence's last page reaches the cache as a completion-hit follow-up's does ([`cow_page`]): a whole-page copy
+/// of the cached completion (stale past max(first row, page start)), then the sequence's rows written into the copy.
+fn run_context_poisoned(env: &Ctx, case: &CtxCase, mode: Attend, poison: bool, cow: bool) -> (Vec<Vec<i32>>, Vec<Vec<u16>>, f32) {
+    assert!(poison || !cow);
     let ctx = &env.ctx;
     let (ix_fmt, kv_fmt) = (if case.ix16 { Fmt::Bf16 } else { Fmt::Fp8 }, if case.kv16 { Fmt::Bf16 } else { Fmt::Fp8 });
     let n_seq = case.seqs.len();
@@ -341,7 +350,8 @@ fn run_context(env: &Ctx, case: &CtxCase, mode: Attend) -> (Vec<Vec<i32>>, Vec<V
     let seqs: Vec<[i32; 4]> = case.seqs.iter().map(|&(a, n, p, _)| [a as i32, n as i32, p as i32, 0]).collect();
 
     // Caches: every position up to the last row holds synthetic K/V; every complete block a compressed key.
-    let mut kv = vec![0u8; pages * NKV * PAGE * 2 * HD * kv_fmt.bytes()];
+    // With `cow`, one more physical page per sequence (past the table's) holds its cached completion.
+    let mut kv = vec![0u8; (pages + if cow { n_seq } else { 0 }) * NKV * PAGE * 2 * HD * kv_fmt.bytes()];
     let mut ck = vec![0u8; pages * CK_PER_PAGE * ID * ix_fmt.bytes()];
     let coarse = |stream, sid, idx| -> u16 {
         let c = synth_coarse(stream, sid, idx);
@@ -356,6 +366,16 @@ fn run_context(env: &Ctx, case: &CtxCase, mode: Attend) -> (Vec<Vec<i32>>, Vec<V
                 for j in 0..2 * HD {
                     let idx = ((p * NKV + h) * 2 * HD + j) as u32;
                     let code = if kv_fmt == Fmt::Bf16 { synth_bf16(S_KV, sid, idx) } else { synth_fp8(S_KV, sid, idx) as u16 };
+                    kv_fmt.write(&mut kv, base + j, code);
+                }
+            }
+        }
+        for p in end..if poison { tw * PAGE } else { end } {
+            let page = phys(p / PAGE, s, n_seq, pages);
+            for h in 0..NKV {
+                let base = ((page * NKV + h) * PAGE + p % PAGE) * 2 * HD;
+                for j in 0..2 * HD {
+                    let code = if kv_fmt == Fmt::Bf16 { if j % 2 == 0 { 0x7fc0 } else { 0x7f80 } } else { 0x7f };
                     kv_fmt.write(&mut kv, base + j, code);
                 }
             }
@@ -390,6 +410,16 @@ fn run_context(env: &Ctx, case: &CtxCase, mode: Attend) -> (Vec<Vec<i32>>, Vec<V
     let seqs_d = upload(ctx, &i4(&seqs));
     let table_d = upload(ctx, &table);
     let kv_d = upload(ctx, &kv);
+    if cow {
+        let page_bytes = NKV * PAGE * 2 * HD * kv_fmt.bytes();
+        for (s, &(_, n, pos0, _)) in case.seqs.iter().enumerate() {
+            let end = pos0 + n;
+            let (lp, first) = ((end - 1) / PAGE, (end - 1) / PAGE * PAGE);
+            let dst = phys(lp, s, n_seq, pages);
+            let split = pos0.max(first) - first;
+            cow_page(&kv_d, &kv[dst * page_bytes..][..page_bytes], &stale_row(2 * HD, case.kv16), pages + s, dst, NKV, PAGE, split, end - first);
+        }
+    }
     let ck_d = upload(ctx, &ck);
     let iq_d = upload(ctx, &iq);
     let q_d = upload(ctx, &q);
@@ -489,6 +519,45 @@ fn qsa_select_and_attend_contexts() {
         let d = compare(&got, &want, 2.0 / 128.0, 1.0 / 256.0);
         println!("{}: selection exact for {} rows; attention {d:?}; {ms:.3} ms (untimed run, includes first launch)", case.name, sel.len());
         assert_eq!(d.bad, 0, "{}: attention output {d:?}", case.name);
+    }
+}
+
+/// #736: the unwritten tail of a reused KV page holds stale values. Attention must not read
+/// them: with every slot past each sequence's last row set to NaN or Inf, the outputs must equal the clean run's bit
+/// for bit, fused and in pieces, with the last pages written in place and built by a completion-hit COW.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn qsa_attend_ignores_stale_page_tails() {
+    // Synthetic cases (no reference output is needed: the check compares two runs), so the test also runs on builds
+    // without qsa_ref.bin (Qwen4 has no kernel fixtures); the fixture's cases are added where the file exists.
+    // Sequences (first row, rows, first row's position, seed): ends mid-block and mid-page, starts inside the last
+    // page (so the COW split falls inside it), dense (vis <= TOPK) and sparse, 1 to 9 rows.
+    let synth = |name: &str, ix16: bool, kv16: bool| CtxCase {
+        name: name.into(), ix16, kv16, shared_iq: false, k_scale: 1.0, v_scale: 1.0,
+        seqs: vec![(0, 3, 1290, 5), (3, 1, 5130, 6), (4, 9, 9001, 7), (13, 2, 200, 8)],
+        sel: vec![], out: vec![],
+    };
+    let mut cases = vec![synth("synthetic kv8", true, false), synth("synthetic kv16", true, true)];
+    let have_fixture = std::path::Path::new(&format!("{}/tests/data/{}qsa_ref.bin", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR)).exists();
+    if have_fixture {
+        cases.extend(load().1);
+    }
+    println!("{} cases ({} from the fixture)", cases.len(), cases.len() - 2);
+    let (ctx, module) = setup();
+    let env = Ctx { stream: Stream::new(&ctx).unwrap(), ctx, module };
+    for case in &cases {
+        let tails = case.seqs.iter().filter(|s| (s.2 + s.1) % PAGE != 0).count();
+        for mode in [Attend::Fused, Attend::Pieces(2)] {
+            let (sel, clean, _) = run_context_poisoned(&env, case, mode, false, false);
+            for cow in [false, true] {
+                let (sel_p, dirty, _) = run_context_poisoned(&env, case, mode, true, cow);
+                assert_eq!(sel, sel_p, "{}: the selection reads no KV", case.name);
+                let bad = clean.iter().flatten().zip(dirty.iter().flatten()).filter(|(a, b)| a != b).count();
+                println!("{} (pieces {}) cow {cow}: {tails} of {} sequences end mid-page; poisoned page tails change {bad} outputs",
+                    case.name, if let Attend::Pieces(n) = mode { n } else { 1 }, case.seqs.len());
+                assert_eq!(bad, 0, "{} cow {cow}: a stale KV slot reached the attention output", case.name);
+            }
+        }
     }
 }
 

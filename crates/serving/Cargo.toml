@@ -18,5 +18,13 @@ dgx-model.workspace = true
 dgx-moe.workspace = true
 dgx-ple.workspace = true
 dgx-sched = { path = "../sched" }
+# dgx_shapes::IS_QWEN4: the model's snap_retention default (worker.rs retention_from_env).
+dgx-shapes.workspace = true
 dgx-spec = { path = "../spec" }
 dgx-server = { path = "../server" }
+
+[features]
+# Fault hooks (worker DebugHooks, Engine::debug_poison_*, MultiRound::debug_raise_round_error) for the engine
+# poison and reset tests. A separate test binary only: never in the release engine image (its BIN gate counts the
+# hooks' variable names at 0).
+debug-poison = ["dgx-engine/debug-poison"]

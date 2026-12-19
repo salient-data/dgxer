@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 
 use dgx_ple::{NUM_HEADS, NgramHasher, PleReader};
 
-use crate::depth::CostModel;
+use crate::depth::{CostModel, Reexplore};
 use crate::round::{self, DRAFT_RING, NextRound, RING_DEPTH, RoundBufs, RowTiers};
 
 /// Soft row cap: a host-side controller that keeps padded-body rounds under a 200 ms round-time limit. It keeps
@@ -127,6 +127,71 @@ impl SoftCap {
     }
 }
 
+/// Draft statistics of one method: (lane, round) runs that verified at least one draft token, the tokens
+/// proposed for verification, and the ones accepted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MethodTally {
+    pub runs: u64,
+    pub proposed: u64,
+    pub accepted: u64,
+}
+
+/// Per-lane, per-round draft accounting, kept per method so the aggregate is consistent:
+/// `aggregate() == mtp + copy` in all three fields. Only proposals of positive width count; a proposal
+/// of width 0 verified nothing and is no run. `proposed` is the width sent for verification (the round
+/// has already trimmed the draft), and `accepted` is at most `proposed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpecTally {
+    pub mtp: MethodTally,
+    pub copy: MethodTally,
+    /// Per draft position j: runs whose draft at j was accepted, per method. Sums equal `accepted`.
+    pub mtp_pos: [u64; TALLY_POSITIONS],
+    pub copy_pos: [u64; TALLY_POSITIONS],
+    /// The widest proposal verified so far, either method (at most [`TALLY_POSITIONS`]).
+    pub widest: usize,
+}
+
+/// Draft positions a [`SpecTally`] tracks: above the widest copy draft (round::MAX_DRAFT is 31).
+pub const TALLY_POSITIONS: usize = 32;
+
+impl SpecTally {
+    /// One finished (lane, round): `drafts` tokens were verified, `accepted` of them accepted.
+    pub fn record(&mut self, copy: bool, drafts: usize, accepted: usize) {
+        if drafts == 0 {
+            return;
+        }
+        let drafts = drafts.min(TALLY_POSITIONS);
+        let accepted = accepted.min(drafts);
+        let (m, pos) = if copy { (&mut self.copy, &mut self.copy_pos) } else { (&mut self.mtp, &mut self.mtp_pos) };
+        m.runs += 1;
+        m.proposed += drafts as u64;
+        m.accepted += accepted as u64;
+        for p in pos.iter_mut().take(accepted) {
+            *p += 1;
+        }
+        self.widest = self.widest.max(drafts);
+    }
+
+    /// Accepted drafts per position over both methods: the first `len` positions (at most [`TALLY_POSITIONS`]).
+    /// With `len >= widest` the sum equals `aggregate().accepted`.
+    pub fn aggregate_per_pos(&self, len: usize) -> Vec<u64> {
+        (0..len.min(TALLY_POSITIONS)).map(|j| self.mtp_pos[j] + self.copy_pos[j]).collect()
+    }
+
+    /// MTP and copy together.
+    pub fn aggregate(&self) -> MethodTally {
+        MethodTally {
+            runs: self.mtp.runs + self.copy.runs,
+            proposed: self.mtp.proposed + self.copy.proposed,
+            accepted: self.mtp.accepted + self.copy.accepted,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct RoundDriver {
     hasher: NgramHasher,
     /// Per sequence: prompt and emitted tokens.
@@ -152,8 +217,11 @@ pub struct RoundDriver {
     /// and rounds whose draft at j was accepted.
     pub reached: Vec<u64>,
     pub accepted: Vec<u64>,
-    /// Draft tokens proposed for verification, over every (lane, round).
+    /// Draft tokens proposed for verification, over every (lane, round), both methods
+    /// (equals `tally.aggregate().proposed`).
     pub drafted: u64,
+    /// Per-method run, proposed and accepted counts; the source of the published counters.
+    pub tally: SpecTally,
     /// Copy drafts: (lane, round) pairs that verified copied drafts,
     /// the drafts and the accepted ones. They stay out of the MTP statistics
     /// ([`reached`](Self::reached), the cost model, the lane cap).
@@ -162,9 +230,15 @@ pub struct RoundDriver {
     pub copy_accepted: u64,
     /// The device error bits of the last published round (round::ERR_*).
     pub error: u32,
+    /// Lanes whose round output was not finite (sample::STATUS_NONFINITE), not yet taken by the host.
+    pub nonfinite: Vec<usize>,
     /// Per round, sequence 0: (position of the round's last sampled token,
-    /// the drafts proposed after it). For draft-by-draft comparisons.
+    /// the drafts proposed after it). For draft-by-draft comparisons. Empty unless
+    /// [`draft_log_cap`](Self::draft_log_cap) is set: the server stores nothing.
     pub draft_log: Vec<(u32, Vec<i32>)>,
+    /// Most rounds `draft_log` keeps (the first ones). 0, the default: none are kept. Diagnostic tools and
+    /// tests set it before the rounds they compare.
+    pub draft_log_cap: usize,
     /// Lanes the round now awaited runs.
     pub on: Vec<bool>,
     /// Per lane: a posted START (op seq, the sequence's tokens) not yet applied.
@@ -206,6 +280,8 @@ pub struct RoundDriver {
     /// (a value that does not parse also gives [`LANE_CAP`]), DGX_LANE_CAP=off keeps it off.
     pub lane_cap: Option<(u32, u32, f32)>,
     lane_acc: Vec<VecDeque<u8>>,
+    /// Per lane, `adapt` path only: probes a draft depth after a run of rounds at depth 0.
+    reexplore: Vec<Reexplore>,
     /// PLE predecessors read in place (the default). False (DGX_PLE_HISTORY_COPY set):
     /// the path that copies the history per hashed token, kept for A/B runs.
     split_rows: bool,
@@ -213,6 +289,9 @@ pub struct RoundDriver {
     /// are padded to the rows its forward runs ([`RowTiers::pad_rows`]), which the
     /// forward's PLE join checks. Default: no padding (max_rows <= 32, no pad_min).
     pub tiers: RowTiers,
+    /// Why the PLE reader refused a round (it failed or stopped): None while it takes rounds. Once set, the driver
+    /// submits nothing more; the host (`MultiRound::pump_max`) turns it into an error. This replaces a panic.
+    pub reader_error: Option<String>,
 }
 
 /// Rounds of a lane's acceptance history that [`RoundDriver::lane_cap`] averages. The default of [`lane_window`].
@@ -258,11 +337,14 @@ impl RoundDriver {
             reached: vec![0; 16],
             accepted: vec![0; 16],
             drafted: 0,
+            tally: SpecTally::default(),
             copy_rounds: 0,
             copy_drafted: 0,
             copy_accepted: 0,
             error: 0,
+            nonfinite: Vec::new(),
             draft_log: Vec::new(),
+            draft_log_cap: 0,
             on: vec![true; n],
             pending: vec![None; n],
             fresh: vec![Vec::new(); n],
@@ -287,7 +369,9 @@ impl RoundDriver {
                 Err(_) => None,
             },
             lane_acc: vec![VecDeque::new(); n],
+            reexplore: vec![Reexplore::default(); n],
             tiers: RowTiers::default(),
+            reader_error: None,
         }
     }
 
@@ -320,6 +404,9 @@ impl RoundDriver {
     /// Submits the FIFO's head while its rows are known: round t's rows are
     /// known once round t - 1 has published.
     pub fn flush(&mut self, reader: &mut PleReader) {
+        if self.reader_error.is_some() {
+            return;
+        }
         let Some(q) = self.ple_fifo.as_mut() else { return };
         while let Some(e) = q.front() {
             let rows = match e {
@@ -330,7 +417,11 @@ impl RoundDriver {
                 },
             };
             q.pop_front();
-            reader.submit_round(rows).expect("PLE reader stopped");
+            if let Err(e) = reader.submit_round(rows) {
+                // The reader failed or stopped: record why (the host fails the worker) instead of panicking.
+                self.reader_error = Some(e.to_string());
+                return;
+            }
             self.submitted_rounds += 1;
         }
     }
@@ -400,6 +491,13 @@ impl RoundDriver {
         out
     }
 
+    /// Records lane 0's drafts for a round into `draft_log`, only while it holds fewer than `draft_log_cap` rounds.
+    pub fn log_draft(&mut self, len: u32, drafts: &[i32]) {
+        if self.draft_log.len() < self.draft_log_cap {
+            self.draft_log.push((len, drafts.to_vec()));
+        }
+    }
+
     /// Handles whatever the rings show; returns the rounds that finished.
     pub fn poll(&mut self, b: &mut RoundBufs, mut reader: Option<&mut PleReader>) -> Vec<u32> {
         let mut done = Vec::new();
@@ -418,6 +516,14 @@ impl RoundDriver {
                     if !self.on[s] {
                         continue;
                     }
+                    // A lane whose row was not finite emitted nothing. Report it once, for the host to fail
+                    // that request alone, and skip its accounting (no tokens; its history and state stay as they were).
+                    if b.status(t, s) == Some(crate::sample::STATUS_NONFINITE) {
+                        if !self.nonfinite.contains(&s) {
+                            self.nonfinite.push(s);
+                        }
+                        continue;
+                    }
                     let toks = b.emitted(t, s).unwrap().to_vec();
                     self.fresh[s].extend_from_slice(&toks);
                     if b.lse_src != 0 {
@@ -431,13 +537,13 @@ impl RoundDriver {
                     if self.stamp_log.is_some() {
                         self.lanes_seen.push((s as u8, self.history[s].len() as u32, d as u8, a as u8));
                     }
-                    if self.copy_in[s] {
-                        // Copied drafts are near-certain on verbatim text: kept out of
-                        // MTP's acceptance, which sets its depth.
-                        self.copy_rounds += 1;
-                        self.copy_drafted += d as u64;
-                        self.copy_accepted += a as u64;
-                    } else {
+                    self.tally.record(self.copy_in[s], d, a);
+                    self.copy_rounds = self.tally.copy.runs;
+                    self.copy_drafted = self.tally.copy.proposed;
+                    self.copy_accepted = self.tally.copy.accepted;
+                    // Copied drafts are near-certain on verbatim text: kept out of
+                    // MTP's acceptance, which sets its depth.
+                    if !self.copy_in[s] {
                         self.model.observe_accept(d, a);
                         let h = &mut self.lane_acc[s];
                         h.push_back(a as u8);
@@ -504,6 +610,7 @@ impl RoundDriver {
                 {
                     self.history[s] = self.pending[s].take().unwrap().1;
                     self.lane_acc[s].clear();
+                    self.reexplore[s].reset();
                 }
             }
             self.last_rows = self.round_rows(&nr);
@@ -513,8 +620,10 @@ impl RoundDriver {
                     self.flush(r);
                 }
             } else if let Some(r) = reader.as_deref_mut() {
-                r.submit_round(self.last_rows.clone()).expect("PLE reader stopped");
-                self.submitted_rounds += 1;
+                match r.submit_round(self.last_rows.clone()) {
+                    Ok(_) => self.submitted_rounds += 1,
+                    Err(e) => self.reader_error = Some(e.to_string()),
+                }
             }
             // The round's three device stamps, copied out so `b` is free for the soft cap's write below.
             let st = {
@@ -554,7 +663,7 @@ impl RoundDriver {
                 self.on[s] = nr.lane_on[s] != 0;
             }
             if self.on[0] {
-                self.draft_log.push((nr.len[0], nr.drafts[..nr.n_drafts[0] as usize].to_vec()));
+                self.log_draft(nr.len[0], &nr.drafts[..nr.n_drafts[0] as usize]);
             }
             let on = self.on.iter().filter(|&&o| o).count();
             let rule = self.caps_by_lanes.as_ref().and_then(|by| by.get(on).or(by.last()).copied()).unwrap_or(0);
@@ -587,7 +696,9 @@ impl RoundDriver {
                             return 0;
                         }
                         let others: usize = (0..b.n_seqs).filter(|&o| o != s && self.on[o]).map(|o| 1 + self.drafts_in[o]).sum();
-                        self.model.best_cap(self.history[s].len(), others, self.max_depth as usize) as u32
+                        let best = self.model.best_cap(self.history[s].len(), others, self.max_depth as usize);
+                        // Depth 0 verifies no drafts, so acceptance would never update: probe now and then.
+                        self.reexplore[s].cap(best, self.max_depth as usize) as u32
                     })
                     .collect();
                 b.set_caps(&caps);
@@ -612,6 +723,30 @@ mod tests {
             sizes: std::array::from_fn(|h| 997 + 2 * h as i64),
             eos: 7,
         }
+    }
+
+    // Service mode (the default) keeps no draft ids, however many rounds run.
+    #[test]
+    fn draft_log_is_off_by_default() {
+        let mut d = RoundDriver::new(hasher(), vec![Vec::new()], 8);
+        let drafts = [1, 2, 3, 4, 5, 6, 7, 8];
+        for i in 0..1_000_000u32 {
+            d.log_draft(i, &drafts);
+        }
+        assert!(d.draft_log.is_empty());
+        assert_eq!(d.draft_log.capacity(), 0, "no allocation either");
+    }
+
+    #[test]
+    fn draft_log_keeps_the_first_cap_rounds_when_asked() {
+        let mut d = RoundDriver::new(hasher(), vec![Vec::new()], 8);
+        d.draft_log_cap = 100;
+        for i in 0..10_000u32 {
+            d.log_draft(i, &[i as i32, 7]);
+        }
+        assert_eq!(d.draft_log.len(), 100);
+        assert_eq!(d.draft_log[0], (0, vec![0, 7]));
+        assert_eq!(d.draft_log[99], (99, vec![99, 7]));
     }
 
     // The split form must equal hashing after the joined sequence, which is
@@ -681,6 +816,156 @@ mod bench {
 
     fn tests_hasher() -> NgramHasher {
         NgramHasher { multipliers: [3, 5, 7], offsets: [0; NUM_HEADS], sizes: [1 << 20; NUM_HEADS], eos: 7 }
+    }
+}
+
+#[cfg(test)]
+mod tally_tests {
+    use super::{MethodTally, SpecTally};
+
+    fn t(runs: u64, proposed: u64, accepted: u64) -> MethodTally {
+        MethodTally { runs, proposed, accepted }
+    }
+
+    // The reported defect: a round with only a copy proposal of 4 tokens, 3 accepted, used to add
+    // (runs, proposed, accepted) = (0, 4, 0) to the aggregate; it must add (1, 4, 3).
+    #[test]
+    fn copy_only_round_counts_in_aggregate() {
+        let mut x = SpecTally::default();
+        x.record(true, 4, 3);
+        assert_eq!(x.copy, t(1, 4, 3));
+        assert_eq!(x.mtp, t(0, 0, 0));
+        assert_eq!(x.aggregate(), t(1, 4, 3));
+    }
+
+    // A copy of the old per-round arithmetic (the code before this fix): `drafted` took every lane, while `reached`
+    // and `accepted` took MTP lanes only. Returns (runs = reached[0], proposed = drafted, accepted = sum).
+    fn old_counts(rounds: &[(bool, usize, usize)]) -> (u64, u64, u64) {
+        let (mut reached0, mut drafted, mut accepted) = (0u64, 0u64, 0u64);
+        for &(copy, d, a) in rounds {
+            drafted += d as u64;
+            if !copy {
+                for j in 0..d.min(a + 1) {
+                    if j == 0 {
+                        reached0 += 1;
+                    }
+                    accepted += (j < a) as u64;
+                }
+            }
+        }
+        (reached0, drafted, accepted)
+    }
+
+    #[test]
+    fn old_arithmetic_miscounted_copy_only_round_new_tally_does_not() {
+        let round = [(true, 4usize, 3usize)];
+        // The defect: the old aggregate had proposed 4 but no run and no accepted tokens.
+        assert_eq!(old_counts(&round), (0, 4, 0));
+        let mut x = SpecTally::default();
+        for &(copy, d, a) in &round {
+            x.record(copy, d, a);
+        }
+        assert_eq!(x.aggregate(), t(1, 4, 3));
+    }
+
+    #[test]
+    fn mtp_only_round() {
+        let mut x = SpecTally::default();
+        x.record(false, 5, 2);
+        assert_eq!(x.mtp, t(1, 5, 2));
+        assert_eq!(x.copy, t(0, 0, 0));
+        assert_eq!(x.aggregate(), t(1, 5, 2));
+    }
+
+    // Two lanes in one round: lane 0 MTP, lane 1 copy.
+    #[test]
+    fn mixed_methods_on_different_lanes() {
+        let mut x = SpecTally::default();
+        x.record(false, 3, 3);
+        x.record(true, 4, 1);
+        assert_eq!(x.mtp, t(1, 3, 3));
+        assert_eq!(x.copy, t(1, 4, 1));
+        assert_eq!(x.aggregate(), t(2, 7, 4));
+    }
+
+    // One lane, consecutive rounds: copy, then MTP, then copy again.
+    #[test]
+    fn mixed_methods_on_the_same_lane_over_rounds() {
+        let mut x = SpecTally::default();
+        x.record(true, 4, 4);
+        x.record(false, 2, 0);
+        x.record(true, 4, 0);
+        assert_eq!(x.mtp, t(1, 2, 0));
+        assert_eq!(x.copy, t(2, 8, 4));
+        let a = x.aggregate();
+        assert_eq!(a, t(3, 10, 4));
+        assert_eq!(a.runs, x.mtp.runs + x.copy.runs);
+        assert_eq!(a.proposed, x.mtp.proposed + x.copy.proposed);
+        assert_eq!(a.accepted, x.mtp.accepted + x.copy.accepted);
+    }
+
+    // A proposal of width 0 verified nothing: it is no run, for either method.
+    #[test]
+    fn zero_width_is_no_run() {
+        let mut x = SpecTally::default();
+        x.record(false, 0, 0);
+        x.record(true, 0, 0);
+        assert_eq!(x, SpecTally::default());
+        assert_eq!(x.aggregate(), t(0, 0, 0));
+    }
+
+    // The driver records the width that was sent for verification (a draft the round trimmed is not in it),
+    // so a trimmed 8-token draft that verified 3 tokens counts 3 proposed.
+    #[test]
+    fn trimmed_draft_counts_its_verified_width() {
+        let mut x = SpecTally::default();
+        x.record(false, 3, 3);
+        assert_eq!(x.mtp, t(1, 3, 3));
+        // A trimmed-to-zero draft is a zero-width proposal.
+        x.record(false, 0, 0);
+        assert_eq!(x.mtp, t(1, 3, 3));
+    }
+
+    // Accepted never exceeds proposed (the bonus token is not a draft).
+    #[test]
+    fn accepted_is_clamped_to_proposed() {
+        let mut x = SpecTally::default();
+        x.record(true, 2, 5);
+        assert_eq!(x.copy, t(1, 2, 2));
+    }
+
+    #[test]
+    fn per_position_sum_equals_accepted_for_mixed_rounds() {
+        let mut x = SpecTally::default();
+        x.record(false, 3, 2);
+        x.record(true, 12, 9);
+        x.record(true, 4, 0);
+        x.record(false, 8, 8);
+        let a = x.aggregate();
+        let len = 8.max(x.widest);
+        let pos = x.aggregate_per_pos(len);
+        assert_eq!(pos.iter().sum::<u64>(), a.accepted);
+        assert_eq!(a.accepted, 2 + 9 + 8);
+        // Position 0 was accepted by 3 of the 4 runs (the copy run with 0 accepted is the exception).
+        assert_eq!(pos[0], 3);
+        assert_eq!(pos[8], 1);
+        assert_eq!(pos.len(), 12);
+        // Never above the runs.
+        assert!(pos.iter().all(|&v| v <= a.runs));
+        // Per method as well.
+        assert_eq!(x.mtp_pos.iter().sum::<u64>(), x.mtp.accepted);
+        assert_eq!(x.copy_pos.iter().sum::<u64>(), x.copy.accepted);
+    }
+
+    #[test]
+    fn reset_clears_everything() {
+        let mut x = SpecTally::default();
+        x.record(false, 3, 1);
+        x.record(true, 4, 3);
+        x.reset();
+        assert_eq!(x, SpecTally::default());
+        x.record(true, 1, 1);
+        assert_eq!(x.aggregate(), t(1, 1, 1));
     }
 }
 

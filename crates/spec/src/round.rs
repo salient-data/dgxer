@@ -572,10 +572,25 @@ pub struct NextRound {
 /// Device stop token ids per lane ([`RoundBufs::stop_ids`]).
 pub const STOP_IDS: usize = 4;
 
-/// A round's verify rows exceeded the graph's forward branches.
+/// A round's verify rows exceeded the graph's forward branches. Guards an invariant of round construction and is not
+/// expected in service: round_lanes trims every round to the row cap (kernels/round.cu, the comment at its last trim
+/// loop).
 pub const ERR_ROWS: u32 = 1;
-/// A round's catch-up rows exceeded the graph's catch-up branches.
+/// A round's catch-up rows exceeded the graph's catch-up branches. Guards an invariant and is not expected in
+/// service: a lane's catch-up rows never exceed its verified rows (kernels/round.cu round_catchup_inputs).
 pub const ERR_CATCHUP: u32 = 2;
+
+/// Per-lane error bits (`LaneEvents::lane_error`): the host fails that lane's request
+/// and keeps serving.
+///
+/// Reserved: a per-lane catch-up overflow. The device never reports this bit. A catch-up overflow
+/// cannot happen (see [`ERR_CATCHUP`]); if the invariant broke, the device would raise only the
+/// global [`ERR_CATCHUP`], which the worker treats as an error with no lane (it resets). The host
+/// still handles the bit: a lane bit next to the global one would fail that lane alone.
+pub const LERR_CATCHUP: u32 = 1;
+/// A sampled row of the lane held a NaN or an infinity: its output is not trustworthy.
+/// There is no global bit for this error.
+pub const LERR_NONFINITE: u32 = 2;
 
 impl NextRound {
     /// Sequence s's next-round input tokens.
@@ -648,8 +663,9 @@ impl Default for Mailbox {
 pub const TOP_LP: usize = 20;
 
 /// Mirror of `SampleLogprobs` in kernels/round.cu: per emitted token, its
-/// log-probability under the target (NaN if outside its row's top 64) and the
-/// row's 20 most likely tokens with theirs.
+/// raw log-probability under the target (its logit minus the row's log-sum-exp,
+/// read from the full logits when the token is outside the row's top 64; NaN only
+/// if no full logits were given) and the row's 20 most likely tokens with theirs.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SampleLogprobs {
@@ -1024,6 +1040,26 @@ impl RoundBufs {
         (tag == t).then(|| &o.tokens[..o.n_tokens as usize])
     }
 
+    /// Diagnosis (census, debug-poison builds): the device address of `sample_prep`'s output rows
+    /// ([`SampleRow`] x MAX_ROWS), for stream-ordered copies after a round.
+    pub fn rows_ptr(&self) -> u64 {
+        self.rows.device_ptr()
+    }
+
+    /// Diagnosis (poison_round_trace): the first `n` rows of `sample_prep`'s output from the last round to
+    /// finish, copied synchronously. Read only when no round is in flight.
+    pub fn read_rows(&self, n: usize) -> dgx_gpu::Result<Vec<SampleRow>> {
+        Ok(self.rows.to_vec()?.into_iter().take(n).collect())
+    }
+
+    /// The sampler status (sample::STATUS_*) round `t` reported for sequence `s`, if its ring entry is current.
+    pub fn status(&self, t: u32, s: usize) -> Option<i32> {
+        let o = &self.ring.as_slice()[(t as usize % RING_DEPTH) * self.n_seqs + s];
+        // SAFETY: as in `emitted`; the status is written before the tag.
+        let tag = unsafe { std::ptr::read_volatile(&o.tag) };
+        (tag == t).then(|| unsafe { std::ptr::read_volatile(&o.status) })
+    }
+
     /// Captures the round graph. `forward_a(stream, R)` (layer 0), `join(stream)`
     /// (outside the SWITCHes: the PLE wait node), `forward_b(stream, R)` (the
     /// rest, writing [`cand`](Self::cand)) for each branch's row count R
@@ -1115,7 +1151,7 @@ impl RoundBufs {
             if self.lse_src != 0 {
                 let (cl, ci) = if self.cand_src.0 != 0 { self.cand_src } else { (self.cand.0.device_ptr(), self.cand.1.device_ptr()) };
                 let (lse, lpr) = (self.lse_src, self.lp_ring.device_ptr());
-                s.launch(&f(names::ROUND_LOGPROBS)?, &LaunchConfig::linear(n, 32).with_pdl(true), &mut args![st, cl, ci, lse, lpr, depth])?;
+                s.launch(&f(names::ROUND_LOGPROBS)?, &LaunchConfig::linear(n, 32).with_pdl(true), &mut args![st, cl, ci, lse, full, vocab, lpr, depth])?;
             }
             let wh = s.conditional_handle(0)?;
             let whh = wh.0;

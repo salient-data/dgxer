@@ -24,9 +24,37 @@ pub const CONSUMED: usize = 32;
 pub const ERROR: usize = 33;
 pub const COMPLETE: usize = 34;
 pub const SLOTS: usize = 48;
+/// The `ready` value [`RoundTable::release_waits`] forces: above any round's row count (a round holds at most the
+/// table's capacity, far below 2^30 rows).
+pub const RELEASED_READY: u32 = 1 << 30;
+
+/// The words of a [`RoundTable`]: pinned device-mapped host memory in production ([`HostBuffer`]), a plain
+/// array in the CPU tests (`rig.rs`).
+pub trait WordStore: Send {
+    /// Address of word 0. The table reads and writes the words only through atomics at this address.
+    fn base(&self) -> *mut u32;
+    /// Number of words.
+    fn len(&self) -> usize;
+    /// Device address of word 0 (0 for a store with no device mapping).
+    fn device_ptr(&self) -> u64;
+}
+
+impl WordStore for HostBuffer<u32> {
+    fn base(&self) -> *mut u32 {
+        HostBuffer::<u32>::as_slice(self).as_ptr().cast_mut()
+    }
+
+    fn len(&self) -> usize {
+        HostBuffer::<u32>::as_slice(self).len()
+    }
+
+    fn device_ptr(&self) -> u64 {
+        HostBuffer::<u32>::device_ptr(self)
+    }
+}
 
 pub struct RoundTable {
-    buf: HostBuffer<u32>,
+    buf: Box<dyn WordStore>,
     capacity: usize,
 }
 
@@ -38,7 +66,16 @@ unsafe impl Sync for RoundTable {}
 impl RoundTable {
     /// A table for rounds of up to `capacity` rows (16 per token).
     pub fn new(ctx: &Arc<Context>, capacity: usize) -> dgx_gpu::Result<Self> {
-        Ok(Self { buf: HostBuffer::alloc_zeroed(ctx, SLOTS + capacity)?, capacity })
+        Ok(Self::with_store(Box::new(HostBuffer::<u32>::alloc_zeroed(ctx, SLOTS + capacity)?), capacity))
+    }
+
+    /// A table over `buf`, which must hold `SLOTS + capacity` zeroed words.
+    ///
+    /// # Panics
+    /// If `buf` is too small.
+    pub fn with_store(buf: Box<dyn WordStore>, capacity: usize) -> Self {
+        assert!(buf.len() >= SLOTS + capacity, "round table: the store holds {} words, {} needed", buf.len(), SLOTS + capacity);
+        Self { buf, capacity }
     }
 
     pub fn capacity(&self) -> usize {
@@ -48,7 +85,7 @@ impl RoundTable {
     fn word(&self, i: usize) -> &AtomicU32 {
         assert!(i < SLOTS + self.capacity);
         // SAFETY: in-bounds, 4-byte aligned, and the allocation outlives `self`.
-        unsafe { AtomicU32::from_ptr(self.buf.as_slice().as_ptr().add(i).cast_mut()) }
+        unsafe { AtomicU32::from_ptr(self.buf.base().add(i)) }
     }
 
     /// Device address of the table (the `ple_round_done` argument).
@@ -121,5 +158,25 @@ impl RoundTable {
     /// Marks the current round complete (after its last row).
     pub(crate) fn complete(&self) {
         self.word(COMPLETE).store(1, Ordering::Release);
+    }
+
+    /// RELEASE_INVARIANT (dgx-serving ple_watch.rs): only after the reader's failure cell is set. Forces `ready` high and
+    /// `complete` to 1, so every device wait on this table passes (`wait_value32` ready >= n, complete == 1) and the
+    /// work queued behind it drains on rows that never landed: a worker blocked in a launch into the full queue
+    /// returns and reaches its failure check. Gathers read slot words already in the table (published values or the
+    /// initial zero), all in range. `ple_round_done` resets both words, so the caller repeats this until the exit.
+    pub fn release_waits(&self) {
+        self.word(READY).store(RELEASED_READY, Ordering::SeqCst);
+        self.word(COMPLETE).store(1, Ordering::SeqCst);
+    }
+
+    /// What `ple_round_done` does on the device, for the CPU tests' fake GPU: resets `ready` and `complete`, then
+    /// sets `consumed` to the round being served.
+    #[cfg(test)]
+    pub(crate) fn finish_round(&self) {
+        let v = self.word(VERSION).load(Ordering::Acquire);
+        self.word(READY).store(0, Ordering::Relaxed);
+        self.word(COMPLETE).store(0, Ordering::Relaxed);
+        self.word(CONSUMED).store(v, Ordering::Release);
     }
 }

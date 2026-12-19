@@ -174,6 +174,48 @@ async fn json_schema_response_format_is_enforced() {
 }
 
 #[tokio::test]
+async fn an_over_limit_grammar_is_a_400_that_says_how_to_fix_it() {
+    // A reference chain one past the limit (a chain of rules: start, then r0 -> r1 -> ...; 1,000 rules
+    // aborted the server before the limit) and a 65-level schema are refused before compiling, with the limit and the
+    // fix in the message.
+    let Some(f) = fixture_script("ok") else { return };
+    let n = dgx_server::grammar::limits::LARK_MAX_CHAIN;
+    let alts: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+    let defs: Vec<String> = (0..n).map(|i| format!("r{i}: \"w{i}\" r{}?", (i + 1) % n)).collect();
+    let lark = format!("start: {}\n{}\n", alts.join(" | "), defs.join("\n"));
+    let body = json!({"messages": user("x"), "max_tokens": 4, "structured_outputs": {"grammar": lark}});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    let m = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(m.contains(&format!("chain is {} levels deep", n + 1)) && m.contains(&format!("the limit is {n}")) && m.contains("item+"), "{m}");
+    let mut schema = json!({"type": "integer"});
+    for _ in 0..64 {
+        schema = json!({"type": "array", "items": schema});
+    }
+    let body = json!({"messages": user("x"), "max_tokens": 4,
+                      "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": schema}}});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    let m = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(m.contains("nests 65 levels deep") && m.contains("the limit is 64"), "{m}");
+}
+
+#[tokio::test]
+async fn a_grammar_at_the_chain_limit_is_served() {
+    // The deepest chain the limit allows (start plus LARK_MAX_CHAIN - 1 rules) compiles on the compile thread
+    // and its masks run on the engine's side; before the limit a 1,000-rule chain aborted the process.
+    let Some(f) = fixture_script("ok") else { return };
+    // entered from r0 alone: a start naming every rule is over llguidance's 2,000 items per parser row at the first mask
+    let n = dgx_server::grammar::limits::LARK_MAX_CHAIN - 1;
+    let defs: Vec<String> = (0..n).map(|i| format!("r{i}: \"w{i}\" r{}?", (i + 1) % n)).collect();
+    let lark = format!("start: r0\n{}\n", defs.join("\n"));
+    let body = json!({"messages": user("x"), "max_tokens": 8, "structured_outputs": {"grammar": lark}});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(r["choices"][0]["message"]["content"].as_str().is_some_and(|t| t.starts_with('w')), "{r}");
+}
+
+#[tokio::test]
 async fn reasoning_effort_is_validated() {
     let Some(f) = fixture_script("ok") else { return };
     // reasoning_effort is mapped onto the template's low/medium/xhigh
@@ -330,6 +372,33 @@ async fn completion_flushes_a_held_fragment() {
     assert_eq!(text, "\u{FFFD}", "streamed text");
 }
 
+/// /v1/completions logprobs honour return_tokens_as_token_ids, as the chat route does
+/// ("token_id:<id>" for the sampled token and each top entry); without it they stay decoded text.
+#[tokio::test]
+async fn completion_logprobs_return_tokens_as_token_ids() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let reply = tok.encode(" ripe and yellow");
+    let want = reply.clone();
+    let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| reply.clone())), 0).unwrap();
+    let ids = json!({"prompt": "Bananas are", "max_tokens": 8, "temperature": 0, "logprobs": 1, "return_tokens_as_token_ids": true});
+    let (s, r) = post(&f.app, "/v1/completions", ids).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let lp = &r["choices"][0]["logprobs"];
+    let toks: Vec<&str> = lp["tokens"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert!(toks.len() >= want.len(), "{r}");
+    let expect: Vec<String> = want.iter().map(|i| format!("token_id:{i}")).collect();
+    assert_eq!(toks[..want.len()], expect.iter().map(String::as_str).collect::<Vec<_>>()[..], "{r}");
+    for top in lp["top_logprobs"].as_array().unwrap() {
+        assert!(top.as_object().unwrap().keys().all(|k| k.starts_with("token_id:")), "{r}");
+    }
+    // Default: decoded text, unchanged.
+    let (s, r) = post(&f.app, "/v1/completions", json!({"prompt": "Bananas are", "max_tokens": 8, "temperature": 0, "logprobs": 1})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let first = r["choices"][0]["logprobs"]["tokens"][0].as_str().unwrap().to_string();
+    assert_eq!(first, tok.decode(&want[..1]), "{r}");
+}
+
 /// RC47 item 3: a 1-token prompt is served (200 and the scripted text), in both modes; an
 /// empty prompt is a 400 (param "prompt") before any streaming.
 #[tokio::test]
@@ -359,4 +428,417 @@ async fn one_token_prompt_is_served() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "empty prompt, stream {stream}: {r}");
         assert_eq!(r["error"]["param"], "prompt", "empty prompt, stream {stream}: {r}");
     }
+}
+
+/// `base` with the fields of the object `extra` added.
+fn merged(mut base: Value, extra: Value) -> Value {
+    for (k, v) in extra.as_object().unwrap() {
+        base[k.as_str()] = v.clone();
+    }
+    base
+}
+
+/// Integer-valued request fields are checked in the width they were sent in: a bad value is an HTTP 400
+/// naming the field and the value, never narrowed, treated as omitted, or dropped (audit item 3).
+/// Each case is `(field, value, accepted)`; both OpenAI routes share the parser, so both run every case.
+#[tokio::test]
+async fn integer_fields_are_validated_in_their_own_width() {
+    let Some(f) = fixture_script("ok") else { return eprintln!("no checkpoint; skipped") };
+    let big = json!(4294967297u64);
+    let huge = json!(1e30);
+    let not_int = json!(1.5);
+    let text = |s: &str| json!(s);
+    #[rustfmt::skip]
+    let cases: Vec<(&str, Value, bool)> = vec![
+        ("max_tokens", Value::Null, true), ("max_tokens", json!(1), true), ("max_tokens", json!(0), false),
+        ("max_tokens", json!(-1), false), ("max_tokens", not_int.clone(), false), ("max_tokens", text("10"), false),
+        ("max_tokens", big.clone(), false), ("max_tokens", huge.clone(), false),
+        ("max_completion_tokens", Value::Null, true), ("max_completion_tokens", json!(1), true), ("max_completion_tokens", json!(0), false),
+        ("max_completion_tokens", json!(-1), false), ("max_completion_tokens", not_int.clone(), false), ("max_completion_tokens", text("10"), false),
+        ("max_completion_tokens", big.clone(), false), ("max_completion_tokens", huge.clone(), false),
+        ("top_logprobs", Value::Null, true), ("top_logprobs", json!(0), true), ("top_logprobs", json!(1), true), ("top_logprobs", json!(20), true),
+        ("top_logprobs", json!(21), false), ("top_logprobs", json!(-1), false), ("top_logprobs", not_int.clone(), false),
+        ("top_logprobs", text("3"), false), ("top_logprobs", big.clone(), false), ("top_logprobs", huge.clone(), false),
+        ("top_k", Value::Null, true), ("top_k", json!(0), true), ("top_k", json!(1), true), ("top_k", json!(-1), true),
+        ("top_k", json!(-2), false), ("top_k", not_int.clone(), false), ("top_k", text("5"), false),
+        ("top_k", big.clone(), false), ("top_k", huge.clone(), false),
+        ("seed", Value::Null, true), ("seed", json!(0), true), ("seed", json!(1), true), ("seed", big.clone(), true),
+        ("seed", json!(-1), false), ("seed", not_int.clone(), false), ("seed", text("7"), false), ("seed", huge.clone(), false),
+        ("n", Value::Null, true), ("n", json!(1), true), ("n", json!(0), false), ("n", json!(2), false), ("n", json!(-1), false),
+        ("n", not_int.clone(), false), ("n", text("1"), false), ("n", big.clone(), false), ("n", huge.clone(), false),
+        ("stop_token_ids", Value::Null, true), ("stop_token_ids", json!([]), true), ("stop_token_ids", json!([0]), true),
+        ("stop_token_ids", json!([1]), true), ("stop_token_ids", json!([-1]), false), ("stop_token_ids", json!([1.5]), false),
+        ("stop_token_ids", json!(["1"]), false), ("stop_token_ids", json!([4294967297u64]), false), ("stop_token_ids", json!([1e30]), false),
+        ("stop_token_ids", json!(5), false), ("stop_token_ids", json!("x"), false),
+        ("logprobs", Value::Null, true), ("logprobs", json!(false), true), ("logprobs", json!(0), true), ("logprobs", json!(1), true),
+        ("logprobs", json!(21), false), ("logprobs", json!(-1), false), ("logprobs", not_int.clone(), false),
+        ("logprobs", text("1"), false), ("logprobs", big.clone(), false), ("logprobs", huge.clone(), false),
+    ];
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let base = if path == "/v1/completions" { json!({"prompt": "hi"}) } else { json!({"messages": user("hi")}) };
+        for (field, value, ok) in &cases {
+            let mut body = base.clone();
+            body[*field] = value.clone();
+            let (s, r) = post(&f.app, path, body).await;
+            if *ok {
+                assert_eq!(s, StatusCode::OK, "{path} {field}={value} should be accepted: {r}");
+                continue;
+            }
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{path} {field}={value} should be a 400: {r}");
+            let msg = r["error"]["message"].as_str().unwrap_or_default();
+            assert_eq!(r["error"]["param"], *field, "{path} {field}={value}: {r}");
+            assert!(msg.contains(field), "the message names the field: {r}");
+            let shown = match value {
+                Value::Array(a) if a.len() == 1 => a[0].to_string(),
+                v => v.to_string(),
+            };
+            assert!(msg.contains(&shown), "the message shows the bad value {shown}: {r}");
+        }
+    }
+}
+
+/// The 400 comes before any stream starts, and also for the fields checked after narrowing before.
+#[tokio::test]
+async fn bad_integer_fields_are_a_400_when_streaming_too() {
+    let Some(f) = fixture_script("ok") else { return eprintln!("no checkpoint; skipped") };
+    for extra in [json!({"max_tokens": 0}), json!({"max_tokens": -5}), json!({"top_k": 4294967297u64}), json!({"seed": -1})] {
+        let (s, r) = post(&f.app, "/v1/chat/completions", merged(json!({"messages": user("hi"), "stream": true}), extra.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{extra}: {r}");
+        let (s, r) = post(&f.app, "/v1/completions", merged(json!({"prompt": "hi", "stream": true}), extra.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{extra}: {r}");
+    }
+    // top_logprobs with logprobs on: 4294967297 used to narrow to 1 before the <= 20 check.
+    let body = json!({"messages": user("hi"), "logprobs": true, "top_logprobs": 4294967297u64});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("top_logprobs"), "{r}");
+}
+
+/// max_tokens 0 is refused ("at least 1") on the OpenAI routes, as the Anthropic and Responses routes already do.
+#[tokio::test]
+async fn max_tokens_zero_is_refused_on_every_route() {
+    let Some(f) = fixture_script("ok") else { return eprintln!("no checkpoint; skipped") };
+    let (s, r) = post(&f.app, "/v1/chat/completions", json!({"messages": user("hi"), "max_tokens": 0})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("at least 1"), "{r}");
+    let (s, r) = post(&f.app, "/v1/chat/completions", json!({"messages": user("hi"), "max_completion_tokens": 0})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert_eq!(r["error"]["param"], "max_completion_tokens", "{r}");
+    // The other routes' own 400s, unchanged.
+    let (s, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().starts_with("max_tokens: must be an integer of at least 1"), "{r}");
+    let (s, r) = post(&f.app, "/v1/responses", json!({"input": "hi", "max_output_tokens": 0})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("max_output_tokens must be an integer of at least 1"), "{r}");
+    // 1 is the smallest request, and it yields one token.
+    let (s, r) = post(&f.app, "/v1/chat/completions", json!({"messages": user("hi"), "max_tokens": 1})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["usage"]["completion_tokens"], 1, "{r}");
+}
+
+/// A JSON null for one alias must not hide the other: max_completion_tokens null with max_tokens 3 limits to 3;
+/// with both set, max_completion_tokens still wins (unchanged).
+#[tokio::test]
+async fn null_alias_does_not_hide_max_tokens() {
+    let Some(f) = fixture_script(&"word ".repeat(30)) else { return eprintln!("no checkpoint; skipped") };
+    let body = json!({"messages": user("hi"), "max_completion_tokens": null, "max_tokens": 3});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["usage"]["completion_tokens"], 3, "{r}");
+    assert_eq!(r["choices"][0]["finish_reason"], "length", "{r}");
+    let body = json!({"messages": user("hi"), "max_completion_tokens": 2, "max_tokens": 5});
+    let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(r["usage"]["completion_tokens"], 2, "{r}");
+    let (s, r) = post(&f.app, "/v1/completions", json!({"prompt": "hi", "max_completion_tokens": null, "max_tokens": 3})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["usage"]["completion_tokens"], 3, "{r}");
+    // A bad alias is refused even when the other one is valid.
+    let body = json!({"messages": user("hi"), "max_completion_tokens": 0, "max_tokens": 5});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+}
+
+/// Streams a chat request and returns every logprobs entry of every chunk, in order, and the raw body text.
+async fn stream_logprob_entries(app: &axum::Router, body: Value) -> (Vec<Value>, String) {
+    let req = Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let mut entries = Vec::new();
+    for e in text.split("\n\n").filter_map(|e| e.trim().strip_prefix("data: ").filter(|j| *j != "[DONE]").map(|j| serde_json::from_str::<Value>(j).unwrap())) {
+        if let Some(c) = e["choices"].get(0).and_then(|c| c["logprobs"]["content"].as_array()) {
+            entries.extend(c.iter().cloned());
+        }
+    }
+    (entries, text)
+}
+
+/// A streamed chat response with `include_reasoning: false` and logprobs on carries no logprobs entry for a
+/// hidden reasoning token, and none of the hidden text in any `top_logprobs`. Before the fix the logprobs of the
+/// tokens in a chunk with an empty delta (every hidden token, and the `</think>` token) were held and sent with the
+/// next visible chunk, entry by entry, with the hidden token's text and its alternatives.
+/// The mock's alternatives of a token are the ids after it, so the expected entries can be written out exactly.
+#[tokio::test]
+async fn streamed_logprobs_leave_out_hidden_reasoning() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let hidden_text = "SECRETWORD is the hidden reasoning.\n";
+    let mut hidden: Vec<u32> = tok.encode(hidden_text);
+    let close = tok.encode("</think>");
+    assert_eq!(close.len(), 1, "</think> is one token");
+    hidden.extend(&close);
+    let mut visible: Vec<u32> = tok.encode("\n\nThe answer is 156.");
+    let script: Vec<u32> = hidden.iter().chain(&visible).copied().collect();
+    // The mock ends every script with the end-of-turn token, which has an entry like any other.
+    visible.push(tok.im_end);
+    let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| script.clone())), 0).unwrap();
+    let k = 3u32;
+    let body = |include: bool| {
+        json!({"messages": user("12*13?"), "stream": true, "max_tokens": 200, "logprobs": true, "top_logprobs": k,
+               "include_reasoning": include, "chat_template_kwargs": {"enable_thinking": true}})
+    };
+    // What the mock reports for a sampled id: the id, then the next ids.
+    let entry = |id: u32| {
+        let tops: Vec<String> = (0..k).map(|i| tok.decode(&[if i == 0 { id } else { (id + i) % 248_000 }])).collect();
+        (tok.decode(&[id]), tops)
+    };
+    let seen = |entries: &[Value]| -> Vec<(String, Vec<String>)> {
+        entries
+            .iter()
+            .map(|e| {
+                let tops = e["top_logprobs"].as_array().unwrap().iter().map(|t| t["token"].as_str().unwrap().to_string()).collect();
+                (e["token"].as_str().unwrap().to_string(), tops)
+            })
+            .collect()
+    };
+
+    let (entries, text) = stream_logprob_entries(&f.app, body(false)).await;
+    assert!(!text.contains("\"reasoning\""), "reasoning is hidden: {text}");
+    let want: Vec<_> = visible.iter().map(|&id| entry(id)).collect();
+    assert_eq!(seen(&entries), want, "exactly the visible tokens have entries, with their own alternatives");
+    // The same request with reasoning shown has an entry for every token, hidden ones first: the check above
+    // separates the two cases.
+    let (entries, text) = stream_logprob_entries(&f.app, body(true)).await;
+    assert!(text.contains("\"reasoning\""), "reasoning shown: {text}");
+    let want: Vec<_> = hidden.iter().chain(&visible).map(|&id| entry(id)).collect();
+    assert_eq!(seen(&entries), want, "reasoning shown: an entry for every token");
+}
+
+/// What a chat response carries, streamed or not: the logprobs entries in order, the body text, the content and
+/// reasoning text, and the finish reason.
+struct ChatReply {
+    entries: Vec<Value>,
+    raw: String,
+    content: String,
+    reasoning: String,
+    finish: Value,
+}
+
+/// Sends a chat request (streamed when `body["stream"]` is true) and gathers its [`ChatReply`].
+async fn chat_once(app: &axum::Router, body: Value, tag: &str) -> ChatReply {
+    if body["stream"] == json!(true) {
+        let req = Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        let bytes = app.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let mut r = ChatReply { entries: Vec::new(), raw: raw.clone(), content: String::new(), reasoning: String::new(), finish: Value::Null };
+        for e in raw.split("\n\n").filter_map(|e| e.trim().strip_prefix("data: ").filter(|j| *j != "[DONE]").map(|j| serde_json::from_str::<Value>(j).unwrap())) {
+            let c = &e["choices"][0];
+            r.entries.extend(c["logprobs"]["content"].as_array().cloned().unwrap_or_default());
+            r.content.push_str(c["delta"]["content"].as_str().unwrap_or(""));
+            r.reasoning.push_str(c["delta"]["reasoning"].as_str().unwrap_or(""));
+            if !c["finish_reason"].is_null() {
+                r.finish = c["finish_reason"].clone();
+            }
+        }
+        r
+    } else {
+        let (s, v) = post(app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::OK, "{tag}: {v}");
+        let c = &v["choices"][0];
+        ChatReply {
+            entries: c["logprobs"]["content"].as_array().cloned().unwrap_or_default(),
+            raw: v.to_string(),
+            content: c["message"]["content"].as_str().unwrap_or("").to_string(),
+            reasoning: c["message"]["reasoning"].as_str().unwrap_or("").to_string(),
+            finish: c["finish_reason"].clone(),
+        }
+    }
+}
+
+/// An entry as (token text, top-alternative texts), the part of it the mock makes predictable.
+fn entry_texts(entries: &[Value]) -> Vec<(String, Vec<String>)> {
+    entries
+        .iter()
+        .map(|e| (e["token"].as_str().unwrap().to_string(), e["top_logprobs"].as_array().unwrap().iter().map(|t| t["token"].as_str().unwrap().to_string()).collect()))
+        .collect()
+}
+
+/// The mock's entry for a sampled id: the id, then the next ids as alternatives.
+fn mock_entry(tok: &Tokenizer, id: u32, k: u32) -> (String, Vec<String>) {
+    (tok.decode(&[id]), (0..k).map(|i| tok.decode(&[if i == 0 { id } else { (id + i) % 248_000 }])).collect())
+}
+
+/// Streaming and non-streaming, `include_reasoning` on and off, logprobs on and off, with a scripted reasoning and
+/// answer. With `include_reasoning` false, no reasoning token's text is anywhere in the response: not in the
+/// content, not in a logprobs entry, not in a `top_logprobs` alternative. The non-streaming response then carries
+/// the answer tokens' logprobs (earlier releases sent none), and they are identical to the streamed ones, field by field.
+#[tokio::test]
+async fn hidden_reasoning_is_nowhere_in_the_response_and_logprobs_match_across_modes() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let mut hidden: Vec<u32> = tok.encode("SECRETWORD is the hidden reasoning.\n");
+    hidden.extend(tok.encode("</think>"));
+    let mut visible: Vec<u32> = tok.encode("\n\nThe answer is 156.");
+    let script: Vec<u32> = hidden.iter().chain(&visible).copied().collect();
+    visible.push(tok.im_end);
+    let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| script.clone())), 0).unwrap();
+    let k = 3u32;
+    // Strings only a hidden token (or its alternatives) can produce: not the text of a visible token or alternative.
+    let shown: std::collections::HashSet<String> = visible.iter().flat_map(|&v| mock_entry(&tok, v, k).1).collect();
+    let forbidden: Vec<String> = hidden.iter().map(|&h| tok.decode(&[h])).filter(|s| !s.trim().is_empty() && !shown.contains(s)).collect();
+    assert!(forbidden.len() >= 2, "the script has hidden-only token texts: {forbidden:?}");
+    let want_entries: Vec<_> = visible.iter().map(|&id| mock_entry(&tok, id, k)).collect();
+    let all_entries: Vec<_> = hidden.iter().chain(&visible).map(|&id| mock_entry(&tok, id, k)).collect();
+    let visible_text = "\n\nThe answer is 156.";
+
+    let mut kept: Vec<(bool, Vec<Value>)> = Vec::new(); // (stream, entries) with include_reasoning false, logprobs on
+    for stream in [false, true] {
+        for include in [false, true] {
+            for logprobs in [false, true] {
+                let mut body = json!({"messages": user("12*13?"), "max_tokens": 200, "stream": stream, "include_reasoning": include,
+                                      "chat_template_kwargs": {"enable_thinking": true}});
+                if logprobs {
+                    body["logprobs"] = json!(true);
+                    body["top_logprobs"] = json!(k);
+                }
+                let tag = format!("stream {stream}, include_reasoning {include}, logprobs {logprobs}");
+                let r = chat_once(&f.app, body, &tag).await;
+                assert_eq!(r.content, visible_text, "{tag}");
+                if !logprobs {
+                    assert!(r.entries.is_empty(), "{tag}: logprobs were not asked for");
+                } else if include {
+                    assert_eq!(entry_texts(&r.entries), all_entries, "{tag}: an entry for every token");
+                } else {
+                    assert_eq!(entry_texts(&r.entries), want_entries, "{tag}: entries for the answer tokens only");
+                    kept.push((stream, r.entries.clone()));
+                }
+                if include {
+                    assert!(!r.reasoning.is_empty(), "{tag}: reasoning shown");
+                } else {
+                    assert!(r.reasoning.is_empty(), "{tag}");
+                    for s in &forbidden {
+                        let quoted = serde_json::to_string(s).unwrap();
+                        assert!(!r.raw.contains(&quoted), "{tag}: hidden token text {quoted} is in the response: {}", r.raw);
+                    }
+                }
+            }
+        }
+    }
+    // Same entries, field by field (token, logprob, bytes, top_logprobs), in both modes.
+    let nonstream = &kept.iter().find(|(s, _)| !*s).unwrap().1;
+    let streamed = &kept.iter().find(|(s, _)| *s).unwrap().1;
+    assert_eq!(nonstream, streamed, "answer-token logprobs differ between streaming and non-streaming");
+}
+
+/// A stop string cuts the answer: the response carries an entry for each token with returned text, and none for a
+/// token the stop string removes (nor for any later token), the same in both modes, with reasoning shown or hidden.
+/// Two stops: one that falls inside a token (a token whose text is part returned and part in the stop string keeps
+/// its entry), and one that removes whole tokens. Before the change a non-streaming response held an entry for
+/// every token the engine generated, including those after the stop.
+#[tokio::test]
+async fn a_stop_string_trims_logprobs_the_same_in_both_modes() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let mut hidden: Vec<u32> = tok.encode("SECRETWORD is the hidden reasoning.\n");
+    hidden.extend(tok.encode("</think>"));
+    let visible_text = "\n\nThe answer is 156.";
+    let visible: Vec<u32> = tok.encode(visible_text);
+    let script: Vec<u32> = hidden.iter().chain(&visible).copied().collect();
+    let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| script.clone())), 0).unwrap();
+    let k = 3u32;
+    // The start offset of each visible token in the visible text.
+    let mut starts = Vec::new();
+    let mut acc = 0;
+    for &id in &visible {
+        starts.push(acc);
+        acc += tok.decode(&[id]).len();
+    }
+    assert_eq!(acc, visible_text.len(), "the tokens decode back to the text");
+    for (stop, straddle) in [("wer", true), (" is 156", false)] {
+        let pos = visible_text.find(stop).unwrap();
+        // A token is returned in whole or in part when it starts before the stop string.
+        let n_returned = starts.iter().filter(|&&s| s < pos).count();
+        let straddles = (0..visible.len()).any(|i| starts[i] < pos && pos < starts[i] + tok.decode(&[visible[i]]).len());
+        assert_eq!(straddles, straddle, "stop {stop:?}: the tokenization of the script is not the one the test assumes");
+        assert!(n_returned < visible.len(), "the stop string cuts something");
+        let want: Vec<_> = visible[..n_returned].iter().map(|&id| mock_entry(&tok, id, k)).collect();
+        for include in [true, false] {
+            let mut by_mode = Vec::new();
+            for stream in [false, true] {
+                let body = json!({"messages": user("12*13?"), "max_tokens": 200, "stream": stream, "include_reasoning": include, "stop": [stop],
+                                  "logprobs": true, "top_logprobs": k, "chat_template_kwargs": {"enable_thinking": true}});
+                let tag = format!("stop {stop:?}, include_reasoning {include}, stream {stream}");
+                let r = chat_once(&f.app, body, &tag).await;
+                assert_eq!(r.finish, json!("stop"), "{tag}");
+                assert_eq!(r.content.trim_end(), visible_text[..pos].trim_end(), "{tag}");
+                let mut expect: Vec<_> = Vec::new();
+                if include {
+                    expect.extend(hidden.iter().map(|&id| mock_entry(&tok, id, k)));
+                }
+                expect.extend(want.iter().cloned());
+                assert_eq!(entry_texts(&r.entries), expect, "{tag}: an entry for each token with returned text, none after the stop");
+                by_mode.push(r.entries);
+            }
+            assert_eq!(by_mode[0], by_mode[1], "stop {stop:?}, include_reasoning {include}: streamed and non-streamed entries differ");
+        }
+    }
+}
+
+/// Malformed tool input is a 400 naming the index, not silently changed (Qwen3.8 checkpoint only).
+#[tokio::test]
+async fn malformed_tool_input_is_a_400() {
+    let Some(f) = fixture_script("ready") else { return eprintln!("no checkpoint; skipped") };
+    let model_type = dgx_model::default_checkpoint_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("config.json")).ok())
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .and_then(|c| c["model_type"].as_str().map(str::to_owned));
+    if model_type.as_deref() == Some("qwen4_moe") {
+        return eprintln!("Qwen4 checkpoint: validated by the encoder; skipped");
+    }
+    let tool = json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}});
+    let msgs = |args: Value| json!([{"role": "user", "content": "go"}, {"role": "assistant", "content": "",
+        "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": args}}]}, {"role": "tool", "tool_call_id": "a", "content": "r"}]);
+    let cases = [
+        (json!({"messages": user("hi"), "tools": [{"name": "f", "parameters": {"type": "object"}}]}), "tools[0].function"),
+        (json!({"messages": user("hi"), "tools": [{"type": "function", "function": {"parameters": {}}}]}), "tools[0].function.name"),
+        (json!({"messages": msgs(json!("{oops")), "tools": [tool.clone()]}), "messages[1].tool_calls[0].function.arguments"),
+        (json!({"messages": msgs(json!("[1]")), "tools": [tool.clone()]}), "messages[1].tool_calls[0].function.arguments"),
+        (json!({"messages": msgs(json!(5)), "tools": [tool.clone()]}), "messages[1].tool_calls[0].function.arguments"),
+    ];
+    for (body, want) in cases {
+        let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(want), "{r}");
+    }
+    let ok = json!({"messages": msgs(json!("{\"a\": 1}")), "tools": [tool.clone()], "max_tokens": 20});
+    let (s, r) = post(&f.app, "/v1/chat/completions", ok).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    // A tool type other than "function" is not malformed: it is left out (with a warning line), not refused.
+    let custom = json!({"messages": user("hi"), "max_tokens": 20,
+        "tools": [{"type": "custom", "name": "apply_patch", "description": "d"}, tool]});
+    let (s, r) = post(&f.app, "/v1/chat/completions", custom).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    // /v1/messages, the same rule: a server or client tool type is left out; a non-object tool_use input is a 400.
+    let m = json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}, {"name": "f", "input_schema": {"type": "object"}}]});
+    let (s, r) = post(&f.app, "/v1/messages", m).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let bad = json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "f", "input": "x"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "r"}]}],
+        "tools": [{"name": "f", "input_schema": {"type": "object"}}]});
+    let (s, r) = post(&f.app, "/v1/messages", bad).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
 }

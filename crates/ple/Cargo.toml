@@ -9,6 +9,7 @@ publish.workspace = true
 dgx-gpu.workspace = true
 io-uring.workspace = true
 dgx-model.workspace = true
+dgx-shapes.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 safetensors.workspace = true

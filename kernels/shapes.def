@@ -1,0 +1,48 @@
+// The model shapes the engine compiles in: one row per primary value, one column per model.
+//
+// This file is the single source. kernels/shapes.cuh turns it into `dgx_shape::NAME` constexprs
+// for the kernels, and crates/shapes/build.rs into `dgx_shapes::NAME` consts for Rust. A build
+// selects one column with DGX_MODEL (qwen38 or qwen4; unset is a build error), so one build
+// serves exactly one model. check_engine_shapes refuses a checkpoint whose config differs.
+//
+// Row format, parsed by crates/shapes/build.rs: DGX_SHAPE(NAME, qwen38, qwen4) with decimal
+// integers, one row per line. Every other value a kernel needs is derived from these in
+// shapes.cuh, or in the kernel itself, with a static_assert where a kernel assumes divisibility.
+//
+//        name          qwen38    qwen4     config.json key
+DGX_SHAPE(HIDDEN,       2560,     2048)     // hidden_size
+DGX_SHAPE(LAYERS,       48,       40)       // num_hidden_layers
+DGX_SHAPE(HC,           4,        4)        // hc_count
+DGX_SHAPE(RANK,         320,      256)      // hc_lowrank
+DGX_SHAPE(NQ,           24,       16)       // num_attention_heads
+DGX_SHAPE(NKV,          2,        2)        // num_key_value_heads
+DGX_SHAPE(HEAD_DIM,     256,      256)      // head_dim
+DGX_SHAPE(NK,           16,       16)       // linear_num_key_heads
+DGX_SHAPE(NV,           48,       32)       // linear_num_value_heads
+DGX_SHAPE(GDN_DIM,      128,      128)      // linear_key_head_dim = linear_value_head_dim
+DGX_SHAPE(NEXP,         512,      256)      // num_experts
+DGX_SHAPE(TOPK,         10,       8)        // num_experts_per_tok
+DGX_SHAPE(INTER,        640,      512)      // moe_intermediate_size
+DGX_SHAPE(SHARED_INTER, 640,      512)      // shared_expert_intermediate_size
+DGX_SHAPE(PLE_DIM,      2560,     2048)     // ple_embed_dim
+DGX_SHAPE(NGRAM_HEADS,  16,       16)       // (ngram_size - 1) * heads_per_ngram: PLE rows one token reads
+DGX_SHAPE(MAX_CTX,      262144,   262144)   // engine ceiling (QSA u16 block ids); Qwen4's own limit is 1048576
+
+// ---- Tuning: kernel launch and split choices, not model sizes ---------------------------------
+// Same row format and the same two columns, prefixed T_. A model's value is derived from the
+// constraint written at the kernel that uses it, and that kernel static_asserts the constraint,
+// so a wrong row fails the build. qwen38 values are the engine's original constants. A row is
+// here only where the code needs the value in both CUDA and Rust; values the kernels derive from
+// the shapes (QROWS, MT, CWARPS) have no row, so a row cannot disagree with its derivation.
+//
+//        name                 qwen38    qwen4     used by
+DGX_SHAPE(T_PO_KSPLIT,        3,        2)        // gemv.cu PO_KSPLIT: K splits of gemv_proj_out (64 K chunks must divide by KSPLIT x 16)
+DGX_SHAPE(T_PO_RG,            16,       16)       // gemv.cu PO_RG: output row groups of gemv_proj_out (grid = KSPLIT x RG)
+DGX_SHAPE(T_HC_KSLICES,       16,       16)       // hc.cu KSLICES: K slices of the hc_pre down projection
+DGX_SHAPE(T_HC_ROW_GROUPS,    3,        3)        // hc.cu ROW_GROUPS: down-strip groups of hc_pre (KSLICES x ROW_GROUPS = 48 blocks)
+DGX_SHAPE(T_HC_COMPUTE_WARPS, 14,       12)       // hc.cu COMPUTE_WARPS: of 16 warps, the rest load the up weights
+DGX_SHAPE(T_HC_MAX_JS,        7,        6)        // hc.cu MAX_JS: most column strips one hc_pre block owns in phase C
+DGX_SHAPE(T_MOE_ROUTE_NB,     11,       6)        // moe.cu MOE_ROUTE_NB: router outputs per moe_route block (48 blocks)
+DGX_SHAPE(T_PLE_KV_WARPS,     17,       14)       // ple.cu KV_WARPS: warps per ple_kv block (48 blocks)
+DGX_SHAPE(T_QSA_PF_ROWS_KV8,  8,        8)        // qsa_prefill.cu AttCfg<fp8>::ROWS: query rows per prefill attend CTA
+DGX_SHAPE(T_QSA_PF_ROWS_KV16, 4,        4)        // qsa_prefill.cu AttCfg<bf16>::ROWS

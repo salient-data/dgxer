@@ -13,13 +13,15 @@
 #include <cuda_runtime.h>
 
 #include "common.cuh"
+#include "shapes.cuh"
 
 namespace fwd {
-constexpr int HC = 4, HS = 2560;
+constexpr int HC = dgx_shape::HC, HS = dgx_shape::HIDDEN;
+constexpr int EMBED_THREADS = HS / 8;  // 16 bytes per thread
 }
 
-// tokens [rows] int32, embed [vocab][2560] bf16, X [rows][ldX] bf16. Grid (rows, 4) x 320: each thread 16 bytes.
-extern "C" __global__ void __launch_bounds__(320)
+// tokens [rows] int32, embed [vocab][HS] bf16, X [rows][ldX] bf16. Grid (rows, 4) x HS/8: each thread 16 bytes.
+extern "C" __global__ void __launch_bounds__(fwd::EMBED_THREADS)
 fwd_embed(const int* tokens, const __nv_bfloat16* embed, __nv_bfloat16* X, int ldX) {
     using namespace fwd;
     pdl_wait();

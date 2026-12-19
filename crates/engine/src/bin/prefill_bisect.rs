@@ -25,7 +25,7 @@ use dgx_engine::{Options, TapData};
 #[path = "common/load.rs"]
 mod load;
 
-const HID: usize = 2560;
+const HID: usize = dgx_shapes::HIDDEN;
 
 fn arg<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> T {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)

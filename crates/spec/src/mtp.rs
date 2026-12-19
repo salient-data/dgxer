@@ -25,8 +25,8 @@ pub const DRAFT_VALID: usize = DRAFT_BASE + N_SPECIAL;
 /// Draft rows as stored: padded to whole 32-row NVFP4 slices.
 pub const DRAFT_ROWS: usize = 65_600;
 pub const SLICES: usize = DRAFT_ROWS / 32;
-/// Bytes of the packed draft head: 2050 slices x 20 T4 tiles of 2304 bytes.
-pub const HEAD_BYTES: usize = SLICES * 20 * 2304;
+/// Bytes of the packed draft head: 2050 slices x HIDDEN / 128 T4 tiles (20 for Qwen3.8) of 2304 bytes.
+pub const HEAD_BYTES: usize = SLICES * (dgx_shapes::HIDDEN / 128) * 2304;
 /// Philox stream of the draft draw (sample_accept uses 0 and 1).
 pub const DRAFT_STREAM: u32 = 2;
 

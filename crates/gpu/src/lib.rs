@@ -209,6 +209,21 @@ macro_rules! args {
     };
 }
 
+/// `stream.launch(f, cfg, &mut args![a, ..])`, with one more parameter `extra` after the others when `on`. The
+/// two parameter lists differ in length, so this is two launches behind one branch; with `on` a constant (a
+/// model's kernel signature, e.g. the Qwen4 row-scale pointer, kernels/shapes.cuh DGX_RS_PARAM) the other
+/// launch compiles out. Must be used in an `unsafe` context, as `launch` is.
+#[macro_export]
+macro_rules! launch_plus {
+    ($s:expr, $f:expr, $cfg:expr, $on:expr, $extra:expr; $($a:expr),* $(,)?) => {
+        if $on {
+            $s.launch($f, $cfg, &mut $crate::args![$($a,)* $extra])
+        } else {
+            $s.launch($f, $cfg, &mut $crate::args![$($a),*])
+        }
+    };
+}
+
 /// The comparison of [`Stream::wait_value32`]. `Geq` treats the word as a
 /// wrapping counter: it passes when `(int32_t)(*addr - value) >= 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +258,15 @@ impl Stream {
 
     pub fn synchronize(&self) -> Result<()> {
         cu!(cuStreamSynchronize(self.s))
+    }
+
+    /// Whether all the work queued on the stream so far has completed, without waiting.
+    pub fn query(&self) -> Result<bool> {
+        // SAFETY: a live stream.
+        match unsafe { sys::cuStreamQuery(self.s) } {
+            sys::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+            rc => check("cuStreamQuery", rc).map(|_| true),
+        }
     }
 
     /// Launches `f` with `cuLaunchKernelEx`.

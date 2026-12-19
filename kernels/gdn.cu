@@ -36,6 +36,7 @@
 #include <cuda_bf16.h>
 
 #include "common.cuh"
+#include "shapes.cuh"
 
 namespace gdn {
 
@@ -83,9 +84,9 @@ __device__ __forceinline__ const int* gs_live(int nz, Live live, int& n_live) {
     return s_list;
 }
 
-constexpr int NK = 16;                       // key heads
-constexpr int NV = 48;                       // value heads
-constexpr int D = 128;                       // head dim (key and value)
+constexpr int NK = dgx_shape::NK;            // key heads
+constexpr int NV = dgx_shape::NV;            // value heads
+constexpr int D = dgx_shape::GDN_DIM;        // head dim (key and value)
 constexpr int QKV = 2 * NK * D + NV * D;     // 10240 conv channels
 constexpr int Z_OFF = QKV;                   // z: 48 x 128
 constexpr int A_OFF = Z_OFF + NV * D;        // a: 48
@@ -144,7 +145,7 @@ __device__ __forceinline__ int channel(int c, int kh, int hv) {
 // for every row at once, while the state loads are in flight; (3) the recurrence
 // in registers, two threads per state row, no block barriers; (4) output norm
 // for every emitted row; (5) state, conv-state and pending writes.
-extern "C" __global__ void __cluster_dims__(3, 1, 1) __launch_bounds__(gdn::THREADS, 1)
+extern "C" __global__ void __cluster_dims__(dgx_shape::GDN_RATIO, 1, 1) __launch_bounds__(gdn::THREADS, 1)
 gdn_step(const __nv_bfloat16* proj, int proj_stride, const int4* seqs, int flags,
          __nv_bfloat16* __restrict__ state, __nv_bfloat16* __restrict__ conv, __nv_bfloat16* __restrict__ pend,
          const __nv_bfloat16* __restrict__ conv_w, const __nv_bfloat16* __restrict__ A_log,
@@ -169,8 +170,8 @@ gdn_step(const __nv_bfloat16* proj, int proj_stride, const int4* seqs, int flags
     float* s_a = s_beta + PASS;
     float* s_b = s_a + PASS;
 
-    const int hv = blockIdx.x, kh = hv / 3, tid = threadIdx.x;
-    const bool qk_owner = hv % 3 == 0;
+    const int hv = blockIdx.x, kh = hv / dgx_shape::GDN_RATIO, tid = threadIdx.x;
+    const bool qk_owner = hv % dgx_shape::GDN_RATIO == 0;
     // Column of segment g (0 q, 1 k, 2 v) within the 10240 conv channels.
     auto seg_col = [&](int g) { return g == 0 ? kh * D : g == 1 ? NK * D + kh * D : 2 * NK * D + hv * D; };
 
@@ -441,7 +442,7 @@ gdn_step(const __nv_bfloat16* proj, int proj_stride, const int4* seqs, int flags
 // lanes), so a round of few rows no longer launches 48 clusters per configured lane, most of them idle. The body
 // is gdn_step's, line for line, inside the sequence loop (T == 0: next sequence); keep the two in step. gdn_step
 // itself is unchanged, so its SASS is d8b2bdc0's.
-extern "C" __global__ void __cluster_dims__(3, 1, 1) __launch_bounds__(gdn::THREADS, 1)
+extern "C" __global__ void __cluster_dims__(dgx_shape::GDN_RATIO, 1, 1) __launch_bounds__(gdn::THREADS, 1)
 gdn_step_gs(const __nv_bfloat16* proj, int proj_stride, const int4* seqs, int flags,
          __nv_bfloat16* __restrict__ state, __nv_bfloat16* __restrict__ conv, __nv_bfloat16* __restrict__ pend,
          const __nv_bfloat16* __restrict__ conv_w, const __nv_bfloat16* __restrict__ A_log,
@@ -466,8 +467,8 @@ gdn_step_gs(const __nv_bfloat16* proj, int proj_stride, const int4* seqs, int fl
     float* s_a = s_beta + PASS;
     float* s_b = s_a + PASS;
 
-    const int hv = blockIdx.x, kh = hv / 3, tid = threadIdx.x;
-    const bool qk_owner = hv % 3 == 0;
+    const int hv = blockIdx.x, kh = hv / dgx_shape::GDN_RATIO, tid = threadIdx.x;
+    const bool qk_owner = hv % dgx_shape::GDN_RATIO == 0;
     // Column of segment g (0 q, 1 k, 2 v) within the 10240 conv channels.
     auto seg_col = [&](int g) { return g == 0 ? kh * D : g == 1 ? NK * D + kh * D : 2 * NK * D + hv * D; };
 

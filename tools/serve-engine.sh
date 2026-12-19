@@ -29,6 +29,11 @@
 #               ENGINE=cuda requires it set explicitly, normally by sourcing the weights.env that
 #               tools/prepare-weights.sh writes, which points at the decoded copy)
 #   MODEL_REV   snapshot revision                   (default b9ce18a6887e18c089fdea8509a33e63429a3300)
+#   MODEL_NAME  the served model name (--model; GET /v1/models lists it). Default: qwen4-35b-nvidia for
+#               MODEL_REV 8e5a3e90... (nvidia/Qwen4-35B-NVFP4), otherwise qwen3.8-flash-next
+#   TOKENIZER, CHAT_TEMPLATE  ENGINE=cuda only, optional: a tokenizer.json and a chat template (host files),
+#               each mounted read-only and passed as --tokenizer and --chat-template. The weights.env of
+#               prepare-weights.sh --checkpoint qwen4 sets both. Unset: the server reads the checkpoint's own.
 #   EXTRA_ARGS  more server arguments (space-separated), e.g. --pack-admission
 #   PASS_ENV    names of environment variables to pass into the container, e.g. the
 #               DGX_* settings above and DGX_PLE_ROWS from weights.env
@@ -66,8 +71,12 @@ fi
 
 [[ -f "$MODEL_HOST/snapshots/$MODEL_REV/config.json" ]] || { echo "ERROR: no checkpoint at $MODEL_HOST/snapshots/$MODEL_REV" >&2; exit 3; }
 
+case "$MODEL_REV" in
+  8e5a3e908c39c939720386f56dccabdcc4da79d1) MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}" ;;
+  *) MODEL_NAME="${MODEL_NAME:-qwen3.8-flash-next}" ;;
+esac
 ARGS=(--host "$BIND_HOST" --port "$PORT" --checkpoint "/hfrepo/snapshots/$MODEL_REV"
-      --model qwen3.8-flash-next --max-model-len "$MAXLEN")
+      --model "$MODEL_NAME" --max-model-len "$MAXLEN")
 DOCKER=(docker run -d --name "$NAME" --restart no --network host --ipc host --ulimit memlock=-1:-1
         -v "$MODEL_HOST:/hfrepo:ro")
 case "$ENGINE" in
@@ -82,7 +91,17 @@ case "$ENGINE" in
     SECCOMP="$(cd "$(dirname "$0")/.." && pwd)/docker/seccomp-io-uring.json"
     DOCKER+=(--gpus all -v "$(dirname "$PACKED"):/packed:ro" --security-opt "seccomp=$SECCOMP"
              --entrypoint /usr/local/bin/dgx-serve-cuda)
-    ARGS+=(--packed "/packed/$(basename "$PACKED")" --lanes "$LANES" --snapshots "$SNAPSHOTS" --kv-tokens "$KV_TOKENS") ;;
+    ARGS+=(--packed "/packed/$(basename "$PACKED")" --lanes "$LANES" --snapshots "$SNAPSHOTS" --kv-tokens "$KV_TOKENS")
+    # The tokenizer and chat template, when given: one read-only file mount each (the real path, so a Hub-cache
+    # symlink into blobs/ mounts its file).
+    if [[ -n "${TOKENIZER:-}" ]]; then
+      [[ -f "$TOKENIZER" ]] || { echo "ERROR: TOKENIZER '$TOKENIZER' is not a file" >&2; exit 3; }
+      DOCKER+=(-v "$(realpath "$TOKENIZER"):/run/dgxer/tokenizer.json:ro"); ARGS+=(--tokenizer /run/dgxer/tokenizer.json)
+    fi
+    if [[ -n "${CHAT_TEMPLATE:-}" ]]; then
+      [[ -f "$CHAT_TEMPLATE" ]] || { echo "ERROR: CHAT_TEMPLATE '$CHAT_TEMPLATE' is not a file" >&2; exit 3; }
+      DOCKER+=(-v "$(realpath "$CHAT_TEMPLATE"):/run/dgxer/chat_template.jinja:ro"); ARGS+=(--chat-template /run/dgxer/chat_template.jinja)
+    fi ;;
   *) echo "ERROR: ENGINE must be mock or cuda, not '$ENGINE'" >&2; exit 2 ;;
 esac
 if [[ -n "${API_KEY_FILE:-}" ]]; then

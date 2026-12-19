@@ -28,8 +28,8 @@ pub(super) fn dense_weights() -> Vec<(String, usize, usize, u32)> {
     vec![
         ("mtp.fc_embedding".into(), HID / 8, HID, 32),
         ("mtp.fc_hidden".into(), HID / 8, HID, 32),
-        ("mtp.L0.hc_attn.down".into(), dgx_kernels::dense::HC_DOWN_STRIPS, 4 * HID, 32),
-        ("mtp.L0.hc_attn.up".into(), 4 * pfk::HC_STRIPS_PER_STREAM, dgx_kernels::dense::HC_RANK, 8),
+        ("mtp.L0.hc_attn.down".into(), dgx_kernels::dense::HC_DOWN_STRIPS, crate::XW, 32),
+        ("mtp.L0.hc_attn.up".into(), dgx_shapes::HC * pfk::HC_STRIPS_PER_STREAM, dgx_kernels::dense::HC_RANK, 8),
         ("mtp.L0.qsa.in".into(), dgx_kernels::dense::strips(QSA_PROJ), HID, 32),
     ]
 }
@@ -83,7 +83,7 @@ impl Engine {
             // fe -> pf.value [m][HID], fh -> pf.gated [4m][HID]; X' over the target X in pf.x.
             let (fe, fh) = (pf.value.device_ptr(), pf.gated.device_ptr());
             self.pf_gemm(pf, m, "mtp.fc_embedding", e, HID, fe)?;
-            self.pf_gemm(pf, 4 * m, "mtp.fc_hidden", h, HID, fh)?;
+            self.pf_gemm(pf, dgx_shapes::HC * m, "mtp.fc_hidden", h, HID, fh)?;
             self.stream.launch(&f(dgx_kernels::names::MTP_COMBINE)?, &self.pf_cfg((m as u32, (HID / 256) as u32, 1), 256, 0), &mut args![fe, fh, xp])?;
             self.pf_hc(pf, m, "mtp.L0.hc_attn", pf.inj_attn.device_ptr(), None, false)?;
             self.pf_gemm(pf, m, "mtp.L0.qsa.in", pf.block_in.device_ptr(), HID, pf.proj.device_ptr())?;
@@ -104,7 +104,7 @@ impl Engine {
                     ck(sys::cuMemsetD32Async(kv.seqs + (i * 4) as u64, v, 1, s))?;
                 }
                 let proj = super::ptr16(&pf.proj, sq.row0 * QSA_PROJ);
-                let (qo, iqo) = (super::ptr16(&pf.q, sq.row0 * 24 * 256), pf.iq.device_ptr() + (sq.row0 * 4 * 128 * 2) as u64);
+                let (qo, iqo) = (super::ptr16(&pf.q, sq.row0 * dgx_shapes::NQ * dgx_shapes::HEAD_DIM), pf.iq.device_ptr() + (sq.row0 * 4 * 128 * 2) as u64);
                 self.stream.launch(
                     &prep,
                     &self.pf_cfg((1 + sq.n as u32, 1, 1), 256, 0),

@@ -9,4 +9,5 @@ publish.workspace = true
 dgx-gpu.workspace = true
 dgx-kernels.workspace = true
 dgx-model.workspace = true
+dgx-shapes.workspace = true
 thiserror.workspace = true

@@ -42,6 +42,10 @@ struct Node {
     /// Blocks from the root, including this one.
     depth: usize,
     page: u32,
+    /// The page holds a row the decode kernels wrote (a prompt's last row, fed by the first round, or a
+    /// completion's rows): a later prefill-written copy of the same block replaces it on insert,
+    /// so a restore reads the KV a cold recompute writes.
+    decode: bool,
     snap: Option<u32>,
     children: HashMap<Box<[u32]>, usize>,
     last_use: u64,
@@ -75,6 +79,9 @@ pub struct Hit {
     /// page with its last `tokens % BLOCK` tokens. The caller copies it into the
     /// sequence's next page and then releases this reference.
     pub tail_page: Option<u32>,
+    /// The first of `pages` whose block holds a decode-written row, if any. Every row the
+    /// sequence computes past it attended to that row, so its blocks count as decode-written too.
+    pub decode_block: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +92,11 @@ pub struct PrefixCache {
     /// Every node, oldest first; among equal times the deepest first.
     lru: BTreeSet<(u64, Reverse<usize>, usize)>,
     clock: u64,
+    /// Decode-written pages replaced by prefill-written copies, since boot.
+    page_swaps: u64,
+    /// Page swap off (DGX_DECODE_PAGE_SWAP=0): blocks are still flagged, but no page is replaced (the cache
+    /// behaves as before the page swap).
+    swap_off: bool,
 }
 
 impl PrefixCache {
@@ -99,6 +111,16 @@ impl PrefixCache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Decode-written pages replaced by prefill-written copies since boot.
+    pub fn page_swaps(&self) -> u64 {
+        self.page_swaps
+    }
+
+    /// Turns the page replacement on (the default) or off. Off, blocks are still flagged.
+    pub fn set_decode_page_swap(&mut self, on: bool) {
+        self.swap_off = !on;
     }
 
     /// Cached snapshots.
@@ -192,7 +214,8 @@ impl PrefixCache {
                 (Some(tl.snap), tl.page)
             }
         };
-        let hit = Hit { tokens, pages: used.iter().map(|&i| self.node(i).page).collect(), snapshot, tail_page };
+        let decode_block = used.iter().position(|&i| self.node(i).decode);
+        let hit = Hit { tokens, pages: used.iter().map(|&i| self.node(i).page).collect(), snapshot, tail_page, decode_block };
         for &p in hit.pages.iter().chain(&hit.tail_page) {
             pages.retain(p);
         }
@@ -208,12 +231,18 @@ impl PrefixCache {
     /// the caller's reference to `snap`. Returns `Some(snap)` if it was not
     /// adopted (too short, or the same completion is cached): the caller releases it.
     pub fn insert_completion(&mut self, tokens: &[u32], seq_pages: &[u32], snap: u32, pages: &mut RefPool) -> Option<u32> {
+        self.insert_completion_from(tokens, seq_pages, snap, pages, usize::MAX)
+    }
+
+    /// As [`insert_completion`](Self::insert_completion), with blocks `decode_from..` marked
+    /// decode-written ([`insert_from`](Self::insert_from)).
+    pub fn insert_completion_from(&mut self, tokens: &[u32], seq_pages: &[u32], snap: u32, pages: &mut RefPool, decode_from: usize) -> Option<u32> {
         let full = tokens.len() / BLOCK;
         let rest = &tokens[full * BLOCK..];
         if full == 0 || seq_pages.len() < full + !rest.is_empty() as usize {
             return Some(snap);
         }
-        let rejected = self.insert(&tokens[..full * BLOCK], seq_pages, &[], pages);
+        let rejected = self.insert_from(&tokens[..full * BLOCK], seq_pages, &[], pages, decode_from);
         debug_assert!(rejected.is_empty());
         let path = self.walk(&tokens[..full * BLOCK]);
         debug_assert_eq!(path.len(), full);
@@ -239,12 +268,31 @@ impl PrefixCache {
     /// (already cached there, or not on a full block) and the caller
     /// releases them.
     pub fn insert(&mut self, tokens: &[u32], seq_pages: &[u32], snapshots: &[(usize, u32)], pages: &mut RefPool) -> Vec<u32> {
+        self.insert_from(tokens, seq_pages, snapshots, pages, usize::MAX)
+    }
+
+    /// As [`insert`](Self::insert), where blocks `decode_from..` of `tokens` hold a row the decode
+    /// kernels wrote and the blocks before it were written by prefill. A new node
+    /// remembers which; an existing node whose page is decode-written takes this sequence's
+    /// prefill-written page instead (the cache retains the new page and releases the old one, which
+    /// stays live while a lane's page row still holds it). `usize::MAX`: every block prefill-written.
+    pub fn insert_from(&mut self, tokens: &[u32], seq_pages: &[u32], snapshots: &[(usize, u32)], pages: &mut RefPool, decode_from: usize) -> Vec<u32> {
         let blocks = (tokens.len() / BLOCK).min(seq_pages.len());
         let mut path = Vec::with_capacity(blocks);
         let mut parent = None;
         for (b, block) in tokens.chunks_exact(BLOCK).take(blocks).enumerate() {
             let id = match self.child(parent, block) {
-                Some(c) => c,
+                Some(c) => {
+                    let n = self.nodes[c].as_mut().unwrap();
+                    if !self.swap_off && n.decode && b < decode_from && n.page != seq_pages[b] {
+                        pages.retain(seq_pages[b]);
+                        pages.release(n.page);
+                        n.page = seq_pages[b];
+                        n.decode = false;
+                        self.page_swaps += 1;
+                    }
+                    c
+                }
                 None => {
                     let key: Box<[u32]> = block.into();
                     let node = Node {
@@ -252,6 +300,7 @@ impl PrefixCache {
                         tokens: key.clone(),
                         depth: b + 1,
                         page: seq_pages[b],
+                        decode: b >= decode_from,
                         snap: None,
                         children: HashMap::new(),
                         last_use: 0,
@@ -363,9 +412,72 @@ impl PrefixCache {
         true
     }
 
+    /// The root block above node `i`: its conversation, for [`evict_unprotected`](Self::evict_unprotected).
+    fn root_of(&self, mut i: usize) -> usize {
+        while let Some(p) = self.node(i).parent {
+            i = p;
+        }
+        i
+    }
+
+    /// Retention `recent2`: drops the least recently used snapshot holder
+    /// that is not among the `keep` most recent holders of its conversation. A holder is a node's block
+    /// snapshot (dropped with its blocks kept) or one of its completion tails (dropped with its page).
+    /// A conversation is the subtree under one root block. Recency is the node's `last_use` for a block
+    /// snapshot and the tail's own for a tail. Ties go deepest first, both when protecting and when
+    /// evicting, as in the LRU order.
+    ///
+    /// Under LRU, with the least recently used conversation's deepest node going first, a follow-up turn
+    /// lost the one snapshot it needed: F1A S8 had 17 of 40 follow-ups restore nothing. False if every
+    /// holder is protected.
+    pub fn evict_unprotected(&mut self, keep: usize, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
+        // (recency, depth, node, tail index; None: the block snapshot)
+        let mut h: Vec<(u64, usize, usize, Option<usize>)> = Vec::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let Some(n) = n else { continue };
+            if n.snap.is_some() {
+                h.push((n.last_use, n.depth, i, None));
+            }
+            for (t, tl) in n.tails.iter().enumerate() {
+                h.push((tl.last_use, n.depth, i, Some(t)));
+            }
+        }
+        // Most recent first, deepest first among equals: the first `keep` per conversation are protected.
+        h.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        let mut victim: Option<(u64, usize, usize, Option<usize>)> = None;
+        for &x in &h {
+            let c = seen.entry(self.root_of(x.2)).or_insert(0);
+            *c += 1;
+            // Unprotected: keep the least recently used, the deepest among equals.
+            if *c > keep && victim.is_none_or(|v| x.0 < v.0 || (x.0 == v.0 && x.1 > v.1)) {
+                victim = Some(x);
+            }
+        }
+        let Some((_, _, i, tail)) = victim else { return false };
+        let n = self.nodes[i].as_mut().unwrap();
+        match tail {
+            Some(t) => {
+                let tl = n.tails.swap_remove(t);
+                snaps.release(tl.snap);
+                if let Some(p) = tl.page {
+                    pages.release(p);
+                }
+            }
+            None => snaps.release(n.snap.take().unwrap()),
+        }
+        true
+    }
+
     /// Evicts everything (for tests and shutdown).
     pub fn clear(&mut self, pages: &mut RefPool, snaps: &mut RefPool) {
         while self.evict_one(pages, snaps) {}
+    }
+
+    /// The page and decode-written flag of each cached block along `tokens` (tests).
+    #[cfg(test)]
+    pub(crate) fn path_pages(&self, tokens: &[u32]) -> Vec<(u32, bool)> {
+        self.walk(tokens).iter().map(|&i| (self.node(i).page, self.node(i).decode)).collect()
     }
 }
 
@@ -622,6 +734,86 @@ mod tests {
         while c.snapshots() > 1 {
             assert!(c.evict_snapshot(&mut pages, &mut snaps));
         }
+        c.clear(&mut pages, &mut snaps);
+        assert_eq!((pages.free_count(), snaps.free_count()), (1000, 8));
+    }
+
+    /// A 2,048-token prompt: its first round writes row 2047, so block 31 is
+    /// decode-written. A longer prompt's prefill of the same block replaces it (and its pass-end
+    /// snapshot attaches there); the first lane, still running, keeps its page alive. A prefill copy
+    /// never replaces a prefill-written page, and a decode-written copy never replaces anything.
+    #[test]
+    fn decode_written_block_is_replaced_by_a_prefill_copy() {
+        let (mut pages, mut snaps) = (RefPool::new(1000), RefPool::new(8));
+        let mut c = PrefixCache::new();
+        let a = seq(1, 2048);
+        let pa = pages.alloc_n(33).unwrap();
+        assert!(c.insert_from(&a, &pa, &[], &mut pages, 2047 / BLOCK).is_empty());
+        let path = c.path_pages(&a);
+        assert_eq!(path.len(), 32);
+        assert!(path[..31].iter().all(|&(_, d)| !d) && path[31] == (pa[31], true));
+        assert_eq!(pages.refs(pa[31]), 2);
+
+        // A decode-written copy (another lane whose own last row is in block 31) is not taken.
+        let pd = pages.alloc_n(33).unwrap();
+        assert!(c.insert_from(&a, &pd, &[], &mut pages, 31).is_empty());
+        assert_eq!((c.path_pages(&a)[31], c.page_swaps()), ((pa[31], true), 0));
+        assert_eq!(pages.refs(pd[31]), 1);
+        pages.release_all(&pd);
+
+        // A longer prompt prefilled block 31: its page replaces the decode-written one.
+        let mut b = a.clone();
+        b.extend(seq(2, 100));
+        let pb = pages.alloc_n(35).unwrap();
+        let sb = snaps.alloc().unwrap();
+        assert!(c.insert_from(&b, &pb, &[(2048, sb)], &mut pages, (b.len() - 1) / BLOCK).is_empty());
+        let path = c.path_pages(&b);
+        assert_eq!(path.len(), 33);
+        assert_eq!(c.page_swaps(), 1);
+        assert_eq!(path[31], (pb[31], false));
+        assert!(path[..31].iter().zip(&pa).all(|(&(p, d), &q)| p == q && !d));
+        assert_eq!(path[32], (pb[32], false));
+        // The first lane still holds the old page: one reference left, not free.
+        assert_eq!((pages.refs(pa[31]), pages.refs(pb[31])), (1, 2));
+        assert_eq!(c.snapshots(), 1);
+        // The swapped block serves a hit at its snapshot, with the prefill-written page.
+        let h = c.lookup(&b, &mut pages, &mut snaps);
+        assert_eq!((h.tokens, h.decode_block, h.snapshot), (2048, None, Some(sb)));
+        assert_eq!(h.pages[31], pb[31]);
+        pages.release_all(&h.pages);
+        snaps.release(sb);
+
+        // A prefill copy does not replace a prefill-written page.
+        let pc = pages.alloc_n(35).unwrap();
+        assert!(c.insert_from(&b, &pc, &[], &mut pages, usize::MAX).is_empty());
+        assert_eq!((c.path_pages(&b)[31], c.page_swaps()), ((pb[31], false), 1));
+        assert_eq!(pages.refs(pc[31]), 1);
+
+        // Every lane ends; everything returns.
+        pages.release_all(&pa);
+        pages.release_all(&pb);
+        pages.release_all(&pc);
+        c.clear(&mut pages, &mut snaps);
+        assert_eq!((pages.free_count(), snaps.free_count()), (1000, 8));
+    }
+
+    /// A hit whose path holds a decode-written block names the first one: here blocks 10 on
+    /// (a turn's generated rows, or rows computed after them), with a block snapshot at 2048.
+    #[test]
+    fn a_hit_through_decode_written_blocks_reports_the_first() {
+        let (mut pages, mut snaps) = (RefPool::new(1000), RefPool::new(8));
+        let mut c = PrefixCache::new();
+        let a = seq(3, 3000);
+        let pa = pages.alloc_n(47).unwrap();
+        let s = snaps.alloc().unwrap();
+        assert!(c.insert_from(&a, &pa, &[(2048, s)], &mut pages, 10).is_empty());
+        pages.release_all(&pa);
+        let h = c.lookup(&a, &mut pages, &mut snaps);
+        assert_eq!((h.tokens, h.decode_block), (2048, Some(10)));
+        pages.release_all(&h.pages);
+        snaps.release(h.snapshot.unwrap());
+        // A prompt that ends before any snapshot misses.
+        assert_eq!(c.lookup(&a[..600], &mut pages, &mut snaps), Hit::default());
         c.clear(&mut pages, &mut snaps);
         assert_eq!((pages.free_count(), snaps.free_count()), (1000, 8));
     }

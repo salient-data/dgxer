@@ -1,12 +1,13 @@
 //! The device layout of the PLE layer's key and value projections for the
 //! `ple_kv` kernel (kernels/ple.cu).
 
-/// PLE embedding width = hidden size.
-pub const H: usize = 2560;
-/// Key outputs: one per channel of the 4-stream state.
-pub const KEY_OUT: usize = 4 * H;
+/// PLE embedding width = hidden size (ple.cu static_asserts PLE_DIM == HIDDEN).
+pub const H: usize = dgx_shapes::HIDDEN;
+const _: () = assert!(dgx_shapes::PLE_DIM == dgx_shapes::HIDDEN);
+/// Key outputs: one per channel of the HC-stream state (4 x H).
+pub const KEY_OUT: usize = dgx_shapes::HC * H;
 
-/// Tiles `[key_proj (10240 x 2560); value_proj (2560 x 2560)]`, BF16 bits,
+/// Tiles `[key_proj (KEY_OUT x H); value_proj (H x H)]`, BF16 bits,
 /// into `ple_kv`'s layout: `[tile][kb][j][lane][8]` elements. Tile `T` covers
 /// output rows `16T .. 16T + 16` and `kb` the 64-wide k-block. Lane
 /// `(g, t) = (lane / 4, lane % 4)` reads 16-byte vectors j = 0..3: row

@@ -27,8 +27,10 @@
 //! ```
 //! The dense GEMMs quantise activations to FP8 per row per 128 inputs (one
 //! E4M3 scale per group, amax / 448) and read the decode path's packed FP8 weights through TMA. The
-//! routed experts run W4A4 (activations quantised to NVFP4 with the
-//! checkpoint's input_scale as the global scale), so prefill
+//! routed experts run W4A16 by default on Qwen4 builds (BF16 activations; the `moe_w4a16` setting,
+//! `DGX_MOE_W4A16`, read by `dgx_moe::prefill::w4a16_setting`) and W4A4 by default on Qwen3.8 or when
+//! that setting is off (activations quantised to NVFP4 with the
+//! checkpoint's input_scale as the global scale), so W4A4 prefill
 //! differs from the W4A16 decode experts by that rounding. The sequence state (GDN slots, conv windows, KV
 //! and indexer caches, PLE history and reader context) ends exactly as the
 //! decode path leaves it, so [`Engine::step`] continues from the new position.
@@ -184,10 +186,11 @@ impl ScoreDump {
 }
 
 /// Column of the raw indexer keys in a QSA projection row (qsa.cu IK_OFF).
-const QSA_IK_OFF: usize = 13824;
+/// It is the last 128-wide block of the row: QSA_PROJ - 128 (13824 for Qwen3.8).
+const QSA_IK_OFF: usize = QSA_PROJ - 128;
 
 /// Shared expert intermediate size.
-const SHARED_INTER: usize = 640;
+const SHARED_INTER: usize = dgx_shapes::SHARED_INTER;
 
 pub(crate) struct Prefill {
     cap: usize,
@@ -282,7 +285,10 @@ struct DenseW {
 
 struct PfKernels {
     ple_kv: Function,
-    ple_kv_nv: Function,
+    /// `ple_pf_kv_nvfp4`: compiled only into the Qwen3.8 kernels, so None in a Qwen4 build.
+    ple_kv_nv: Option<Function>,
+    /// `ple_pf_kv_f8`: FP8 E4M3 PLE rows in a Qwen4 build; compiled only into the Qwen4 kernels, so None at Qwen3.8.
+    ple_kv_f8: Option<Function>,
     quant: Function,
     gemm: Function,
     swiglu: Function,
@@ -375,10 +381,12 @@ impl Engine {
         gdn_chunk.set_max_dynamic_shared_mem(dgx_kernels::GDN_CHUNK_SMEM)?;
         let pf_score = f(if self.opts.ix_fp8 { names::QSA_PF_SCORE_IX8 } else { names::QSA_PF_SCORE_IX16 })?;
         pf_score.set_max_dynamic_shared_mem(dgx_kernels::QSA_PF_SCORE_SMEM)?;
+        // The rows per attend CTA are qsa_prefill.cu AttCfg::ROWS (shapes.def T_QSA_PF_ROWS_*; 8 and 4 for both models;
+        // CWARPS = ROWS x GROUP / 16 is 6 and 3 for Qwen3.8, 4 and 2 for Qwen4).
         let (attend, attend_rows, attend_smem) = if self.opts.kv_fp8 {
-            (names::QSA_PF_ATTEND_KV8, 8, dgx_kernels::QSA_PF_ATTEND_KV8_SMEM)
+            (names::QSA_PF_ATTEND_KV8, dgx_shapes::T_QSA_PF_ROWS_KV8, dgx_kernels::QSA_PF_ATTEND_KV8_SMEM)
         } else {
-            (names::QSA_PF_ATTEND_KV16, 4, dgx_kernels::QSA_PF_ATTEND_KV16_SMEM)
+            (names::QSA_PF_ATTEND_KV16, dgx_shapes::T_QSA_PF_ROWS_KV16, dgx_kernels::QSA_PF_ATTEND_KV16_SMEM)
         };
         let pf_attend = f(attend)?;
         pf_attend.set_max_dynamic_shared_mem(attend_smem)?;
@@ -397,11 +405,24 @@ impl Engine {
         };
         let ple_kv = f(names::PLE_PF_KV)?;
         ple_kv.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM)?;
-        let ple_kv_nv = f(names::PLE_PF_KV_NVFP4)?;
-        ple_kv_nv.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM)?;
+        let ple_kv_nv = if dgx_shapes::PLE_BF16 {
+            None
+        } else {
+            let k = f(names::PLE_PF_KV_NVFP4)?;
+            k.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM)?;
+            Some(k)
+        };
+        let ple_kv_f8 = if dgx_shapes::IS_QWEN4 {
+            let k = f(names::PLE_PF_KV_F8)?;
+            k.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM)?;
+            Some(k)
+        } else {
+            None
+        };
         let k = PfKernels {
             ple_kv,
             ple_kv_nv,
+            ple_kv_f8,
             quant: f(names::PF_QUANT)?,
             gemm: gemm_fn(names::PF_GEMM_BF16)?,
             swiglu: gemm_fn(names::PF_GEMM_SWIGLU)?,
@@ -429,8 +450,8 @@ impl Engine {
         let mut ws: Vec<(String, usize, usize, u32)> = Vec::new();
         for l in 0..self.layer_types.len() {
             for mix in ["hc_attn", "hc_mlp"] {
-                ws.push((format!("L{l}.{mix}.down"), dense::HC_DOWN_STRIPS, 4 * HID, 32));
-                ws.push((format!("L{l}.{mix}.up"), 4 * pfk::HC_STRIPS_PER_STREAM, dense::HC_RANK, 8));
+                ws.push((format!("L{l}.{mix}.down"), dense::HC_DOWN_STRIPS, XW, 32));
+                ws.push((format!("L{l}.{mix}.up"), dgx_shapes::HC * pfk::HC_STRIPS_PER_STREAM, dense::HC_RANK, 8));
             }
             let (blk, n_in) = match self.layer_types[l] {
                 LayerType::LinearAttention => ("gdn", GDN_PROJ),
@@ -468,11 +489,11 @@ impl Engine {
             tokens: zeros(ctx, cap)?,
             x: zeros(ctx, cap * XW)?,
             block_in: zeros(ctx, cap * HID)?,
-            inj_attn: zeros(ctx, cap * 4)?,
-            inj_mlp: zeros(ctx, cap * 4)?,
+            inj_attn: zeros(ctx, cap * dgx_shapes::HC)?,
+            inj_mlp: zeros(ctx, cap * dgx_shapes::HC)?,
             proj: zeros(ctx, cap * GDN_PROJ)?,
             core: zeros(ctx, cap * CORE)?,
-            q: zeros(ctx, cap * 24 * 256)?,
+            q: zeros(ctx, cap * dgx_shapes::NQ * dgx_shapes::HEAD_DIM)?,
             iq: zeros(ctx, cap * 4 * 128 * ix_elem)?,
             scores: zeros(ctx, cap.min(SCORE_ROWS) * score_stride)?,
             score_stride,
@@ -485,16 +506,17 @@ impl Engine {
             y_moe: zeros(ctx, cap * HID)?,
             hc_fuse: std::env::var_os("DGX_HC_FUSE").is_none_or(|v| v != "0"),
             k,
-            fq: zeros(ctx, cap * 4 * HID)?,
-            sx: zeros(ctx, pfk::sx_floats(cap, 4 * HID))?,
+            fq: zeros(ctx, cap * XW)?,
+            sx: zeros(ctx, pfk::sx_floats(cap, XW))?,
             qa: zeros(ctx, cap * dense::HC_RANK)?,
             sxa: zeros(ctx, pfk::sx_floats(cap, dense::HC_RANK))?,
             act: zeros(ctx, cap * dense::HC_RANK)?,
-            rrms: zeros(ctx, cap * 4)?,
+            rrms: zeros(ctx, cap * dgx_shapes::HC)?,
             y: zeros(ctx, cap * HID)?,
             dense: dense_w,
             _swt: swt_buf,
-            e8: zeros(ctx, cap * 16 * 160)?,
+            // e8: cap tokens of NGRAM_HEADS x PLE_ROW_BYTES (2560 B for Qwen3.8, 4096 B for Qwen4)
+            e8: zeros(ctx, cap * crate::PLE_TOKEN_BYTES)?,
             key: zeros(ctx, cap * XW)?,
             value: zeros(ctx, cap * HID)?,
             gated: zeros(ctx, cap * XW)?,
@@ -585,6 +607,11 @@ impl Engine {
             slot_list.extend_from_slice(&slots[..snaps]);
         }
         let n = tokens.len();
+        // One PLE round carries the whole pass (prefill_start): refuse a pass the reader's round table and overflow
+        // reserve are not sized for, before any buffer or wait exists.
+        if self.ple_layer.is_some() && n > self.ple.max_round_tokens() {
+            return Err(Error::Other(format!("a pass of {n} rows exceeds the PLE round bound of {} tokens", self.ple.max_round_tokens())));
+        }
         self.prefill_buffers(n)?;
         // The pass's own inputs, uploaded in stream order (no host wait: rounds may be queued).
         {
@@ -662,7 +689,7 @@ impl Engine {
     /// row; the sequence advances by the pass's rows (not for a packed pass).
     pub fn prefill_finish(&mut self) -> Result<StepOut> {
         let prof = self.prefill_end_pass()?;
-        self.stream.synchronize()?;
+        self.sync()?;
         if let Some(p) = &prof {
             self.prefill_profile = p.totals()?;
         }
@@ -719,7 +746,7 @@ impl Engine {
         Prof::mark(prof, self, "embed")?;
         unsafe {
             let (tp, emb) = (pf.tokens.device_ptr(), self.w("embed"));
-            self.stream.launch(&self.k.embed, &self.pf_cfg((n as u32, 4, 1), 320, 0), &mut args![tp, emb, xp, ldx])?;
+            self.stream.launch(&self.k.embed, &self.pf_cfg((n as u32, dgx_shapes::HC as u32, 1), (HID / 8) as u32, 0), &mut args![tp, emb, xp, ldx])?;
         }
         Ok(())
     }
@@ -793,8 +820,9 @@ impl Engine {
             let x_in = ptr16(&pf.block_in, r0 * HID);
             unsafe {
                 self.moe.route_raw(&self.stream, &self.k.moe, self.w(&format!("L{l}.moe.router")), x_in, r, false)?;
-                self.moe.experts_raw(
+                self.moe.experts_raw_rs(
                     &self.stream,
+                    false,
                     &self.k.moe,
                     self.w(&format!("L{l}.moe.experts")),
                     self.w(&format!("L{l}.moe.scale2")),
@@ -802,9 +830,11 @@ impl Engine {
                     x_in,
                     r,
                     false,
+                    self.rs(&format!("L{l}.moe.shared")),
+                    0,
                 )?;
             }
-            self.stream.synchronize()?;
+            self.sync()?;
             let out = self.moe.out.to_vec()?;
             let bf: Vec<u16> = out[..r * HID]
                 .iter()
@@ -814,7 +844,7 @@ impl Engine {
                 })
                 .collect();
             self.staging.upload(&self.stream, ptr16(&pf.y_moe, r0 * HID), &bf)?;
-            self.stream.synchronize()?;
+            self.sync()?;
         }
         Ok(())
     }
@@ -842,7 +872,8 @@ impl Engine {
             let (bmap, swt, ldsw, st, band) = (gu.map, gu.swt, pfk::ldsw(gu.strips) as i32, gu.strips as i32, pfk::band_for(HID));
             let (hp, ldh) = (pf.sh_h.device_ptr(), SHARED_INTER as i32);
             let cfg = self.pf_cfg((pfk::swiglu_grid(m, gu.strips), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
-            self.stream.launch(&pf.k.swiglu, &cfg, &mut args![amap, bmap, sx, ldsx, mm, kk, swt, ldsw, st, hp, ldh, band])?;
+            let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(&format!("L{l}.moe.shared_gu")));
+            dgx_gpu::launch_plus!(self.stream, &pf.k.swiglu, &cfg, q4, rs; amap, bmap, sx, ldsx, mm, kk, swt, ldsw, st, hp, ldh, band)?;
             self.pf_gemm(pf, m, &format!("L{l}.moe.shared_down"), pf.sh_h.device_ptr(), SHARED_INTER, pf.shared_y.device_ptr())?;
         }
         Ok(())
@@ -862,6 +893,7 @@ impl Engine {
             shared: self.w(&format!("L{l}.moe.shared")),
             input_scale_gu,
             input_scale_dn,
+            input_scale_dn_e: self.moe_dn_e.get(l).and_then(|b| b.as_ref()).map(|b| b.device_ptr()),
         };
         let piece = moepf::MAX_PREFILL_ROWS;
         for r0 in (0..n).step_by(piece) {
@@ -976,11 +1008,11 @@ impl Engine {
         let (y, po, w, sw) = pf.moe.finalize_inputs();
         let (sy, ldsy) = (ptr16(&pf.shared_y, r0 * HID), HID as i32);
         let (xp, ldx, mm, eps) = (ptr16(&pf.x, r0 * XW), XW as i32, rows as i32, EPS);
-        let ip = pf.inj_mlp.device_ptr() + (r0 * 4 * 2) as u64;
+        let ip = pf.inj_mlp.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64;
         let np = self.w(norm);
-        let q = pf.fq.device_ptr() + (r0 * 4 * HID) as u64;
+        let q = pf.fq.device_ptr() + (r0 * XW) as u64;
         let (sx, ldsx) = (pf.sx.device_ptr() + (r0 * 4) as u64, pfk::ldsx(n) as i32);
-        let rr = pf.rrms.device_ptr() + (r0 * 4 * 4) as u64;
+        let rr = pf.rrms.device_ptr() + (r0 * dgx_shapes::HC * 4) as u64;
         let cfg = self.pf_cfg((rows as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
         unsafe { self.stream.launch(&pf.k.moe_finalize_hc, &cfg, &mut args![y, po, w, sy, ldsy, sw, xp, ldx, mm, ip, np, eps, q, sx, ldsx, rr])? };
         Ok(())
@@ -991,7 +1023,7 @@ impl Engine {
     /// outputs and RMS land in scratch the next hc_pre overwrites.
     unsafe fn pf_combine(&self, pf: &Prefill, r0: usize, m: usize, pending: (CUdeviceptr, CUdeviceptr), norm: &str) -> Result<()> {
         let (xp, ldx, mm, eps) = (ptr16(&pf.x, r0 * XW), XW as i32, m as i32, EPS);
-        let (yp, ldy, ip) = (pending.0 + (r0 * HID * 2) as u64, HID as i32, pending.1 + (r0 * 4 * 2) as u64);
+        let (yp, ldy, ip) = (pending.0 + (r0 * HID * 2) as u64, HID as i32, pending.1 + (r0 * dgx_shapes::HC * 2) as u64);
         let (np, q, sx, ldsx, rr) = (self.w(norm), pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32, pf.rrms.device_ptr());
         let cfg = self.pf_cfg((m as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
         unsafe { self.stream.launch(&pf.k.hc_combine, &cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, q, sx, ldsx, rr])? };
@@ -1009,7 +1041,8 @@ impl Engine {
             let amap = pfk::act_map(q, m, kx).map_err(|e| Error::Other(format!("act map: {e:?}")))?;
             let (bmap, swt, ldsw, st, ldo, band) = (d.map, d.swt, pfk::ldsw(d.strips) as i32, d.strips as i32, (d.strips * 8) as i32, pfk::band_for(kx));
             let cfg = self.pf_cfg((pfk::gemm_grid(m, pfk::n_tiles(d.strips)), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
-            self.stream.launch(&pf.k.gemm, &cfg, &mut args![amap, bmap, sx, ldsx, mm, kk, swt, ldsw, st, out, ldo, band])?;
+            let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(w));
+            dgx_gpu::launch_plus!(self.stream, &pf.k.gemm, &cfg, q4, rs; amap, bmap, sx, ldsx, mm, kk, swt, ldsw, st, out, ldo, band)?;
         }
         Ok(())
     }
@@ -1022,7 +1055,7 @@ impl Engine {
         let p = format!("L{l}.gdn");
         let (cw, al, dt, nw) = (self.w(&format!("{p}.conv_w")), self.w(&format!("{p}.A_log")), self.w(&format!("{p}.dt_bias")), self.w(&format!("{p}.norm")));
         let ng = self.gdn_index.iter().flatten().count();
-        let cfg = self.pf_cfg((48, 1, 1), 256, dgx_kernels::GDN_CHUNK_SMEM);
+        let cfg = self.pf_cfg((crate::GDN_GRID_X, 1, 1), 256, dgx_kernels::GDN_CHUNK_SMEM);
         for s in seqs {
             let (pp, stride, tt) = (ptr16(&pf.proj, s.row0 * GDN_PROJ), GDN_PROJ as i32, s.n as i32);
             let (stp, cvp, _) = self.gdn_ptrs_at(g, s.lane);
@@ -1060,7 +1093,7 @@ impl Engine {
         let (qn, kn, iqn, ikn) = (self.w(&format!("{p}.q_norm")), self.w(&format!("{p}.k_norm")), self.w(&format!("{p}.iq_norm")), self.w(&format!("{p}.ik_norm")));
         let (ks, vs) = (1f32, 1f32);
         let iq_row = (4 * 128 * if self.opts.ix_fp8 { 1 } else { 2 }) as u64;
-        let (qo, iqo) = (ptr16(&pf.q, sq.row0 * 24 * 256), pf.iq.device_ptr() + sq.row0 as u64 * iq_row);
+        let (qo, iqo) = (ptr16(&pf.q, sq.row0 * dgx_shapes::NQ * dgx_shapes::HEAD_DIM), pf.iq.device_ptr() + sq.row0 as u64 * iq_row);
         let (scp, sst, mw) = (pf.scores.device_ptr(), pf.score_stride as i32, pf.mask_words as i32);
         let mp = pf.mask.device_ptr() + (sq.row0 * pf.mask_words * 4) as u64;
         let (tt, p0) = (n as i32, pos0 as i32);
@@ -1103,7 +1136,7 @@ impl Engine {
             Prof::mark(prof, self, "qsa attend")?;
             self.stream.launch(
                 &pf.k.pf_attend,
-                &self.pf_cfg((n.div_ceil(pf.k.attend_rows) as u32, 2, 1), 256, pf.k.attend_smem),
+                &self.pf_cfg((n.div_ceil(pf.k.attend_rows) as u32, crate::NKV_GRID, 1), 256, pf.k.attend_smem),
                 &mut args![qo, proj, stride, tt, p0, tbl, kv, mp, mw, ks, vs, core],
             )?;
         }
@@ -1116,7 +1149,7 @@ impl Engine {
     unsafe fn prefill_ple(&self, pf: &Prefill, n: usize, seqs: &[Seq], l: usize) -> Result<()> {
         let p = format!("L{l}.ple");
         let (cache, slots, e8) = (self.ple.cache_ptr(), self.ple.slots_ptr(), pf.e8.device_ptr());
-        let (tab, nr) = (self.ple.table_ptr(), (n * 16) as u32);
+        let (tab, nr) = (self.ple.table_ptr(), (n * dgx_shapes::NGRAM_HEADS) as u32);
         let (scale, w, key, value, rows) = (self.ple_scale, self.w(&format!("{p}.kv")), pf.key.device_ptr(), pf.value.device_ptr(), n as i32);
         let (xp, nk, nq, nc) = (pf.x.device_ptr(), self.w(&format!("{p}.norm_key")), self.w(&format!("{p}.norm_query")), self.w(&format!("{p}.norm_conv")));
         let (gated, normed, eps) = (pf.gated.device_ptr(), pf.normed.device_ptr(), EPS);
@@ -1128,16 +1161,33 @@ impl Engine {
                 self.stream.wait_value32(self.ple.ready_ptr(), nr, dgx_gpu::WaitCond::Geq)?;
             }
             let nv = self.ple.nvfp4();
-            let (gather, gather_threads, kv) =
-                if nv { (&self.k.ple_gather_nv, 96, &pf.k.ple_kv_nv) } else { (&self.k.ple_gather, 160, &pf.k.ple_kv) };
+            // One uint4 per thread over 16 heads x 96-byte (NVFP4), 160-byte (FP8), 128-byte (FP8, Qwen4) or 256-byte (BF16, Qwen4) rows.
+            let no_nv = || Error::Other("the NVFP4 PLE kernels are not in this build's module (Qwen4 reads BF16 or FP8 rows)".into());
+            let no_f8 = || Error::Other("the Qwen4 FP8-row PLE kernels are not in this build's module".into());
+            let (gather, gather_threads, kv) = if nv {
+                (
+                    self.k.ple_gather_nv.as_ref().ok_or_else(no_nv)?,
+                    crate::PLE_NV_GATHER_THREADS,
+                    pf.k.ple_kv_nv.as_ref().ok_or_else(no_nv)?,
+                )
+            } else if self.ple.fp8_at_qwen4() {
+                (
+                    self.k.ple_gather_f8.as_ref().ok_or_else(no_f8)?,
+                    crate::PLE_F8_GATHER_THREADS,
+                    pf.k.ple_kv_f8.as_ref().ok_or_else(no_f8)?,
+                )
+            } else {
+                (&self.k.ple_gather, crate::PLE_GATHER_THREADS, &pf.k.ple_kv)
+            };
             self.stream.launch(gather, &self.pf_cfg((n as u32, 1, 1), gather_threads, 0), &mut args![cache, slots, e8])?;
             self.stream.launch(&self.k.ple_round_done, &self.pf_cfg((1, 1, 1), 32, 0), &mut args![tab, nr])?;
-            self.stream.launch(
-                kv,
-                &self.pf_cfg((n.div_ceil(256) as u32, 100, 1), 256, dgx_kernels::PLE_PF_KV_SMEM),
-                &mut args![e8, scale, rows, w, key, value],
-            )?;
-            self.stream.launch(&self.k.ple_gate, &self.pf_cfg((n as u32, 4, 1), 256, 0), &mut args![key, value, xp, nk, nq, nc, gated, normed, eps])?;
+            // y: (C + H) / 16 output tiles over 8 tiles per CTA (ple_prefill.cu OUT_TILES): 100 for Qwen3.8, 80 for Qwen4.
+            // Qwen4: the row scales of the per-channel FP8 [key; value] projections last (0 = none).
+            let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(&format!("{p}.kv")));
+            dgx_gpu::launch_plus!(self.stream, kv,
+                &self.pf_cfg((n.div_ceil(256) as u32, ((XW + HID) / 128) as u32, 1), 256, dgx_kernels::PLE_PF_KV_SMEM), q4, rs;
+                e8, scale, rows, w, key, value)?;
+            self.stream.launch(&self.k.ple_gate, &self.pf_cfg((n as u32, dgx_shapes::HC as u32, 1), 256, 0), &mut args![key, value, xp, nk, nq, nc, gated, normed, eps])?;
             self.stream.launch(
                 &self.k.ple_conv,
                 &self.pf_cfg((n as u32, (XW / 512) as u32, 1), 256, 0),

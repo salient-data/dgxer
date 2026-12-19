@@ -40,25 +40,50 @@
 // phase B; the lo scales sit in SmemLo, after Smem. Every chunk's lo product
 // follows its hi product, so the summation order is fixed as in hc_pre.
 #include "stream.cuh"
+#include "shapes.cuh"
 
 namespace hc {
 
 using bf16 = __nv_bfloat16;
 using namespace stream;
 
-constexpr int HC = 4, HS = 2560, D = HC * HS, RANK = 320;
+constexpr int HC = dgx_shape::HC, HS = dgx_shape::HIDDEN, D = HC * HS, RANK = dgx_shape::RANK;
 constexpr int NTHREADS = 512;
-// Warps 0..13 own a down strip each (at most 14 per row group) and run
-// phases A and B; warps 14 and 15 only load the up weights. All 16 run phase C.
-constexpr int COMPUTE_WARPS = 14, COMPUTE_THREADS = COMPUTE_WARPS * 32;
-constexpr int DOWN_KCH = D / CHUNK_K, DOWN_KSB = D / SCALE_K;  // 160, 80
-constexpr int KSLICES = 16, SLICE = D / KSLICES, SLICE_CH = SLICE / CHUNK_K;  // 640, 10
-constexpr int ROW_GROUPS = 3;
-constexpr int UP_KCH = RANK / CHUNK_K, UP_KSB = ksb(RANK);  // 5, 3
-constexpr int JSTRIPS = HS / STRIP_ROWS;                     // 320
-constexpr int MAX_JS = 7;                                    // ceil(320 / 48)
-constexpr int P_LD = 41 * STRIP_ROWS;                        // 328 down outputs incl. padding
-constexpr int XS_LD = SLICE + 8;                             // bf16; 324 words = 4 mod 32 banks
+// Warps 0..COMPUTE_WARPS-1 own a down strip each (at most ceil(down strips / ROW_GROUPS) per row
+// group) and run phases A and B; the remaining warps only load the up weights. All 16 run phase C.
+// Qwen3.8: 14 compute warps (0..13), loaders 14 and 15. Qwen4: 12 compute warps (0..11), loaders 12..15.
+// Tuning (shapes.def T_HC_*), with the constraints asserted below:
+//   COMPUTE_WARPS >= ceil((RANK / STRIP_ROWS + 1) / ROW_GROUPS): every row group's strips get a warp;
+//   2 * MAX_JS <= COMPUTE_WARPS: the compute warps own phase C strips in the x2 lo-chunk prefetch;
+//   MAX_JS >= ceil(JSTRIPS / 48): a block's column strips js0..js1 = JSTRIPS * b / 48 differ by at most MAX_JS.
+// Qwen3.8: ceil(41 / 3) = 14 <= 14; 2 * 7 = 14 <= 14; ceil(320 / 48) = 7 <= 7.
+// Qwen4:   ceil(33 / 3) = 11 and 2 * 6 = 12, so COMPUTE_WARPS >= 12 (12 chosen, the smallest that holds
+//          both; 14 would also hold, with 2 loader warps as for Qwen3.8; unmeasured);
+//          ceil(256 / 48) = ceil(5.33) = 6 = MAX_JS.
+constexpr int COMPUTE_WARPS = dgx_shape::T_HC_COMPUTE_WARPS, COMPUTE_THREADS = COMPUTE_WARPS * 32;
+constexpr int DOWN_KCH = D / CHUNK_K, DOWN_KSB = D / SCALE_K;  // Qwen3.8: 160, 80. Qwen4: 128, 64
+// KSLICES * ROW_GROUPS must equal the grid of 48 blocks; KSLICES % HC == 0 (a K slice stays inside one
+// stream) and SLICE % CHUNK_K == 0. Qwen3.8: SLICE 640, SLICE_CH 10. Qwen4: SLICE 8192 / 16 = 512, SLICE_CH 8.
+constexpr int KSLICES = dgx_shape::T_HC_KSLICES, SLICE = D / KSLICES, SLICE_CH = SLICE / CHUNK_K;
+constexpr int ROW_GROUPS = dgx_shape::T_HC_ROW_GROUPS;
+constexpr int UP_KCH = RANK / CHUNK_K, UP_KSB = ksb(RANK);  // Qwen3.8: 5, 3. Qwen4: 4, 2
+constexpr int JSTRIPS = HS / STRIP_ROWS;                     // Qwen3.8: 320. Qwen4: 256
+constexpr int MAX_JS = dgx_shape::T_HC_MAX_JS;               // Qwen3.8: ceil(320 / 48) = 7. Qwen4: ceil(256 / 48) = 6
+constexpr int P_LD = (RANK / STRIP_ROWS + 1) * STRIP_ROWS;   // down outputs incl. padding (one inject strip): Qwen3.8 328, Qwen4 264
+constexpr int XS_LD = SLICE + 8;                             // bf16; Qwen3.8 324 words, Qwen4 260 words: both 4 mod 32 banks
+static_assert(KSLICES * ROW_GROUPS == 48, "hc_pre: the blocks are KSLICES K slices x ROW_GROUPS row groups, one per SM");
+static_assert(KSLICES % HC == 0 && D == KSLICES / HC * SLICE * HC, "hc_pre: a K slice must lie inside one stream");
+static_assert(SLICE % CHUNK_K == 0 && SLICE_CH % 2 == 0, "hc_pre: a K slice is whole 64-input chunks and whole 128-input scale blocks");
+static_assert(SLICE % 8 == 0, "hc_pre: the norm slice is copied as 16-byte pieces");
+static_assert(HS / 8 % 32 == 0, "hc_pre: a stream row is a whole number of 16-byte vectors per lane");
+static_assert(COMPUTE_WARPS * ROW_GROUPS >= RANK / STRIP_ROWS + 1, "hc_pre: every down strip needs a compute warp");
+static_assert(2 * MAX_JS <= COMPUTE_WARPS, "hc_pre: compute warps own the phase C strips in the x2 lo prefetch");
+static_assert(COMPUTE_WARPS <= NTHREADS / 32 - 1, "hc_pre: at least one loader warp");
+static_assert(MAX_JS * 48 >= JSTRIPS, "hc_pre: MAX_JS covers the column strips of one block");
+static_assert(2 * MAX_JS <= NTHREADS / 32, "hc_pre: phase C gives each strip two warps");
+static_assert(SLICE_CH <= 32, "hc_pre: one lane per chunk scale of a slice");
+static_assert(UP_KCH >= 1 && UP_KCH <= 5, "hc_pre: the loader's cp.async wait_group switch covers 1 to 5 up chunks");
+static_assert(RANK % CHUNK_K == 0, "hc_pre: the up weight's K is whole chunks");
 
 struct Smem {
     uint4 up[MAX_JS * HC * UP_KCH * 32];
@@ -302,7 +327,7 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
         }
 
         // ---- phase B: reduce over K slices, SiLU / injection -----------------
-        const int nout = down_strips >= 41 ? RANK + HC : RANK;
+        const int nout = down_strips >= RANK / STRIP_ROWS + 1 ? RANK + HC : RANK;  // 41 strips = down + inject
         for (int e = b * COMPUTE_THREADS + threadIdx.x; e < M * nout; e += gridDim.x * COMPUTE_THREADS) {
             const int m = e / nout, r = e % nout;
             float v = 0.f;
@@ -346,7 +371,12 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
 #pragma unroll
     for (int c = 0; c < UP_KCH; ++c) {
         if (warp >= COMPUTE_WARPS) {
-            switch (c) {  // wait until groups 0..c of this thread have landed
+            // The loader issued UP_KCH groups, so after groups 0..c have landed UP_KCH - 1 - c may be
+            // pending, and wait_group needs an immediate. The cases are written for UP_KCH == 5 (4, 3, 2,
+            // 1, then 0), and the selector shifts them for a smaller UP_KCH (static_assert above: 1 to 5):
+            // c + (5 - UP_KCH) is c itself for Qwen3.8 (UP_KCH 5: waits 4, 3, 2, 1, 0) and c + 1 for Qwen4
+            // (UP_KCH 4: waits 3, 2, 1, 0). c is a compile-time constant here (unrolled), so one wait remains.
+            switch (c + (5 - UP_KCH)) {  // wait until groups 0..c of this thread have landed
                 case 0: asm volatile("cp.async.wait_group 4;" ::: "memory"); break;
                 case 1: asm volatile("cp.async.wait_group 3;" ::: "memory"); break;
                 case 2: asm volatile("cp.async.wait_group 2;" ::: "memory"); break;
@@ -443,5 +473,16 @@ HC_PRE_X2(16)
 HC_PRE_X2(32)
 
 // The host passes this as the dynamic shared memory size (HC_PRE_SMEM_BYTES).
-static_assert(sizeof(hc::Smem) == 98304, "update HC_PRE_SMEM_BYTES in crates/kernels/src/dense.rs");
-static_assert(sizeof(hc::Smem) + sizeof(hc::SmemLo) == 99200, "update HC_PRE_X2_SMEM_BYTES in crates/kernels/src/dense.rs");
+// Qwen3.8 (MAX_JS 7, COMPUTE_WARPS 14, SLICE 640, SLICE_CH 10, UP_KCH 5, UP_KSB 3), in bytes:
+//   up 7*4*5*32*16 = 71680, up_scale 28*3*4 = 336, u = max(xs 16*648*2 = 20736, xmix 32*4*56*2 = 14336) = 20736,
+//   down_scale 14*10*4 = 560, mix_half 7*16*8*4 = 3584, norm 640*2 = 1280, rrms 32*4 = 128: sum 98304.
+//   SmemLo: down_scale 560 + up_scale 336 = 896, so Smem + SmemLo = 99200.
+// Qwen4 (MAX_JS 6, COMPUTE_WARPS 12, SLICE 512, SLICE_CH 8, UP_KCH 4, UP_KSB 2), in bytes:
+//   up 6*4*4*32*16 = 49152, up_scale 24*2*4 = 192, u = max(xs 16*520*2 = 16640, xmix 32*4*48*2 = 12288) = 16640,
+//   down_scale 12*8*4 = 384, mix_half 6*16*8*4 = 3072, norm 512*2 = 1024, rrms 32*4 = 128:
+//   49152 + 192 = 49344; + 16640 = 65984; + 384 = 66368; + 3072 = 69440; + 1024 = 70464; + 128 = 70592.
+//   No alignment padding: every field's offset is a multiple of its alignment (up 16, the rest 2 or 4;
+//   49344 and 65984 are multiples of 4), and 70592 = 16 * 4412 is a multiple of the struct's alignment 16.
+//   SmemLo: down_scale 384 + up_scale 192 = 576, so Smem + SmemLo = 71168.
+static_assert(sizeof(hc::Smem) == (DGX_MODEL == DGX_MODEL_QWEN38 ? 98304 : 70592), "update HC_PRE_SMEM_BYTES in crates/kernels/src/dense.rs");
+static_assert(sizeof(hc::Smem) + sizeof(hc::SmemLo) == (DGX_MODEL == DGX_MODEL_QWEN38 ? 99200 : 71168), "update HC_PRE_X2_SMEM_BYTES in crates/kernels/src/dense.rs");

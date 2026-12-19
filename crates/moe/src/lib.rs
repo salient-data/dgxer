@@ -14,13 +14,30 @@ use std::sync::Arc;
 use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Module, Stream, args, sys::CUdeviceptr};
 use dgx_model::CheckpointIndex;
 
-pub const HIDDEN: usize = 2560;
-pub const INTER: usize = 640;
-pub const NUM_EXPERTS: usize = 512;
-pub const TOP_K: usize = 10;
-/// Ranks per row in the plan: 10 routed plus the shared expert (rank 10).
+pub const HIDDEN: usize = dgx_shapes::HIDDEN;
+pub const INTER: usize = dgx_shapes::INTER;
+pub const NUM_EXPERTS: usize = dgx_shapes::NEXP;
+pub const TOP_K: usize = dgx_shapes::TOPK;
+/// Ranks per row in the plan: TOP_K routed plus the shared expert (rank TOP_K).
 pub const RANKS: usize = TOP_K + 1;
-/// Router outputs: 512 experts plus the shared-expert gate.
+// moe.cu: the shared expert is laid out like a routed one, and its slices need whole 128-K tiles.
+const _: () = assert!(dgx_shapes::SHARED_INTER == INTER && HIDDEN % 128 == 0 && INTER % 128 == 0);
+/// Gate-up slices (16 intermediate values each; MOE_A_UNITS in moe.cu) and down slices (32 output rows each;
+/// MOE_B_UNITS). Qwen3.8: 40 and 80.
+pub const A_UNITS: usize = INTER / 16;
+pub const B_UNITS: usize = HIDDEN / 32;
+/// 128 x 128 block scales of one shared-expert matrix (`moe_fp8_block_scales`): Qwen3.8 5 x 20 = 100, Qwen4 4 x 16 = 64.
+pub const SHARED_SCALE_BLOCKS: usize = (INTER / 128) * (HIDDEN / 128);
+/// Row scales of one per-channel FP8 T8 expert (Qwen4 shared or MTP routed): gate rows, up rows, down rows, f32
+/// (moe.cu MOE_RS_STRIDE).
+pub const T8_RS_FLOATS: usize = 2 * INTER + HIDDEN;
+/// K tiles of a gate-up slice (input HIDDEN) and of a down slice (input INTER): 128 K per T4 (NVFP4) tile and
+/// 64 per T8 (FP8) tile (MOE_KT4_GU, MOE_KT4_DN, MOE_KT8_GU, MOE_KT8_DN in moe.cu). Qwen3.8: 20, 5, 40, 10.
+pub(crate) const KT4_GU: usize = HIDDEN / 128;
+pub(crate) const KT4_DN: usize = INTER / 128;
+pub(crate) const KT8_GU: usize = HIDDEN / 64;
+pub(crate) const KT8_DN: usize = INTER / 64;
+/// Router outputs: NUM_EXPERTS experts plus the shared-expert gate.
 pub const ROUTER_OUT: usize = NUM_EXPERTS + 1;
 /// Most rows one `moe_experts` / `moe_experts_t8` launch takes (MOE_MAX_ROWS
 /// in moe.cu). Launches of up to this many rows use these kernels.
@@ -34,25 +51,35 @@ pub const MAX_ROUTE_ROWS: usize = 2048;
 /// `item_expert` value of the shared expert (always item 0).
 pub const SHARED_ITEM: i32 = NUM_EXPERTS as i32;
 
-const MAX_ITEMS: usize = 513;
+const MAX_ITEMS: usize = NUM_EXPERTS + 1;
 const MAX_MEMBERS: usize = MAX_ROUTE_ROWS * RANKS;
-/// Dynamic shared memory of `moe_route` (MOE_ROUTE_SMEM in moe.cu).
-const ROUTE_SMEM: u32 = (11 + 4) * 2592 * 2;
+/// Router outputs per `moe_route` block (MOE_ROUTE_NB in moe.cu).
+// shapes.def T_MOE_ROUTE_NB: ROUTE_NB x 48 blocks >= ROUTER_OUT and ROUTE_NB <= 16.
+// Qwen3.8: ceil(513 / 48) = 11. Qwen4: ceil(257 / 48) = 6.
+const ROUTE_NB: u32 = dgx_shapes::T_MOE_ROUTE_NB as u32;
+const _: () = assert!(ROUTE_NB as usize * 48 >= ROUTER_OUT && ROUTE_NB <= 16, "moe_route: ROUTE_NB covers the router outputs");
+/// BF16 row stride of `moe_route`'s shared-memory rows: HIDDEN plus 64 bytes of padding (MOE_ROUTE_SROW).
+const ROUTE_SROW: u32 = (HIDDEN + 32) as u32;
+/// Dynamic shared memory of `moe_route` (MOE_ROUTE_SMEM in moe.cu): (11 + 4) * 2592 * 2 = 77760 for
+/// Qwen3.8, (6 + 4) * 2080 * 2 = 41600 for Qwen4.
+const ROUTE_SMEM: u32 = (ROUTE_NB + 4) * ROUTE_SROW * 2;
+const _: () = assert!(ROUTE_SMEM == if dgx_shapes::IS_QWEN4 { 41600 } else { 77760 }, "moe_route shared memory mirror");
 
 /// `moe_route`'s dynamic shared memory for `rows` rows: the router rows plus
 /// min(4, rows) staged activation rows.
 fn route_smem(rows: usize) -> u32 {
-    (11 + rows.min(4) as u32) * 2592 * 2
+    (ROUTE_NB + rows.min(4) as u32) * ROUTE_SROW * 2
 }
-const LOGIT_STRIDE: usize = 520;
+/// A logits row: ROUTER_OUT floats rounded up to 8 (MOE_LOGIT_STRIDE in moe.cu; 520 for Qwen3.8).
+const LOGIT_STRIDE: usize = ROUTER_OUT.div_ceil(8) * 8;
 
 /// Packed bytes of one routed expert (gate-up then down); equal to the
 /// checkpoint's NVFP4 weight and block-scale bytes.
-pub const EXPERT_BYTES: usize = EXPERT_GU_BYTES + 80 * 5 * 144 * 16;
-pub const EXPERT_GU_BYTES: usize = 40 * 20 * 144 * 16;
+pub const EXPERT_BYTES: usize = EXPERT_GU_BYTES + B_UNITS * KT4_DN * 144 * 16;
+pub const EXPERT_GU_BYTES: usize = A_UNITS * KT4_GU * 144 * 16;
 /// Packed bytes of the FP8 shared expert (gate-up then down).
-pub const SHARED_BYTES: usize = SHARED_GU_BYTES + 80 * 10 * 129 * 16;
-pub const SHARED_GU_BYTES: usize = 40 * 40 * 129 * 16;
+pub const SHARED_BYTES: usize = SHARED_GU_BYTES + B_UNITS * KT8_DN * 129 * 16;
+pub const SHARED_GU_BYTES: usize = A_UNITS * KT8_GU * 129 * 16;
 
 // MoePlan and MoeSync, as int32 offsets; `layout_matches_device` checks them.
 const PLAN_HDR: usize = 4;
@@ -67,7 +94,7 @@ const PLAN_MEMBER_RANK: usize = PLAN_MEMBER_ROW + MAX_MEMBERS;
 const PLAN_WORDS: usize = PLAN_MEMBER_RANK + MAX_MEMBERS;
 const SYNC_READY: usize = 128;
 const SYNC_SLICE_DONE: usize = SYNC_READY + MAX_ITEMS + 3 + 32 + 64;
-const SYNC_HANDOFF: usize = SYNC_SLICE_DONE + 80;
+const SYNC_HANDOFF: usize = SYNC_SLICE_DONE + B_UNITS;
 /// Top-k hand-off copies (u64 words, 48 copies): ho_id, ho_w [48][32 * 10] and
 /// ho_sw [48][32] for rows 0..31, then the same for rows 32..63.
 const HANDOFF_WORDS: usize = 2 * 48 * (2 * MAX_EXPERT_ROWS * TOP_K + MAX_EXPERT_ROWS);
@@ -81,7 +108,7 @@ const A_SPLIT: usize = 2;
 /// the 32-row one, so neither instance's counters overlap the other's
 /// partials.
 const fn shp_floats(r: usize) -> usize {
-    4 * 40 * r * 32 + r * TOP_K * 40 * A_SPLIT * 32 + 2 * (r * TOP_K) * 40
+    4 * A_UNITS * r * 32 + r * TOP_K * A_UNITS * A_SPLIT * 32 + 2 * (r * TOP_K) * A_UNITS
 }
 const SYNC_WORDS: usize = SYNC_HANDOFF + HANDOFF_WORDS;
 
@@ -95,6 +122,11 @@ pub enum Error {
     Io(String, std::io::Error),
     #[error("tensor {0}: expected {1} bytes, found {2}")]
     Shape(String, usize, u64),
+    #[error("{0}: {1}")]
+    Scale(String, String),
+    /// An invalid setting value (the message names the variable and the value).
+    #[error("{0}")]
+    Setting(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -241,6 +273,9 @@ pub struct MoeLayerRef {
     /// expert and for up_proj) and `...mlp.experts.0.down_proj.input_scale`.
     pub input_scale_gu: f32,
     pub input_scale_dn: f32,
+    /// Option B: [`NUM_EXPERTS`] f32 down-projection scales, one per expert ([`input_scales_dn_e`]); when set,
+    /// the prefill experts run moe_pf_gu_e / moe_pf_dn_e and `input_scale_dn` is unused.
+    pub input_scale_dn_e: Option<CUdeviceptr>,
 }
 
 impl MoeLayer {
@@ -252,14 +287,106 @@ impl MoeLayer {
             shared: self.shared.device_ptr(),
             input_scale_gu: self.input_scale_gu,
             input_scale_dn: self.input_scale_dn,
+            input_scale_dn_e: None,
         }
     }
 }
 
-/// Reads the two activation input scales of `layer` (W4A4 prefill).
-pub fn input_scales(index: &CheckpointIndex, layer: usize) -> Result<(f32, f32)> {
+/// How a checkpoint stores the routed experts' activation scales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputScaleFormat {
+    /// ModelOpt (Qwen3.8 NVFP4): `experts.0.{gate,down}_proj.input_scale`, one value per layer shared by every
+    /// expert, amax / (448 x 6).
+    ModelOpt,
+    /// compressed-tensors (RedHatAI Qwen4 NVFP4): `experts.E.{gate,up,down}_proj.input_global_scale` per expert,
+    /// the reciprocal convention, (448 x 6) / amax.
+    CompressedTensors,
+}
+
+/// The activation-scale format of `layer`'s routed experts: ModelOpt when `experts.0.gate_proj.input_scale`
+/// exists, else compressed-tensors.
+pub fn input_scale_format(index: &CheckpointIndex, layer: usize) -> InputScaleFormat {
     let pre = format!("model.language_model.layers.{layer}.mlp.experts.0.");
-    Ok((read_f32(index, &format!("{pre}gate_proj.input_scale"))?, read_f32(index, &format!("{pre}down_proj.input_scale"))?))
+    if index.get(&format!("{pre}gate_proj.input_scale")).is_some() { InputScaleFormat::ModelOpt } else { InputScaleFormat::CompressedTensors }
+}
+
+/// Every checkpoint tensor [`input_scales`] reads for `layer`, in its format.
+pub fn input_scale_names(index: &CheckpointIndex, layer: usize) -> Vec<String> {
+    let pre = format!("model.language_model.layers.{layer}.mlp.experts.");
+    match input_scale_format(index, layer) {
+        InputScaleFormat::ModelOpt => vec![format!("{pre}0.gate_proj.input_scale"), format!("{pre}0.down_proj.input_scale")],
+        InputScaleFormat::CompressedTensors => (0..NUM_EXPERTS)
+            .flat_map(|e| ["gate", "up", "down"].map(|p| format!("{pre}{e}.{p}_proj.input_global_scale")))
+            .collect(),
+    }
+}
+
+/// compressed-tensors only: every expert's down_proj `input_global_scale` of `layer` (empty for ModelOpt), to
+/// report how far the one per-layer down scale of [`input_scales`] is from each expert's own.
+pub fn down_input_global_scales(index: &CheckpointIndex, layer: usize) -> Result<Vec<f32>> {
+    if input_scale_format(index, layer) == InputScaleFormat::ModelOpt {
+        return Ok(Vec::new());
+    }
+    let pre = format!("model.language_model.layers.{layer}.mlp.experts.");
+    (0..NUM_EXPERTS).map(|e| read_f32(index, &format!("{pre}{e}.down_proj.input_global_scale"))).collect()
+}
+
+/// Reads the two activation input scales of `layer` (W4A4 prefill), in ModelOpt's convention (amax / 2688).
+///
+/// compressed-tensors stores one reciprocal scale per expert and projection. Gate and up must hold one value
+/// for the whole layer (else an error); it becomes 1 / value. Down varies per expert, but the engine takes one
+/// static down scale per layer (it quantises the SwiGLU output with it, without a per-row floor), so the layer
+/// gets the largest per-expert scale, 1 / min(value): no expert's activations clip, and experts with a smaller
+/// range get coarser E4M3 block scales.
+pub fn input_scales(index: &CheckpointIndex, layer: usize) -> Result<(f32, f32)> {
+    let pre = format!("model.language_model.layers.{layer}.mlp.experts.");
+    let (gu, dn) = match input_scale_format(index, layer) {
+        InputScaleFormat::ModelOpt => {
+            (read_f32(index, &format!("{pre}0.gate_proj.input_scale"))?, read_f32(index, &format!("{pre}0.down_proj.input_scale"))?)
+        }
+        InputScaleFormat::CompressedTensors => {
+            let g0 = read_f32(index, &format!("{pre}0.gate_proj.input_global_scale"))?;
+            let mut dn_min = f32::INFINITY;
+            for e in 0..NUM_EXPERTS {
+                for p in ["gate", "up"] {
+                    let name = format!("{pre}{e}.{p}_proj.input_global_scale");
+                    let v = read_f32(index, &name)?;
+                    if v.to_bits() != g0.to_bits() {
+                        return Err(Error::Scale(name, format!("{v}, but expert 0's gate_proj has {g0}: one gate/up scale per layer is required")));
+                    }
+                }
+                dn_min = dn_min.min(read_f32(index, &format!("{pre}{e}.down_proj.input_global_scale"))?);
+            }
+            let (gu, dn) = (1.0 / g0, 1.0 / dn_min);
+            // Convention check: a global scale is 2688 / amax, so above 1 for any amax below 2688; read without the
+            // reciprocal (as ModelOpt's), every value seen here (gate 688, down 4.6 and up) would land above 1.
+            for (what, v) in [("gate/up", gu), ("down", dn)] {
+                if !(v.is_finite() && (1e-6..=1.0).contains(&v)) {
+                    return Err(Error::Scale(format!("layer {layer} {what} input scale"), format!("{v} is outside [1e-6, 1]")));
+                }
+            }
+            (gu, dn)
+        }
+    };
+    Ok((gu, dn))
+}
+
+/// Option B: the down projection's activation scale per expert of `layer`, in ModelOpt's convention
+/// (1 / `input_global_scale`), for the per-expert prefill kernels (moe_pf_gu_e / moe_pf_dn_e). `None` for
+/// ModelOpt checkpoints: they keep the one per-layer scale of [`input_scales`] (Qwen3.8 unchanged, including
+/// FP4-Local, whose down scales also differ per expert). Each value passes the same [1e-6, 1] convention check.
+pub fn input_scales_dn_e(index: &CheckpointIndex, layer: usize) -> Result<Option<Vec<f32>>> {
+    if input_scale_format(index, layer) == InputScaleFormat::ModelOpt {
+        return Ok(None);
+    }
+    let gs = down_input_global_scales(index, layer)?;
+    let v: Vec<f32> = gs.iter().map(|&g| 1.0 / g).collect();
+    for (e, &x) in v.iter().enumerate() {
+        if !(x.is_finite() && (1e-6..=1.0).contains(&x)) {
+            return Err(Error::Scale(format!("layer {layer} expert {e} down input scale"), format!("{x} is outside [1e-6, 1]")));
+        }
+    }
+    Ok(Some(v))
 }
 
 fn read_tensor(index: &CheckpointIndex, name: &str, bytes: usize) -> Result<Vec<u8>> {
@@ -328,7 +455,7 @@ impl MoeLayer {
             let dst = experts.device_ptr() + (e * EXPERT_BYTES) as u64;
             let dst_dn = dst + EXPERT_GU_BYTES as u64;
             let null: CUdeviceptr = 0;
-            let (gu_slices, dn_slices, k_gu, k_dn) = (40i32, 80i32, HIDDEN as i32, INTER as i32);
+            let (gu_slices, dn_slices, k_gu, k_dn) = (A_UNITS as i32, B_UNITS as i32, HIDDEN as i32, INTER as i32);
             unsafe {
                 stream.launch(
                     &k.pack_nvfp4,
@@ -353,9 +480,11 @@ impl MoeLayer {
             h.extend(as_u16(&read_tensor(index, &format!("{pre}shared_expert.{proj}.weight"), n * 2)?));
         }
         sw.copy_from_host(&h)?;
-        let scales = DeviceBuffer::<f32>::alloc(ctx, 3 * 100)?;
+        // One f32 per 128 x 128 block of each of the three weights: INTER / 128 x HIDDEN / 128 (100 for Qwen3.8).
+        const BLOCK_SCALES: usize = (INTER / 128) * (HIDDEN / 128);
+        let scales = DeviceBuffer::<f32>::alloc(ctx, 3 * BLOCK_SCALES)?;
         let w = |i: usize| sw.device_ptr() + (i * n * 2) as u64;
-        let s = |i: usize| scales.device_ptr() + (i * 100 * 4) as u64;
+        let s = |i: usize| scales.device_ptr() + (i * BLOCK_SCALES * 4) as u64;
         let (h32, i32_) = (HIDDEN as i32, INTER as i32);
         unsafe {
             for (i, (rows, cols)) in [(i32_, h32), (i32_, h32), (h32, i32_)].into_iter().enumerate() {
@@ -367,7 +496,7 @@ impl MoeLayer {
             let dst_dn = dst + SHARED_GU_BYTES as u64;
             let null: CUdeviceptr = 0;
             let (w0, s0, w1, s1, w2, s2p) = (w(0), s(0), w(1), s(1), w(2), s(2));
-            let (gu_slices, dn_slices) = (40i32, 80i32);
+            let (gu_slices, dn_slices) = (A_UNITS as i32, B_UNITS as i32);
             stream.launch(&k.pack_fp8, &grid_for(SHARED_GU_BYTES / 16), &mut args![dst, w0, s0, w1, s1, gu_slices, h32])?;
             stream.launch(
                 &k.pack_fp8,
@@ -564,7 +693,33 @@ impl MoeScratch {
         rows: usize,
         pdl: bool,
     ) -> Result<()> {
-        unsafe { self.launch_experts(stream, true, k, we, s2, ws, x, rows, pdl) }
+        unsafe { self.launch_experts(stream, true, k, we, s2, ws, x, rows, pdl, (0, 0)) }
+    }
+
+    /// [`experts_raw`](Self::experts_raw) (`t8` false) or [`experts_raw_t8`](Self::experts_raw_t8) (`t8` true) with
+    /// the per-channel FP8 row scales of a Qwen4 checkpoint: `rs_sh` the shared expert's
+    /// ([`T8_RS_FLOATS`] f32: gate rows, up rows, down rows), `rs_exp` the T8 routed experts' (that many per
+    /// expert, in expert order); 0 for none. Qwen3.8 builds have no row-scale parameter and require both 0.
+    ///
+    /// # Safety
+    /// As for `experts_raw`; nonzero pointers must hold the row scales above.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn experts_raw_rs(
+        &self,
+        stream: &Stream,
+        t8: bool,
+        k: &MoeKernels,
+        we: CUdeviceptr,
+        s2: CUdeviceptr,
+        ws: CUdeviceptr,
+        x: CUdeviceptr,
+        rows: usize,
+        pdl: bool,
+        rs_sh: CUdeviceptr,
+        rs_exp: CUdeviceptr,
+    ) -> Result<()> {
+        assert!(dgx_shapes::IS_QWEN4 || (rs_sh == 0 && rs_exp == 0), "row scales need a Qwen4 build");
+        unsafe { self.launch_experts(stream, t8, k, we, s2, ws, x, rows, pdl, (rs_sh, rs_exp)) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -579,7 +734,7 @@ impl MoeScratch {
         rows: usize,
         pdl: bool,
     ) -> Result<()> {
-        unsafe { self.launch_experts(stream, false, k, we, s2, ws, x, rows, pdl) }
+        unsafe { self.launch_experts(stream, false, k, we, s2, ws, x, rows, pdl, (0, 0)) }
     }
 
     /// Up to 32 rows run `moe_experts` / `moe_experts_t8` (`t8`) on the first
@@ -596,6 +751,7 @@ impl MoeScratch {
         x: CUdeviceptr,
         rows: usize,
         pdl: bool,
+        rs: (CUdeviceptr, CUdeviceptr),
     ) -> Result<()> {
         let max = self.max_expert_rows.min(self.max_route_rows);
         assert!((1..=max).contains(&rows), "{rows} expert rows, scratch takes {max}");
@@ -612,7 +768,15 @@ impl MoeScratch {
         let (hb, pt, out) = (self.hbuf.device_ptr(), self.part.device_ptr(), self.out.device_ptr());
         let (blocks, threads) = if rows == 1 { (k.one_row_blocks, k.one_row_threads) } else { (k.expert_blocks, k.expert_threads) };
         let cfg = LaunchConfig::linear(blocks, threads).with_pdl(pdl);
-        unsafe { stream.launch(f, &cfg, &mut args![x, pp, sp, we, s2, ws, hb, pt, sh, out, rows_i])? };
+        // Qwen4 builds take the two row-scale pointers after `rows` (moe.cu, DGX_RS_ONLY).
+        let (rs_sh, rs_exp) = rs;
+        unsafe {
+            if dgx_shapes::IS_QWEN4 {
+                stream.launch(f, &cfg, &mut args![x, pp, sp, we, s2, ws, hb, pt, sh, out, rows_i, rs_sh, rs_exp])?
+            } else {
+                stream.launch(f, &cfg, &mut args![x, pp, sp, we, s2, ws, hb, pt, sh, out, rows_i])?
+            }
+        };
         Ok(())
     }
 

@@ -46,8 +46,8 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 /// `{tag}.checksum` arrays of the dense NumPy fixture.
 fn dense_checksums() -> HashMap<String, Vec<u64>> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernels/tests/data/dense_ref.bin");
-    let b = std::fs::read(path).unwrap();
+    let path = format!("{}/../kernels/tests/data/{}dense_ref.bin", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
+    let b = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
     assert_eq!(&b[..4], b"DGXF");
     let u32_at = |p: usize| u32::from_le_bytes(b[p..p + 4].try_into().unwrap());
     let mut p = 4;

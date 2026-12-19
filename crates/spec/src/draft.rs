@@ -36,10 +36,17 @@ use dgx_moe::{MoeKernels, MoeScratch};
 use crate::mtp::{DRAFT_BASE, DRAFT_ROWS, DRAFT_VALID, HEAD_BYTES, SLICES, SPECIAL0};
 use crate::sample::{MAX_CAND, SampleRow, SampleSeq};
 
-const H: usize = 2560;
-const XW: usize = 4 * H;
-const QSA_PROJ: usize = 13952;
-const CORE: usize = 6144;
+const H: usize = dgx_shapes::HIDDEN;
+const XW: usize = dgx_shapes::XW;
+/// Columns of a QSA layer's `qsa.in` output (qsa.cu IK_OFF + ID): mirrors `dgx_engine::QSA_PROJ` (13952 for Qwen3.8).
+const QSA_PROJ: usize = dgx_shapes::NQ * 2 * dgx_shapes::HEAD_DIM + 2 * dgx_shapes::NKV * dgx_shapes::HEAD_DIM + 4 * 128 + 128;
+/// Attention output width (NV x GDN_DIM = NQ x HEAD_DIM; 6144 for Qwen3.8), mirrors `dgx_engine::CORE`.
+const CORE: usize = dgx_shapes::GDN_VDIM;
+/// Elements of one KV head set of one token (NKV x HEAD_DIM).
+const KV_ROW: usize = dgx_shapes::NKV * dgx_shapes::HEAD_DIM;
+/// Grid x of `qsa_attend_merge` and grid y of the attend and merge kernels (kv heads).
+const QSA_MERGE_GRID_X: u32 = dgx_kernels::QSA_QROWS as u32;
+const NKV_GRID: u32 = dgx_shapes::NKV as u32;
 const PAGE: usize = 64;
 const EPS: f32 = 1e-6;
 /// Most rows of one step ([`DraftHead::enqueue_rows`]): the catch-up after a round of
@@ -83,7 +90,7 @@ pub fn step_weight_bytes(w: &Weights) -> u64 {
     .iter()
     .map(|n| e(n) + e(&format!("{n}_scales")))
     .sum();
-    dense + 10 * dgx_moe::SHARED_BYTES as u64 + HEAD_BYTES as u64
+    dense + dgx_shapes::TOPK as u64 * dgx_moe::SHARED_BYTES as u64 + HEAD_BYTES as u64
 }
 
 struct Kernels {
@@ -120,6 +127,8 @@ pub struct DraftHead {
     /// then holds T4 tiles (512 x EXPERT_BYTES) and this their f32 [512][3]
     /// global scales (`mtp.L0.moe.scale2`); they run on the W4A16 decode kernel.
     experts_scale2: Option<CUdeviceptr>,
+    /// Per-channel FP8 row scales of the T8 routed experts (`mtp.L0.moe.experts_rowscales`, Qwen4 builds), or 0.
+    experts_rs: CUdeviceptr,
     head: CUdeviceptr,
     gscale: CUdeviceptr,
     max_seqs: usize,
@@ -286,6 +295,8 @@ impl DraftHead {
 
         let experts = get("mtp.L0.moe.experts")?;
         let experts_scale2 = get("mtp.L0.moe.scale2").ok();
+        let experts_rs =
+            if dgx_shapes::IS_QWEN4 { get(&format!("mtp.L0.moe.experts{}", dgx_loader::plan::ROWSCALES_SUFFIX)).unwrap_or(0) } else { 0 };
         let head = get("mtp.draft_head")?;
         let gscale = get("mtp.draft_head_gscale")?;
 
@@ -306,6 +317,7 @@ impl DraftHead {
             w,
             experts,
             experts_scale2,
+            experts_rs,
             head,
             gscale,
             max_seqs,
@@ -314,13 +326,13 @@ impl DraftHead {
             tokens: zeros(ctx, m)?,
             x: zeros(ctx, m * XW)?,
             e_norm: zeros(ctx, m * H)?,
-            h_norm: zeros(ctx, 4 * m * H)?,
+            h_norm: zeros(ctx, dgx_shapes::HC * m * H)?,
             fe: zeros(ctx, m * H)?,
-            fh: zeros(ctx, 4 * m * H)?,
+            fh: zeros(ctx, dgx_shapes::HC * m * H)?,
             block_in: zeros(ctx, m * H)?,
-            inj_attn: zeros(ctx, m * 4)?,
-            inj_mlp: zeros(ctx, m * 4)?,
-            inj_final: zeros(ctx, m * 4)?,
+            inj_attn: zeros(ctx, m * dgx_shapes::HC)?,
+            inj_mlp: zeros(ctx, m * dgx_shapes::HC)?,
+            inj_final: zeros(ctx, m * dgx_shapes::HC)?,
             proj: zeros(ctx, m * QSA_PROJ)?,
             core: zeros(ctx, m * CORE)?,
             hc_p: zeros(ctx, dense::HC_P_FLOATS)?,
@@ -330,7 +342,7 @@ impl DraftHead {
             po_part: zeros(ctx, dense::PROJ_OUT_PARTIAL_FLOATS)?,
             po_ctr: zeros(ctx, dense::PROJ_OUT_COUNTERS)?,
             moe: MoeScratch::new(ctx, m)?,
-            q: zeros(ctx, m * 24 * 256)?,
+            q: zeros(ctx, m * dgx_shapes::NQ * dgx_shapes::HEAD_DIM)?,
             iq: zeros(ctx, m * 4 * 128 * 2)?,
             scores: zeros(ctx, m * score_stride)?,
             score_stride,
@@ -340,7 +352,7 @@ impl DraftHead {
             part: zeros(ctx, m * dgx_kernels::QSA_ATTEND_PART_PER_SEQ)?,
             qsa_pieces: zeros(ctx, 4 * m * 4)?,
             seq_rows: dgx_kernels::QSA_ATTEND_ROWS,
-            kv: zeros(ctx, kv_seqs * kv_pages * 2 * PAGE * 512 * 2)?,
+            kv: zeros(ctx, kv_seqs * kv_pages * 2 * PAGE * KV_ROW * 2)?,
             ck: zeros(ctx, kv_seqs * kv_pages * 16 * 128 * 2)?,
             ring_keys: zeros(ctx, kv_seqs * 16 * 128)?,
             pool: None,
@@ -413,6 +425,16 @@ impl DraftHead {
         self.w.iter().find(|(m, _)| m == n).unwrap_or_else(|| panic!("weight {n} not loaded")).1
     }
 
+    /// The per-channel FP8 row scales of weight `n` (`{n}_rowscales`), or 0; always 0 in Qwen3.8 builds, whose
+    /// kernels take no row-scale parameter (kernels/shapes.cuh DGX_RS_*).
+    fn rs(&self, n: &str) -> CUdeviceptr {
+        if !dgx_shapes::IS_QWEN4 {
+            return 0;
+        }
+        let name = format!("{n}{}", dgx_loader::plan::ROWSCALES_SUFFIX);
+        self.w.iter().find(|(m, _)| *m == name).map_or(0, |x| x.1)
+    }
+
     /// Most rows (and sequences) of one step.
     pub fn max_seqs(&self) -> usize {
         self.max_seqs
@@ -460,7 +482,7 @@ impl DraftHead {
         for (r0, n) in pieces(m) {
             let (xp, ldx, mm) = (self.x.device_ptr() + (r0 * XW * 2) as u64, XW as i32, n as i32);
             let (bp, ldb, eps) = (self.block_in.device_ptr() + (r0 * H * 2) as u64, H as i32, EPS);
-            let inj = inj + (r0 * 4 * 2) as u64;
+            let inj = inj + (r0 * dgx_shapes::HC * 2) as u64;
             unsafe {
                 s.launch(&self.k.hc_pre[dense::variant(n)], &cfg, &mut args![xp, ldx, mm, np, wd, sd, strips, wu, su, bp, ldb, inj, eps, pp, rp, ap, barp])?
             };
@@ -471,11 +493,12 @@ impl DraftHead {
     /// gemv_in over `m` rows of `x` (row stride H) into `out` (row stride `ldo`), in 32-row pieces above 32.
     unsafe fn gemv_in(&self, s: &Stream, m: usize, w: &str, n: usize, x: CUdeviceptr, out: CUdeviceptr, ldo: usize) -> Result<()> {
         let (wp, sp, strips) = (self.w(w), self.w(&format!("{w}_scales")), dense::strips(n) as i32);
+        let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(w));
         let cfg = Self::cfg((dense::GRID, 1, 1), dense::IN_THREADS, 0);
         for (r0, rows) in pieces(m) {
             let (x, out) = (x + (r0 * H * 2) as u64, out + (r0 * ldo * 2) as u64);
             let (ldx, mm, ldo) = (H as i32, rows as i32, ldo as i32);
-            unsafe { s.launch(&self.k.gemv_in[dense::variant(rows)], &cfg, &mut args![wp, sp, strips, x, ldx, mm, out, ldo])? };
+            unsafe { dgx_gpu::launch_plus!(s, &self.k.gemv_in[dense::variant(rows)], &cfg, q4, rs; wp, sp, strips, x, ldx, mm, out, ldo)? };
         }
         Ok(())
     }
@@ -542,8 +565,8 @@ impl DraftHead {
             let (eps, oe, oh) = (EPS, self.e_norm.device_ptr(), self.h_norm.device_ptr());
             s.launch(&self.k.pre_fc, &Self::cfg((mm, 1, 1), 256, 0), &mut args![a.0, a.1, a.2, a.3, a.4, eps, oe, oh])?;
             self.gemv_in(s, m, "mtp.fc_embedding", H, oe, self.fe.device_ptr(), H)?;
-            // fc_hidden runs on 4 rows per token; gemv_in takes 32 rows at a time.
-            self.gemv_in(s, 4 * m, "mtp.fc_hidden", H, oh, self.fh.device_ptr(), H)?;
+            // fc_hidden runs on HC (4) rows per token; gemv_in takes 32 rows at a time.
+            self.gemv_in(s, dgx_shapes::HC * m, "mtp.fc_hidden", H, oh, self.fh.device_ptr(), H)?;
             let (fe, fh, xp) = (self.fe.device_ptr(), self.fh.device_ptr(), self.x.device_ptr());
             s.launch(&self.k.combine_mtp, &Self::cfg((mm, (H / 256) as u32, 1), 256, 0), &mut args![fe, fh, xp])?;
 
@@ -572,27 +595,29 @@ impl DraftHead {
                 let (pieces, npi, z) = (self.qsa_pieces.device_ptr(), np as i32, np as u32 * nsq);
                 let attend = if np == 4 { &self.k.qsa_attend_p4 } else { &self.k.qsa_attend_p2 };
                 s.launch(&self.k.qsa_pieces, &Self::cfg((1, 1, 1), 32, 0), &mut args![seqs, ns, npi, pieces])?;
-                s.launch(attend, &Self::cfg((24, 2, z), 256, dgx_kernels::QSA_ATTEND_KV16_SMEM), &mut args![qo, proj, stride, pieces, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
-                s.launch(&self.k.qsa_merge, &Self::cfg((108, 2, z), 256, 0), &mut args![partp, proj, stride, pieces, vs, core])?;
+                s.launch(attend, &Self::cfg((24, NKV_GRID, z), 256, dgx_kernels::QSA_ATTEND_KV16_SMEM), &mut args![qo, proj, stride, pieces, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
+                s.launch(&self.k.qsa_merge, &Self::cfg((QSA_MERGE_GRID_X, NKV_GRID, z), 256, 0), &mut args![partp, proj, stride, pieces, vs, core])?;
             } else {
-                s.launch(&self.k.qsa_attend, &Self::cfg((24, 2, nsq), 256, dgx_kernels::QSA_ATTEND_KV16_SMEM), &mut args![qo, proj, stride, seqs, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
-                s.launch(&self.k.qsa_merge, &Self::cfg((108, 2, nsq), 256, 0), &mut args![partp, proj, stride, seqs, vs, core])?;
+                s.launch(&self.k.qsa_attend, &Self::cfg((24, NKV_GRID, nsq), 256, dgx_kernels::QSA_ATTEND_KV16_SMEM), &mut args![qo, proj, stride, seqs, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
+                s.launch(&self.k.qsa_merge, &Self::cfg((QSA_MERGE_GRID_X, NKV_GRID, nsq), 256, 0), &mut args![partp, proj, stride, seqs, vs, core])?;
             }
             let (wp, sp) = (self.w("mtp.L0.qsa.out"), self.w("mtp.L0.qsa.out_scales"));
-            let (ldc, ldbig, ldi, pp, ctr) = (CORE as i32, XW as i32, 4i32, self.po_part.device_ptr(), self.po_ctr.device_ptr());
+            let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs("mtp.L0.qsa.out"));
+            let (ldc, ldbig, ldi, pp, ctr) = (CORE as i32, XW as i32, dgx_shapes::HC as i32, self.po_part.device_ptr(), self.po_ctr.device_ptr());
             for (r0, n) in pieces(m) {
-                let (core, big, ip, ni) = (core + (r0 * CORE * 2) as u64, xp + (r0 * XW * 2) as u64, self.inj_attn.device_ptr() + (r0 * 4 * 2) as u64, n as i32);
-                s.launch(&self.k.proj_out[dense::variant(n)], &Self::cfg((dense::GRID, 1, 1), dense::PROJ_OUT_THREADS, 0), &mut args![wp, sp, core, ldc, ni, big, ldbig, ip, ldi, pp, ctr])?;
+                let (core, big, ip, ni) = (core + (r0 * CORE * 2) as u64, xp + (r0 * XW * 2) as u64, self.inj_attn.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64, n as i32);
+                let cfg = Self::cfg((dense::PROJ_OUT_GRID, 1, 1), dense::PROJ_OUT_THREADS, 0);
+                dgx_gpu::launch_plus!(s, &self.k.proj_out[dense::variant(n)], &cfg, q4, rs; wp, sp, core, ldc, ni, big, ldbig, ip, ldi, pp, ctr)?;
             }
 
             // MoE block (FP8 routed experts, or NVFP4 with experts_scale2).
             self.hc(s, m, "mtp.L0.hc_mlp", dense::HC_DOWN_STRIPS as i32, self.inj_mlp.device_ptr())?;
             let x_in = self.block_in.device_ptr();
             self.moe.route_raw(s, &self.k.moe, self.w("mtp.L0.moe.router"), x_in, m, true)?;
-            match self.experts_scale2 {
-                Some(s2) => self.moe.experts_raw(s, &self.k.moe, self.experts, s2, self.w("mtp.L0.moe.shared"), x_in, m, true)?,
-                None => self.moe.experts_raw_t8(s, &self.k.moe, self.experts, 0, self.w("mtp.L0.moe.shared"), x_in, m, true)?,
-            }
+            // NVFP4 experts (W4A16 kernel) or T8; row scales for a per-channel FP8 shared expert or T8 experts (Qwen4).
+            let (t8, s2) = (self.experts_scale2.is_none(), self.experts_scale2.unwrap_or(0));
+            let (rs_sh, rs_exp) = (self.rs("mtp.L0.moe.shared"), if t8 { self.experts_rs } else { 0 });
+            self.moe.experts_raw_rs(s, t8, &self.k.moe, self.experts, s2, self.w("mtp.L0.moe.shared"), x_in, m, true, rs_sh, rs_exp)?;
             let (yp, ip2) = (self.moe.out.device_ptr(), self.inj_mlp.device_ptr());
             s.launch(&self.k.fwd_combine, &Self::cfg((mm, (H / 256) as u32, 1), 256, 0), &mut args![xp, ldbig, yp, ip2, ldi])?;
 

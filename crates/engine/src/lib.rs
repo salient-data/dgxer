@@ -35,11 +35,12 @@ mod prefill;
 pub use prefill::{PfTopk, pf_topk_check_totals, pf_topk_choice};
 mod staging;
 pub mod rope;
+pub mod weight_names;
 pub mod round_forward;
 
 use std::sync::Arc;
 
-use dgx_gpu::{CondKind, Context, DeviceBuffer, Function, GraphExec, HostBuffer, LaunchConfig, Module, Stream, WaitCond, args, sys::CUdeviceptr};
+use dgx_gpu::{CondKind, Context, DeviceBuffer, Event, Function, GraphExec, HostBuffer, LaunchConfig, Module, Stream, WaitCond, args, sys::CUdeviceptr};
 use dgx_kernels::{dense, names};
 use dgx_loader::Weights;
 use dgx_model::{TextConfig, config::LayerType};
@@ -47,13 +48,42 @@ use dgx_moe::{MoeKernels, MoeScratch};
 
 pub use ple_rows::PleRows;
 
-pub const HID: usize = 2560;
-pub const XW: usize = 4 * HID;
-pub const GDN_PROJ: usize = 16480;
-pub const QSA_PROJ: usize = 13952;
-pub const CORE: usize = 6144;
-/// Shared-memory token stride of `ple_kv_nvfp4` (ple::NV_STRIDE in kernels/ple.cu).
+pub const HID: usize = dgx_shapes::HIDDEN;
+pub const XW: usize = dgx_shapes::XW;
+/// Columns of a GDN layer's `gdn.in` output: q, k, v (GDN_QKV), z (GDN_VDIM), then a and b (NV each).
+/// Qwen3.8: 10240 + 6144 + 96 = 16480.
+pub const GDN_PROJ: usize = dgx_shapes::GDN_QKV + dgx_shapes::GDN_VDIM + 2 * dgx_shapes::NV;
+/// Columns of a QSA layer's `qsa.in` output (qsa.cu IK_OFF + ID): q and its output gate (NQ x 2 x HEAD_DIM), k and v
+/// (NKV x HEAD_DIM each), the indexer's 4 query heads and one key, 128 wide each. Qwen3.8: 13952.
+pub const QSA_PROJ: usize = dgx_shapes::NQ * 2 * dgx_shapes::HEAD_DIM + 2 * dgx_shapes::NKV * dgx_shapes::HEAD_DIM + 4 * 128 + 128;
+/// Width of the attention output fed to `gemv_proj_out` (GDN: NV x GDN_DIM; QSA: NQ x HEAD_DIM; equal, as
+/// gemv.cu asserts). Qwen3.8: 6144.
+pub const CORE: usize = dgx_shapes::GDN_VDIM;
+const _: () = assert!(dgx_shapes::NQ * dgx_shapes::HEAD_DIM == CORE);
+/// Elements of one KV head set of one token (NKV x HEAD_DIM; 512 for both models); a KV page holds K and V of
+/// PAGE tokens of it.
+const KV_ROW: usize = dgx_shapes::NKV * dgx_shapes::HEAD_DIM;
+/// Shared-memory row stride of the FP8 `ple_kv`'s e8 tokens (ple::E8_STRIDE = H + 64 in kernels/ple.cu; 2624 for
+/// Qwen3.8). The Qwen4 BF16 `ple_kv` stages nothing in shared memory (32 tokens of 4096 bytes would exceed the
+/// 101,376-byte per-block limit, inferred from prefill.cu's largest smem and not queried; ple.cu kv_body), so 0.
+const PLE_E8_STRIDE: usize = if dgx_shapes::PLE_BF16 { 0 } else { HID + 64 };
+/// Shared-memory token stride of `ple_kv_nvfp4` (ple::NV_STRIDE in kernels/ple.cu; Qwen3.8 only, never used at Qwen4).
 const PLE_NV_STRIDE: usize = 1552;
+/// Bytes of one e8 token in the PLE gather buffer: NGRAM_HEADS rows of PLE_ROW_BYTES (ple::TOKEN_BYTES in kernels/ple.cu).
+/// Qwen3.8: 16 x 160 = 2560 (FP8); Qwen4: 16 x 256 = 4096 (BF16). The NVFP4 tokens are smaller (1536) and use the same buffer.
+const PLE_TOKEN_BYTES: usize = dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_ROW_BYTES;
+const _: () = assert!(PLE_TOKEN_BYTES == if dgx_shapes::IS_QWEN4 { 4096 } else { 2560 }, "PLE token bytes");
+/// Threads of `ple_gather`, one uint4 each: NGRAM_HEADS x (PLE_ROW_BYTES / 16) = 160 (Qwen3.8), 256 (Qwen4).
+pub(crate) const PLE_GATHER_THREADS: u32 = (dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_ROW_BYTES / 16) as u32;
+const _: () = assert!(PLE_GATHER_THREADS == if dgx_shapes::IS_QWEN4 { 256 } else { 160 }, "ple_gather threads");
+/// Bytes of one e8 token of FP8 rows at Qwen4 (`ple_gather_f8`): NGRAM_HEADS rows of PLE_HEAD (128) bytes = 2048
+/// (ple::TOKEN_BYTES_F8). The e8 buffer is sized for the larger BF16 token ([`PLE_TOKEN_BYTES`]) and holds either.
+const PLE_TOKEN_BYTES_F8: usize = dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_HEAD;
+/// Threads of `ple_gather_f8` (Qwen4 only), one uint4 each: NGRAM_HEADS x PLE_HEAD / 16 = 128.
+pub(crate) const PLE_F8_GATHER_THREADS: u32 = (dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_HEAD / 16) as u32;
+const _: () = assert!(PLE_TOKEN_BYTES_F8 <= PLE_TOKEN_BYTES, "the FP8 token fits the e8 buffer");
+/// Threads of `ple_gather_nvfp4` (Qwen3.8 only): 16 rows x 96 bytes / 16.
+pub(crate) const PLE_NV_GATHER_THREADS: u32 = 96;
 pub const VOCAB: usize = 248320;
 /// Blocks a QSA row selects (the indexer's top-k).
 pub const QSA_TOPK: usize = 512;
@@ -61,11 +91,20 @@ pub const LM_TOPK: usize = dense::LM_TOPK;
 /// Most rows in one forward over all its sequences. Each sequence keeps at most 32
 /// (`Options::seq_rows`); dense ops above `Options::dense_piece` rows run in pieces.
 pub const FWD_MAX_ROWS: usize = 64;
-const GDN_STATE: usize = 48 * 128 * 128;
-const GDN_CONV: usize = 3 * 10240;
-const GDN_PEND: usize = 32 * 10336;
+/// One lane's GDN state: NV value heads x GDN_DIM x GDN_DIM BF16 (48 x 128 x 128).
+const GDN_STATE: usize = dgx_shapes::NV * dgx_shapes::GDN_DIM * dgx_shapes::GDN_DIM;
+/// Conv history: 3 columns of GDN_QKV channels.
+const GDN_CONV: usize = 3 * dgx_shapes::GDN_QKV;
+/// Pending rows: 32 rows of GDN_QKV + 2 NV (gdn.cu PEND_W: x, a, b; 10336).
+const GDN_PEND: usize = 32 * (dgx_shapes::GDN_QKV + 2 * dgx_shapes::NV);
 const PAGE: usize = 64;
 const EPS: f32 = 1e-6;
+/// Grid x of `gdn_step` and `gdn_chunk_fwd`: one block per value head (gdn.cu: NV).
+const GDN_GRID_X: u32 = dgx_shapes::NV as u32;
+/// Grid x of `qsa_attend_merge*`: one block per query row of a kv head (qsa.cu QROWS = ATT_ROWS x GROUP).
+const QSA_MERGE_GRID_X: u32 = dgx_kernels::QSA_QROWS as u32;
+/// Grid y of the `qsa_attend*` and merge kernels: one per kv head.
+const NKV_GRID: u32 = dgx_shapes::NKV as u32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -120,11 +159,15 @@ pub struct Options {
     /// pieces of this many rows. Splitting is exact: the dense kernels sum in an order that does
     /// not depend on the row count. Tests set it lower to exercise the split at 32 rows or fewer.
     pub dense_piece: usize,
+    /// The tokenizer's id limit (max id + 1), at most [`VOCAB`]. The lm_head stores -inf in logit columns at or above
+    /// it, so a padded id is never sampled, listed or counted in the log-sum-exp. `VOCAB`: no padding (the default
+    /// for tests and tools; the server sets it from the tokenizer at startup).
+    pub real_vocab: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { max_ctx: 16384, max_rows: 8, kv_fp8: true, ix_fp8: false, pdl: true, graphs: true, debug_gdn_round_rows: false, debug_qsa_row_launches: false, lanes: 1, kv_pages: None, snapshots: 0, seq_rows: dgx_kernels::QSA_ATTEND_ROWS, dense_piece: dense::MAX_ROWS }
+        Self { max_ctx: 16384, max_rows: 8, kv_fp8: true, ix_fp8: false, pdl: true, graphs: true, debug_gdn_round_rows: false, debug_qsa_row_launches: false, lanes: 1, kv_pages: None, snapshots: 0, seq_rows: dgx_kernels::QSA_ATTEND_ROWS, dense_piece: dense::MAX_ROWS, real_vocab: VOCAB }
     }
 }
 
@@ -176,14 +219,21 @@ struct Kernels {
     qsa_merge: Function,
     qsa_rows: Function,
     ple_gather: Function,
-    /// NVFP4 PLE tables (FP4-Local): `ple_gather_nvfp4`, `ple_kv_nvfp4`.
-    ple_gather_nv: Function,
-    ple_kv_nv: Function,
+    /// NVFP4 PLE tables (FP4-Local): `ple_gather_nvfp4`, `ple_kv_nvfp4`. Compiled only into the Qwen3.8 kernels,
+    /// so None in a Qwen4 build.
+    ple_gather_nv: Option<Function>,
+    ple_kv_nv: Option<Function>,
+    /// FP8 E4M3 PLE rows in a Qwen4 build (the NVIDIA checkpoint): `ple_gather_f8`, `ple_kv_f8`. Compiled only
+    /// into the Qwen4 kernels, so None in a Qwen3.8 build (its plain kernels already read FP8 rows). Chosen per
+    /// checkpoint from the table's format ([`ple_rows::PleRows::fp8_at_qwen4`]).
+    ple_gather_f8: Option<Function>,
+    ple_kv_f8: Option<Function>,
     ple_round_done: Function,
     ple_kv: Function,
     ple_gate: Function,
     ple_conv: Function,
     ple_commit: Function,
+    nonfinite_scan: Function,
     moe: MoeKernels,
     score_smem: u32,
     attend_smem: u32,
@@ -233,9 +283,23 @@ impl Kernels {
         let qsa_attend_gs = f(if o.kv_fp8 { names::QSA_ATTEND_KV8_GS } else { names::QSA_ATTEND_KV16_GS })?;
         qsa_attend_gs.set_max_dynamic_shared_mem(attend_smem)?;
         let ple_kv = f(names::PLE_KV)?;
-        ple_kv.set_max_dynamic_shared_mem((o.max_rows.min(dense::MAX_ROWS).div_ceil(8) * 8 * 2624) as u32)?;
-        let ple_kv_nv = f(names::PLE_KV_NVFP4)?;
-        ple_kv_nv.set_max_dynamic_shared_mem((o.max_rows.min(dense::MAX_ROWS).div_ceil(8) * 8 * PLE_NV_STRIDE) as u32)?;
+        if PLE_E8_STRIDE > 0 {
+            // (Qwen4's BF16 ple_kv uses no dynamic shared memory, so its attribute is left alone.)
+            ple_kv.set_max_dynamic_shared_mem((o.max_rows.min(dense::MAX_ROWS).div_ceil(8) * 8 * PLE_E8_STRIDE) as u32)?;
+        }
+        let (ple_gather_nv, ple_kv_nv) = if dgx_shapes::PLE_BF16 {
+            (None, None) // no NVFP4 PLE kernels in the Qwen4 module
+        } else {
+            let kv_nv = f(names::PLE_KV_NVFP4)?;
+            kv_nv.set_max_dynamic_shared_mem((o.max_rows.min(dense::MAX_ROWS).div_ceil(8) * 8 * PLE_NV_STRIDE) as u32)?;
+            (Some(f(names::PLE_GATHER_NVFP4)?), Some(kv_nv))
+        };
+        let (ple_gather_f8, ple_kv_f8) = if dgx_shapes::IS_QWEN4 {
+            // (ple_kv_f8 reads its tokens from global memory like the BF16 ple_kv: no dynamic shared memory.)
+            (Some(f(names::PLE_GATHER_F8)?), Some(f(names::PLE_KV_F8)?))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             embed: f(names::FWD_EMBED)?,
             combine: f(names::FWD_COMBINE)?,
@@ -261,13 +325,16 @@ impl Kernels {
             qsa_merge: f(names::QSA_ATTEND_MERGE)?,
             qsa_rows: f(names::FWD_QSA_ROWS)?,
             ple_gather: f(names::PLE_GATHER)?,
-            ple_gather_nv: f(names::PLE_GATHER_NVFP4)?,
+            ple_gather_nv,
             ple_kv_nv,
+            ple_gather_f8,
+            ple_kv_f8,
             ple_round_done: f(names::PLE_ROUND_DONE)?,
             ple_kv,
             ple_gate: f(names::PLE_GATE)?,
             ple_conv: f(names::PLE_CONV)?,
             ple_commit: f(names::PLE_COMMIT)?,
+            nonfinite_scan: f(names::NONFINITE_SCAN)?,
             moe: MoeKernels::load(m)?,
             score_smem,
             attend_smem,
@@ -282,6 +349,14 @@ fn zeros<T: Copy>(ctx: &Arc<Context>, n: usize) -> Result<DeviceBuffer<T>> {
 }
 
 /// Activations and scratch, sized for `max_rows`.
+/// One lane's asynchronous insert check: its region lists and flag word in mapped host memory, which the
+/// scan kernels read and write, and the event recorded after its scans.
+struct NfLane {
+    regions: HostBuffer<u32>,
+    flag: HostBuffer<u32>,
+    done: Event,
+}
+
 struct Buffers {
     x: DeviceBuffer<u16>,
     block_in: DeviceBuffer<u16>,
@@ -354,6 +429,13 @@ struct State {
     snap_ring: DeviceBuffer<u16>,
     snap_hist: DeviceBuffer<u16>,
     snapshots: usize,
+    /// [`Engine::cached_state_finite`]'s region list (page or snapshot-slot indices) and its flag word.
+    nf_regions: DeviceBuffer<u32>,
+    nf_flag: DeviceBuffer<u32>,
+    /// The asynchronous insert checks' slots, two per lane ([`Engine::cached_state_check_start`]).
+    nf_lane: Vec<NfLane>,
+    /// [`Engine::sync_bounded`]'s event.
+    sync_ev: Event,
     /// The MTP layer's attention state (when the checkpoint has one), BF16 KV and
     /// indexer keys indexed by the same physical pages as the target's, so the
     /// prefix cache shares them with the target's: kv [pages][2][64][512],
@@ -460,6 +542,13 @@ pub struct Engine {
     /// Per layer, the routed experts' activation input_scale (gate/up, down);
     /// the prefill MoE (W4A4) needs them. Set by [`set_moe_input_scales`](Self::set_moe_input_scales).
     moe_input_scales: Vec<(f32, f32)>,
+    /// Option B, per layer: the down projection's activation scale per expert on the device
+    /// (`dgx_moe::input_scales_dn_e`), or None to use the per-layer scale. Set by
+    /// [`set_moe_dn_scales_e`](Self::set_moe_dn_scales_e); empty means None for every layer.
+    moe_dn_e: Vec<Option<DeviceBuffer<f32>>>,
+    /// With [`record_weight_names`](Self::record_weight_names): every name `w()` and `rs()`
+    /// looked up since (rs() names carry the `_rowscales` suffix).
+    names_seen: Option<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// The lane `step`, `reset` and the prefill run on (0 unless the scheduler
     /// sets it). The speculative round keeps 0 and addresses lanes through its
     /// descriptors.
@@ -513,9 +602,9 @@ impl Engine {
         let b = Buffers {
             x: zeros(&ctx, r * XW)?,
             block_in: zeros(&ctx, r * HID)?,
-            inj_attn: zeros(&ctx, r * 4)?,
-            inj_mlp: zeros(&ctx, r * 4)?,
-            inj_final: zeros(&ctx, r * 4)?,
+            inj_attn: zeros(&ctx, r * dgx_shapes::HC)?,
+            inj_mlp: zeros(&ctx, r * dgx_shapes::HC)?,
+            inj_final: zeros(&ctx, r * dgx_shapes::HC)?,
             proj: zeros(&ctx, r * GDN_PROJ)?,
             core: zeros(&ctx, r * CORE)?,
             hc_p: zeros(&ctx, dense::HC_P_FLOATS)?,
@@ -532,7 +621,7 @@ impl Engine {
             top_logit: zeros(&ctx, r * LM_TOPK)?,
             top_idx: zeros(&ctx, r * LM_TOPK)?,
             lse: zeros(&ctx, r)?,
-            q: zeros(&ctx, r * 24 * 256)?,
+            q: zeros(&ctx, r * dgx_shapes::NQ * dgx_shapes::HEAD_DIM)?,
             iq: zeros(&ctx, r * 4 * 128 * ix_elem)?,
             scores: zeros(&ctx, r * score_stride)?,
             score_stride,
@@ -543,7 +632,8 @@ impl Engine {
             part: zeros(&ctx, lanes * dgx_kernels::qsa_pieces(opts.seq_rows) * dgx_kernels::QSA_ATTEND_PART_PER_SEQ)?,
             qsa_rows: zeros(&ctx, r * 4)?,
             qsa_pieces: zeros(&ctx, 4 * lanes * 4)?,
-            e8: zeros(&ctx, r * 16 * 160)?,
+            // e8: r tokens of NGRAM_HEADS x PLE_ROW_BYTES (2560 B for Qwen3.8, 4096 B for Qwen4)
+            e8: zeros(&ctx, r * PLE_TOKEN_BYTES)?,
             key: zeros(&ctx, r * XW)?,
             value: zeros(&ctx, r * HID)?,
             gated: zeros(&ctx, r * XW)?,
@@ -556,7 +646,7 @@ impl Engine {
             gdn_state: zeros(&ctx, ng * lanes * GDN_STATE)?,
             gdn_conv: zeros(&ctx, ng * lanes * GDN_CONV)?,
             gdn_pend: zeros(&ctx, ng * lanes * GDN_PEND)?,
-            kv: zeros(&ctx, nq * pages * 2 * PAGE * 512 * kv_elem)?,
+            kv: zeros(&ctx, nq * pages * 2 * PAGE * KV_ROW * kv_elem)?,
             ck: zeros(&ctx, nq * pages * 16 * 128 * ix_elem)?,
             ring: zeros(&ctx, nq * lanes * RING)?,
             table: {
@@ -575,8 +665,19 @@ impl Engine {
             snap_ring: zeros(&ctx, (n_snap * nq * RING).max(1))?,
             snap_hist: zeros(&ctx, (n_snap * HIST).max(1))?,
             snapshots: n_snap,
+            // Every region list of one check, end to end: pages per paged buffer, plus one snapshot's slots.
+            nf_regions: zeros(&ctx, (2 * nq + 2) * pages + 2 * ng + nq + 1)?,
+            nf_flag: zeros(&ctx, 1)?,
+            // Two check slots per lane (a finished turn, a prompt end); each covers at most one lane's page row
+            // (pages_per_lane) and one snapshot.
+            sync_ev: Event::new(&ctx)?,
+            nf_lane: (0..2 * lanes)
+                .map(|_| -> Result<NfLane> {
+                    Ok(NfLane { regions: HostBuffer::alloc_zeroed(&ctx, (2 * nq + 2) * pages_per_lane + 2 * ng + nq + 1)?, flag: HostBuffer::alloc_zeroed(&ctx, 1)?, done: Event::new(&ctx)? })
+                })
+                .collect::<Result<Vec<_>>>()?,
             mtp,
-            mtp_kv: zeros(&ctx, if mtp { pages * 2 * PAGE * 512 } else { 1 })?,
+            mtp_kv: zeros(&ctx, if mtp { pages * 2 * PAGE * KV_ROW } else { 1 })?,
             mtp_ck: zeros(&ctx, if mtp { pages * 16 * 128 } else { 1 })?,
             mtp_ring: zeros(&ctx, if mtp { lanes * RING } else { 1 })?,
             snap_mtp_ring: zeros(&ctx, if mtp { (n_snap * RING).max(1) } else { 1 })?,
@@ -622,6 +723,8 @@ impl Engine {
             staging,
             pass: None,
             moe_input_scales: Vec::new(),
+            moe_dn_e: Vec::new(),
+            names_seen: None,
             lane: 0,
         })
     }
@@ -675,7 +778,7 @@ impl Engine {
         let row = &table[lane * self.st.pages_per_lane..][..n_pages];
         let (kv_elem, ix_elem, pages) = (if self.opts.kv_fp8 { 1 } else { 2 }, if self.opts.ix_fp8 { 1 } else { 2 }, self.st.pages);
         let (kv, ck) = (self.st.kv.to_vec()?, self.st.ck.to_vec()?);
-        let (kvp, ckp) = (2 * PAGE * 512 * kv_elem, 16 * 128 * ix_elem);
+        let (kvp, ckp) = (2 * PAGE * KV_ROW * kv_elem, 16 * 128 * ix_elem);
         for qi in 0..kv.len() / (pages * kvp) {
             for &p in row {
                 eat(&kv[(qi * pages + p as usize) * kvp..][..kvp]);
@@ -702,7 +805,7 @@ impl Engine {
         eat(&self.st.mtp_ring.to_vec()?[lane * RING..][..RING]);
         let table = self.st.table.to_vec()?;
         let (kv, ck) = (self.st.mtp_kv.to_vec()?, self.st.mtp_ck.to_vec()?);
-        let (kvp, ckp) = (2 * PAGE * 512, 16 * 128);
+        let (kvp, ckp) = (2 * PAGE * KV_ROW, 16 * 128);
         for &p in &table[lane * self.st.pages_per_lane..][..n_pages] {
             eat(&kv[p as usize * kvp..][..kvp]);
             eat(&ck[p as usize * ckp..][..ckp]);
@@ -764,7 +867,7 @@ impl Engine {
         let ix_elem = if self.opts.ix_fp8 { 1 } else { 2 };
         let pages = self.st.pages;
         (
-            self.st.kv.device_ptr() + (qi * pages * 2 * PAGE * 512 * kv_elem) as u64,
+            self.st.kv.device_ptr() + (qi * pages * 2 * PAGE * KV_ROW * kv_elem) as u64,
             self.st.ck.device_ptr() + (qi * pages * 16 * 128 * ix_elem) as u64,
             self.st.ring.device_ptr() + ((qi * self.st.lanes + lane) * RING * 2) as u64,
             self.st.table.device_ptr() + (lane * self.st.pages_per_lane * 4) as u64,
@@ -858,7 +961,7 @@ impl Engine {
         self.staging.upload(&self.stream, self.host.fold_seq.device_ptr(), &[0i32, 0, lane as i32, replay as i32])?;
         let (pp, stride, sp, flags) = (self.b.proj.device_ptr(), GDN_PROJ as i32, self.host.fold_seq.device_ptr(), 0i32);
         let op = self.b.core.device_ptr();
-        let cfg = self.cfg((48, 1, 1), 256, dgx_kernels::GDN_STEP_SMEM);
+        let cfg = self.cfg((GDN_GRID_X, 1, 1), 256, dgx_kernels::GDN_STEP_SMEM);
         for l in 0..self.gdn_index.len() {
             let Some(g) = self.gdn_index[l] else { continue };
             let p = format!("L{l}.gdn");
@@ -879,7 +982,7 @@ impl Engine {
         assert!(src < self.st.pages && dst < self.st.pages && src != dst);
         let kv_elem = if self.opts.kv_fp8 { 1 } else { 2 };
         let ix_elem = if self.opts.ix_fp8 { 1 } else { 2 };
-        let (kv_page, ck_page) = (2 * PAGE * 512 * kv_elem, 16 * 128 * ix_elem);
+        let (kv_page, ck_page) = (2 * PAGE * KV_ROW * kv_elem, 16 * 128 * ix_elem);
         let n_qsa = self.qsa_index.iter().flatten().count();
         // (base, bytes per page) of every paged buffer, per layer.
         let mut parts: Vec<(u64, usize)> = Vec::new();
@@ -889,7 +992,7 @@ impl Engine {
             parts.push((ck, ck_page));
         }
         if self.st.mtp {
-            parts.push((self.st.mtp_kv.device_ptr(), 2 * PAGE * 512 * 2));
+            parts.push((self.st.mtp_kv.device_ptr(), 2 * PAGE * KV_ROW * 2));
             parts.push((self.st.mtp_ck.device_ptr(), 16 * 128 * 2));
         }
         let s = self.stream.raw();
@@ -898,6 +1001,215 @@ impl Engine {
             if rc != CUDA_SUCCESS {
                 return Err(Error::Other(format!("KV page copy: {rc:?}")));
             }
+        }
+        Ok(())
+    }
+
+    /// The prefix cache's insert check (non-finite containment): whether every element of KV pages `pages`
+    /// (each QSA layer's keys/values and compressed keys, and the MTP layer's) and of snapshot `snap` (GDN state and
+    /// conv, the QSA rings, the MTP ring) is finite. Runs after the work already on the stream and waits for it. A
+    /// page is scanned whole, so a stale non-finite value past the written rows of a partial last page also counts
+    /// (the cache then skips that turn: safe, at worst a missed restore). The PLE history (token-derived) is not scanned.
+    pub fn cached_state_finite(&mut self, pages: &[u32], snap: Option<usize>) -> Result<bool> {
+        let scans = self.nf_scans(pages, snap);
+        // One upload of every list, end to end (synchronous; the previous check's scans finished before it returned).
+        let all: Vec<u32> = scans.iter().flat_map(|s| s.3.iter().copied()).collect();
+        if all.is_empty() {
+            return Ok(true);
+        }
+        self.st.nf_flag.memset_u8(0)?;
+        self.st.nf_regions.copy_from_host(&all)?;
+        self.nf_launch(&scans, self.st.nf_regions.device_ptr(), self.st.nf_flag.device_ptr())?;
+        self.stream.synchronize()?;
+        Ok(self.st.nf_flag.to_vec()?[0] == 0)
+    }
+
+    /// [`cached_state_finite`](Self::cached_state_finite) without waiting (the worker's insert check): enqueues
+    /// the scans of `pages` and snapshot `snap` on the stream after the work already there (the lane's last round, its
+    /// fold and snapshot copy), with check slot `slot`'s own region list and flag word in mapped host memory, then
+    /// records the slot's event. [`cached_state_check_poll`](Self::cached_state_check_poll) reads the answer once the
+    /// event has completed. There are two slots per lane ([`check_slots`](Self::check_slots)): the worker uses slot `lane`
+    /// for a finished turn and slot `lanes + lane` for a prompt end. One check per slot at a time: false (nothing
+    /// enqueued) if the slot's previous check is still running. `pages` must fit one lane's page row (at most
+    /// `pages_per_lane` pages).
+    pub fn cached_state_check_start(&mut self, slot: usize, pages: &[u32], snap: Option<usize>) -> Result<bool> {
+        assert!(slot < self.st.nf_lane.len());
+        let scans = self.nf_scans(pages, snap);
+        let n: usize = scans.iter().map(|s| s.3.len()).sum();
+        let nl = &mut self.st.nf_lane[slot];
+        if !nl.done.query()? {
+            return Ok(false);
+        }
+        assert!(n <= nl.regions.len(), "slot {slot}: {n} regions exceed the slot's list of {}", nl.regions.len());
+        let mut off = 0;
+        for s in &scans {
+            nl.regions.as_mut_slice()[off..off + s.3.len()].copy_from_slice(&s.3);
+            off += s.3.len();
+        }
+        nl.flag.as_mut_slice()[0] = 0;
+        // The host's stores reach the mapped memory before the launches below read it.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let (rp, flag) = (nl.regions.device_ptr(), nl.flag.device_ptr());
+        self.nf_launch(&scans, rp, flag)?;
+        self.st.nf_lane[slot].done.record(&self.stream)?;
+        Ok(true)
+    }
+
+    /// The number of insert-check slots: two per lane.
+    pub fn check_slots(&self) -> usize {
+        self.st.nf_lane.len()
+    }
+
+    /// Waits for the work on the stream, at most `limit` (worker reset: a hung kernel must end in the
+    /// reset-failed exit, never a hang). An `Err` on a CUDA error or at the limit.
+    pub fn sync_bounded(&self, limit: std::time::Duration) -> Result<()> {
+        self.st.sync_ev.record(&self.stream)?;
+        let t0 = std::time::Instant::now();
+        while !self.st.sync_ev.query()? {
+            if t0.elapsed() > limit {
+                return Err(Error::Other(format!("the stream did not finish within {} s", limit.as_secs())));
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        Ok(())
+    }
+
+    /// Slot `slot`'s insert check ([`cached_state_check_start`](Self::cached_state_check_start)), without waiting:
+    /// None while it runs; Some(true) if every scanned element was finite, Some(false) if one was not.
+    pub fn cached_state_check_poll(&self, slot: usize) -> Result<Option<bool>> {
+        let nl = &self.st.nf_lane[slot];
+        if !nl.done.query()? {
+            return Ok(None);
+        }
+        // SAFETY: the event has completed, so no kernel writes the flag any more.
+        let f = unsafe { std::ptr::read_volatile(nl.flag.as_slice().as_ptr()) };
+        Ok(Some(f == 0))
+    }
+
+    /// The insert check's scans: (base, bytes per region, kind, region list), empty lists dropped.
+    fn nf_scans(&self, pages: &[u32], snap: Option<usize>) -> Vec<(u64, usize, u32, Vec<u32>)> {
+        let kv_kind = if self.opts.kv_fp8 { 0u32 } else { 1 };
+        let ix_kind = if self.opts.ix_fp8 { 0u32 } else { 1 };
+        let kv_elem = if self.opts.kv_fp8 { 1 } else { 2 };
+        let ix_elem = if self.opts.ix_fp8 { 1 } else { 2 };
+        let n_qsa = self.qsa_index.iter().flatten().count();
+        let n_gdn = self.gdn_index.iter().flatten().count();
+        // (base, bytes per region, kind, region list)
+        let mut scans: Vec<(u64, usize, u32, Vec<u32>)> = Vec::new();
+        if !pages.is_empty() {
+            assert!(pages.iter().all(|&p| (p as usize) < self.st.pages));
+            for qi in 0..n_qsa {
+                let (kv, ck, _, _, _) = self.qsa_ptrs_at(qi, 0);
+                scans.push((kv, 2 * PAGE * KV_ROW * kv_elem, kv_kind, pages.to_vec()));
+                scans.push((ck, 16 * 128 * ix_elem, ix_kind, pages.to_vec()));
+            }
+            if self.st.mtp {
+                scans.push((self.st.mtp_kv.device_ptr(), 2 * PAGE * KV_ROW * 2, 1, pages.to_vec()));
+                scans.push((self.st.mtp_ck.device_ptr(), 16 * 128 * 2, 1, pages.to_vec()));
+            }
+        }
+        if let Some(k) = snap {
+            assert!(k < self.st.snapshots);
+            let slots = |layers: usize| (0..layers).map(|l| (k * layers + l) as u32).collect::<Vec<_>>();
+            scans.push((self.st.snap_state.device_ptr(), GDN_STATE * 2, 1, slots(n_gdn)));
+            scans.push((self.st.snap_conv.device_ptr(), GDN_CONV * 2, 1, slots(n_gdn)));
+            scans.push((self.st.snap_ring.device_ptr(), RING * 2, 1, slots(n_qsa)));
+            if self.st.mtp {
+                scans.push((self.st.snap_mtp_ring.device_ptr(), RING * 2, 1, slots(1)));
+            }
+        }
+        scans.retain(|s| !s.3.is_empty());
+        scans
+    }
+
+    /// Enqueues `scans` on the stream: their region lists end to end at device address `rp0`, the flag word at `flag`.
+    fn nf_launch(&self, scans: &[(u64, usize, u32, Vec<u32>)], rp0: u64, flag: u64) -> Result<()> {
+        let mut off = 0usize;
+        for (base, bytes, kind, regions) in scans {
+            assert!(bytes % 16 == 0 && base % 16 == 0, "nonfinite_scan reads 16-byte vectors");
+            let (base, bytes, kind) = (*base, *bytes as u64, *kind);
+            let (rp, n) = (rp0 + (off * 4) as u64, regions.len() as u32);
+            off += regions.len();
+            let ys = (bytes / 16 / 256).clamp(1, 8) as u32;
+            let cfg = LaunchConfig { pdl: false, ..self.cfg((n, ys, 1), 256, 0) };
+            unsafe { self.stream.launch(&self.k.nonfinite_scan, &cfg, &mut args![base, bytes, rp, n, kind, flag])? };
+        }
+        Ok(())
+    }
+
+    /// Test builds only (feature `debug-poison`; engine poison test): fills lane `lane`'s first GDN layer state
+    /// with BF16 NaN (`negative`: 0xffff, else 0x7fc0), stream-ordered. The lane's next round reads it, so its output turns non-finite and the
+    /// sampler fails that request alone; every other lane's state is untouched.
+    #[cfg(feature = "debug-poison")]
+    pub fn debug_poison_lane(&self, lane: usize, negative: bool) -> Result<()> {
+        use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemsetD16Async};
+        assert!(lane < self.st.lanes);
+        let lp = self.st.gdn_state.device_ptr() + (lane * GDN_STATE * 2) as u64;
+        // BF16 NaN with the sign bit set (0xffff) or clear (0x7fc0, the quiet NaN): the take runs both, since a NaN's
+        // sign decides where an order-preserving key ranks it.
+        let nan: u16 = if negative { 0xffff } else { 0x7fc0 };
+        let rc = unsafe { cuMemsetD16Async(lp, nan, GDN_STATE, self.stream.raw()) };
+        if rc != CUDA_SUCCESS {
+            return Err(Error::Other(format!("debug_poison_lane: {rc:?}")));
+        }
+        Ok(())
+    }
+
+    /// Test builds only (feature `debug-poison`; poison_trace): waits for the stream, then counts the BF16 NaNs in the
+    /// slice [`debug_poison_lane`](Self::debug_poison_lane) fills (lane `lane`'s first GDN layer state). Returns (NaN
+    /// count, slice length): after the fill, both equal GDN_STATE unless the fill did not land.
+    /// Test builds only (feature `debug-poison`; poison_round_trace): waits for the stream, then copies row `row` of the
+    /// last forward's lm_head input (`block_in`, the final norm's BF16 output, HID values) and of its full FP32 logits
+    /// (VOCAB values). Read only when no round is in flight.
+    #[cfg(feature = "debug-poison")]
+    pub fn debug_lm_row(&self, row: usize) -> Result<(Vec<u16>, Vec<f32>)> {
+        self.stream.synchronize()?;
+        let (mut x, mut l) = (vec![0u16; HID], vec![0f32; VOCAB]);
+        self.b.block_in.copy_range_to_host(row * HID, &mut x)?;
+        self.b.logits.copy_range_to_host(row * VOCAB, &mut l)?;
+        Ok((x, l))
+    }
+
+    /// Test builds only (feature `debug-poison`; poison_round_trace): waits for the stream, then counts BF16 NaN in
+    /// lane `lane`'s GDN state on every GDN layer ([gdn layer][lane][GDN_STATE], as `lane_copies`): one count per GDN
+    /// layer, in layer order, each out of GDN_STATE.
+    #[cfg(feature = "debug-poison")]
+    pub fn debug_count_nan_lane_layers(&self, lane: usize) -> Result<Vec<usize>> {
+        assert!(lane < self.st.lanes);
+        self.stream.synchronize()?;
+        let n_gdn = self.gdn_index.iter().flatten().count();
+        let mut h = vec![0u16; GDN_STATE];
+        let mut v = Vec::with_capacity(n_gdn);
+        for l in 0..n_gdn {
+            self.st.gdn_state.copy_range_to_host((l * self.st.lanes + lane) * GDN_STATE, &mut h)?;
+            v.push(h.iter().filter(|&&b| b & 0x7f80 == 0x7f80 && b & 0x007f != 0).count());
+        }
+        Ok(v)
+    }
+
+    #[cfg(feature = "debug-poison")]
+    pub fn debug_count_nan_lane(&self, lane: usize) -> Result<(usize, usize)> {
+        assert!(lane < self.st.lanes);
+        self.stream.synchronize()?;
+        let mut h = vec![0u16; GDN_STATE];
+        self.st.gdn_state.copy_range_to_host(lane * GDN_STATE, &mut h)?;
+        Ok((h.iter().filter(|&&b| b & 0x7f80 == 0x7f80 && b & 0x007f != 0).count(), GDN_STATE))
+    }
+
+    /// Test builds only (feature `debug-poison`; insert-check reject test): fills the first 16 bytes of page
+    /// `page` in the first QSA layer's KV with `byte`, stream-ordered. 0xff (FP8 NaN code, BF16 NaN) on a finished
+    /// lane's page before its insert check, so no request reads it and the check must reject the turn; 0 after the
+    /// reject, so the page returns to the pool clean.
+    #[cfg(feature = "debug-poison")]
+    pub fn debug_fill_page(&self, page: u32, byte: u8) -> Result<()> {
+        use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemsetD8Async};
+        assert!((page as usize) < self.st.pages);
+        let kv_elem = if self.opts.kv_fp8 { 1 } else { 2 };
+        let (kv, _, _, _, _) = self.qsa_ptrs_at(0, 0);
+        let p = kv + (page as usize * 2 * PAGE * KV_ROW * kv_elem) as u64;
+        let rc = unsafe { cuMemsetD8Async(p, byte, 16, self.stream.raw()) };
+        if rc != CUDA_SUCCESS {
+            return Err(Error::Other(format!("debug_fill_page: {rc:?}")));
         }
         Ok(())
     }
@@ -939,8 +1251,62 @@ impl Engine {
         self.moe_input_scales = scales;
     }
 
+    /// Option B: per layer, the routed experts' per-expert down scales (`dgx_moe::input_scales_dn_e`, each
+    /// [`dgx_moe::NUM_EXPERTS`] long) or None; uploaded once. Layers with Some run moe_pf_gu_e / moe_pf_dn_e.
+    pub fn set_moe_dn_scales_e(&mut self, scales: Vec<Option<Vec<f32>>>) -> Result<()> {
+        assert_eq!(scales.len(), self.layer_types.len(), "one entry per layer");
+        let mut bufs = Vec::with_capacity(scales.len());
+        for s in scales {
+            bufs.push(match s {
+                Some(v) => {
+                    assert_eq!(v.len(), dgx_moe::NUM_EXPERTS, "one down scale per expert");
+                    let mut b = DeviceBuffer::<f32>::alloc(&self.ctx, v.len())?;
+                    b.copy_from_host(&v)?;
+                    Some(b)
+                }
+                None => None,
+            });
+        }
+        self.moe_dn_e = bufs;
+        Ok(())
+    }
+
     fn w(&self, name: &str) -> CUdeviceptr {
+        self.note_name(name);
         self.weights.ptr(name).unwrap_or_else(|| panic!("weight {name} not loaded"))
+    }
+
+    fn note_name(&self, name: &str) {
+        if let Some(s) = &self.names_seen {
+            s.lock().unwrap().insert(name.to_string());
+        }
+    }
+
+    /// Starts recording every weight name the forward looks up (diagnosis: compared with
+    /// [`weight_names::weight_names`] by a check tool not distributed with this release).
+    pub fn record_weight_names(&mut self) {
+        self.names_seen = Some(Default::default());
+    }
+
+    /// The names recorded since [`record_weight_names`](Self::record_weight_names).
+    pub fn recorded_weight_names(&self) -> Vec<String> {
+        self.names_seen.as_ref().map(|s| s.lock().unwrap().iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The layer types and the PLE layer, for [`weight_names::weight_names`].
+    pub fn layout(&self) -> (&[LayerType], Option<usize>) {
+        (self.layer_types.as_slice(), self.ple_layer)
+    }
+
+    /// The per-channel FP8 row scales of weight `name` (`{name}_rowscales`, Qwen4 checkpoints), or 0 when it has
+    /// none. Always 0 in Qwen3.8 builds, whose kernels take no row-scale parameter (kernels/shapes.cuh DGX_RS_*).
+    pub(crate) fn rs(&self, name: &str) -> CUdeviceptr {
+        if !dgx_shapes::IS_QWEN4 {
+            return 0;
+        }
+        let rn = format!("{name}{}", dgx_loader::plan::ROWSCALES_SUFFIX);
+        self.note_name(&rn);
+        self.weights.ptr(&rn).unwrap_or(0)
     }
 
     fn cfg(&self, grid: (u32, u32, u32), block: u32, smem: u32) -> LaunchConfig {
@@ -968,6 +1334,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Waits for the work queued on the engine stream, as `stream.synchronize()` does, unless the PLE reader fails
+    /// first. A forward or prefill pass waits on the device for the reader's ready counter (`wait_value32` on
+    /// `ple.ready_ptr()`); once the reader has failed, that counter never moves, so a blocking sync would never
+    /// return and the worker would never send its requests their errors. This
+    /// polls the stream ([`dgx_ple::wait`]) and returns `Error::Other("PLE reader: ...")` on a failure; the serving
+    /// worker's check_reader then fails every request and exits for a restart.
+    pub fn sync(&self) -> Result<()> {
+        match dgx_ple::wait::wait_unless_failed(|| self.stream.query(), || self.ple.failed())? {
+            Ok(()) => Ok(()),
+            Err(why) => Err(Error::Other(format!("PLE reader: {why}"))),
+        }
+    }
+
     /// Writes the multi-sequence step inputs (see [`launch_forward_seqs`](Self::launch_forward_seqs))
     /// for `seqs` = (lane, position of the first token, tokens), and submits their PLE rows
     /// as one round. Lanes not listed get n_rows = 0. Returns the row count.
@@ -975,7 +1354,7 @@ impl Engine {
         let lanes = self.st.lanes;
         let r: usize = seqs.iter().map(|s| s.2.len()).sum();
         assert!(r >= 1 && r <= self.opts.max_rows, "{r} rows");
-        self.stream.synchronize()?;
+        self.sync()?;
         let (mut gs, mut qs) = (vec![0i32; 4 * lanes], vec![0i32; 4 * lanes]);
         let mut row_seq = vec![0u32; r];
         let (mut srs, mut slot, mut commit) = (vec![0u32; lanes], vec![0u32; lanes], vec![0u32; lanes]);
@@ -1015,7 +1394,7 @@ impl Engine {
     pub fn step_seqs(&mut self, seqs: &[(usize, usize, &[u32])]) -> Result<StepOut> {
         let r = self.prepare_seqs(seqs)?;
         unsafe { self.launch_forward_seqs(r, self.st.lanes)? };
-        self.stream.synchronize()?;
+        self.sync()?;
         self.read_out(r)
     }
 
@@ -1042,7 +1421,7 @@ impl Engine {
         } else {
             unsafe { self.launch_forward(r, &mut tap)? };
         }
-        self.stream.synchronize()?;
+        self.sync()?;
         self.pos += r;
         self.read_out(r)
     }
@@ -1157,7 +1536,7 @@ impl Engine {
     unsafe fn hc_rows(&self, r0: usize, r: usize, name: &str, strips: i32, inj: CUdeviceptr) -> Result<()> {
         let v = dense::variant(r);
         let (xp, ldx, mm) = (self.b.x.device_ptr() + (r0 * XW * 2) as u64, XW as i32, r as i32);
-        let inj = inj + (r0 * 4 * 2) as u64;
+        let inj = inj + (r0 * dgx_shapes::HC * 2) as u64;
         let (np, wd, sd) = (self.w(&format!("{name}.norm")), self.w(&format!("{name}.down")), self.w(&format!("{name}.down_scales")));
         let (wu, su) = (self.w(&format!("{name}.up")), self.w(&format!("{name}.up_scales")));
         let (bp, ldb, eps) = (self.b.block_in.device_ptr() + (r0 * HID * 2) as u64, HID as i32, EPS);
@@ -1175,6 +1554,7 @@ impl Engine {
 
     unsafe fn gemv_in(&self, r: usize, w: &str, n: usize, ldo: usize) -> Result<()> {
         let (wp, sp, strips) = (self.w(w), self.w(&format!("{w}_scales")), dense::strips(n) as i32);
+        let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(w));
         // rc48-l64iqa (F): 33-64 rows in one launch, one DRAM pass over the weight (F64: 0.629 / 0.647 x the two
         // 32-row launches on gdn_in / qsa_in). Each row's sum is gemv_in_m32's, and the pieces' variants (m8 / m16 /
         // m32) give the same per-row sums, so the outputs are bit-identical to the pieces below. Only with the default
@@ -1187,7 +1567,7 @@ impl Engine {
             let (xp, op) = (self.b.block_in.device_ptr(), self.b.proj.device_ptr());
             let (ldx, mm, ldo) = (HID as i32, r as i32, ldo as i32);
             let cfg = self.cfg((dense::GRID, 1, 1), dense::IN_THREADS, 0);
-            unsafe { self.stream.launch(k64, &cfg, &mut args![wp, sp, strips, xp, ldx, mm, op, ldo])? };
+            unsafe { dgx_gpu::launch_plus!(self.stream, k64, &cfg, q4, rs; wp, sp, strips, xp, ldx, mm, op, ldo)? };
             return Ok(());
         }
         for (r0, r) in self.dense_pieces(r) {
@@ -1195,25 +1575,24 @@ impl Engine {
             let op = self.b.proj.device_ptr() + (r0 * ldo * 2) as u64;
             let (ldx, mm, ldo) = (HID as i32, r as i32, ldo as i32);
             let cfg = self.cfg((dense::GRID, 1, 1), dense::IN_THREADS, 0);
-            unsafe { self.stream.launch(&self.k.gemv_in[dense::variant(r)], &cfg, &mut args![wp, sp, strips, xp, ldx, mm, op, ldo])? };
+            unsafe { dgx_gpu::launch_plus!(self.stream, &self.k.gemv_in[dense::variant(r)], &cfg, q4, rs; wp, sp, strips, xp, ldx, mm, op, ldo)? };
         }
         Ok(())
     }
 
     unsafe fn proj_out(&self, r: usize, w: &str) -> Result<()> {
         let (wp, sp) = (self.w(w), self.w(&format!("{w}_scales")));
+        let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(w));
         for (r0, r) in self.dense_pieces(r) {
             let (xp, ldx, mm) = (self.b.core.device_ptr() + (r0 * CORE * 2) as u64, CORE as i32, r as i32);
             let (big, ldbig) = (self.b.x.device_ptr() + (r0 * XW * 2) as u64, XW as i32);
-            let (ip, ldi) = (self.b.inj_attn.device_ptr() + (r0 * 4 * 2) as u64, 4i32);
+            let (ip, ldi) = (self.b.inj_attn.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64, dgx_shapes::HC as i32);
             let (part, ctr) = (self.b.po_part.device_ptr(), self.b.po_ctr.device_ptr());
-            let cfg = self.cfg((dense::GRID, 1, 1), dense::PROJ_OUT_THREADS, 0);
+            // PROJ_OUT_GRID blocks (KSPLIT x row groups), not dense::GRID: Qwen4 launches 32, not 48.
+            let cfg = self.cfg((dense::PROJ_OUT_GRID, 1, 1), dense::PROJ_OUT_THREADS, 0);
             unsafe {
-                self.stream.launch(
-                    &self.k.proj_out[dense::variant(r)],
-                    &cfg,
-                    &mut args![wp, sp, xp, ldx, mm, big, ldbig, ip, ldi, part, ctr],
-                )?
+                dgx_gpu::launch_plus!(self.stream, &self.k.proj_out[dense::variant(r)], &cfg, q4, rs;
+                    wp, sp, xp, ldx, mm, big, ldbig, ip, ldi, part, ctr)?
             };
         }
         Ok(())
@@ -1230,11 +1609,11 @@ impl Engine {
         // over the sequences, instead of one block row per sequence (each sequence's arithmetic is unchanged).
         let g = (r as u32).clamp(1, f.n_seq);
         if self.k.gs && g < f.n_seq {
-            let cfg = self.cfg((48, g, 1), 256, dgx_kernels::GDN_STEP_SMEM);
+            let cfg = self.cfg((GDN_GRID_X, g, 1), 256, dgx_kernels::GDN_STEP_SMEM);
             let ns = f.n_seq as i32;
             unsafe { self.stream.launch(&self.k.gdn_gs, &cfg, &mut args![pp, stride, sp, commit, stp, cvp, pep, cw, al, dt, nw, op, ns])? };
         } else {
-            let cfg = self.cfg((48, f.n_seq, 1), 256, dgx_kernels::GDN_STEP_SMEM);
+            let cfg = self.cfg((GDN_GRID_X, f.n_seq, 1), 256, dgx_kernels::GDN_STEP_SMEM);
             unsafe { self.stream.launch(&self.k.gdn, &cfg, &mut args![pp, stride, sp, commit, stp, cvp, pep, cw, al, dt, nw, op])? };
         }
         Ok(())
@@ -1279,10 +1658,10 @@ impl Engine {
                     let sr = rows_d + (row * 16) as u64;
                     self.stream.launch(
                         &self.k.qsa_attend,
-                        &nopdl((24, 2, 1), self.k.attend_smem),
+                        &nopdl((24, NKV_GRID, 1), self.k.attend_smem),
                         &mut args![qo, proj, stride, sr, tbl, tw, kv, selp, nsp, ks, vs, partp, core],
                     )?;
-                    self.stream.launch(&self.k.qsa_merge, &nopdl((108, 2, 1), 0), &mut args![partp, proj, stride, sr, vs, core])?;
+                    self.stream.launch(&self.k.qsa_merge, &nopdl((QSA_MERGE_GRID_X, NKV_GRID, 1), 0), &mut args![partp, proj, stride, sr, vs, core])?;
                 }
             } else {
                 let g = (r as u32).clamp(1, f.n_seq);
@@ -1291,17 +1670,17 @@ impl Engine {
                         // rc48-l64w: grid-stride over the sequences, as in gdn() (one descriptor per sequence here).
                         s.launch(
                             &self.k.qsa_attend_gs,
-                            &self.cfg((24, 2, g), 256, self.k.attend_smem),
+                            &self.cfg((24, NKV_GRID, g), 256, self.k.attend_smem),
                             &mut args![qo, proj, stride, seqs, tbl, tw, kv, selp, nsp, ks, vs, partp, core, ns],
                         )?;
-                        return Ok(s.launch(&self.k.qsa_merge_gs, &self.cfg((108, 2, g), 256, 0), &mut args![partp, proj, stride, seqs, vs, core, ns])?);
+                        return Ok(s.launch(&self.k.qsa_merge_gs, &self.cfg((QSA_MERGE_GRID_X, NKV_GRID, g), 256, 0), &mut args![partp, proj, stride, seqs, vs, core, ns])?);
                     }
                     s.launch(
                         &self.k.qsa_attend,
-                        &self.cfg((24, 2, f.n_seq), 256, self.k.attend_smem),
+                        &self.cfg((24, NKV_GRID, f.n_seq), 256, self.k.attend_smem),
                         &mut args![qo, proj, stride, seqs, tbl, tw, kv, selp, nsp, ks, vs, partp, core],
                     )?;
-                    Ok(s.launch(&self.k.qsa_merge, &self.cfg((108, 2, f.n_seq), 256, 0), &mut args![partp, proj, stride, seqs, vs, core])?)
+                    Ok(s.launch(&self.k.qsa_merge, &self.cfg((QSA_MERGE_GRID_X, NKV_GRID, f.n_seq), 256, 0), &mut args![partp, proj, stride, seqs, vs, core])?)
                 };
                 // A sequence may have more rows than one attention piece serves.
                 let (pieces, np) = (self.b.qsa_pieces.device_ptr(), self.k.pieces as i32);
@@ -1310,10 +1689,10 @@ impl Engine {
                     s.launch(&self.k.qsa_pieces, &self.cfg((1, 1, 1), 32, 0), &mut args![seqs, ns, np, pieces])?;
                     s.launch(
                         &self.k.qsa_attend_pc,
-                        &self.cfg((24, 2, z), 256, self.k.attend_smem),
+                        &self.cfg((24, NKV_GRID, z), 256, self.k.attend_smem),
                         &mut args![qo, proj, stride, pieces, tbl, tw, kv, selp, nsp, ks, vs, partp, core],
                     )?;
-                    Ok(s.launch(&self.k.qsa_merge, &self.cfg((108, 2, z), 256, 0), &mut args![partp, proj, stride, pieces, vs, core])?)
+                    Ok(s.launch(&self.k.qsa_merge, &self.cfg((QSA_MERGE_GRID_X, NKV_GRID, z), 256, 0), &mut args![partp, proj, stride, pieces, vs, core])?)
                 };
                 let att = dgx_kernels::QSA_ATTEND_ROWS;
                 if self.opts.seq_rows <= att || r <= att {
@@ -1351,14 +1730,28 @@ impl Engine {
     unsafe fn ple_layer_at(&self, r: usize, l: usize, xp: CUdeviceptr, f: Fwd) -> Result<()> {
         let p = format!("L{l}.ple");
         let (cache, slots, e8) = (self.ple.cache_ptr(), self.ple.slots_ptr(), self.b.e8.device_ptr());
-        let (tab, n) = (self.ple.table_ptr(), (r * 16) as u32);
+        let (tab, n) = (self.ple.table_ptr(), (r * dgx_shapes::NGRAM_HEADS) as u32);
         let (scale, w, key, value) = (self.ple_scale, self.w(&format!("{p}.kv")), self.b.key.device_ptr(), self.b.value.device_ptr());
         let nv = self.ple.nvfp4();
-        // ple_kv takes at most 32 rows (shared memory ceil(rows/8)*8 token strides, 4 tiles of 8):
-        // larger forwards run it in dense_piece-row pieces. Token bytes in e8: NVFP4 1536, FP8 2560.
-        let tok = if nv { PLE_NV_STRIDE - 16 } else { HID };
-        let (gather, gather_threads, kv) =
-            if nv { (&self.k.ple_gather_nv, 96, &self.k.ple_kv_nv) } else { (&self.k.ple_gather, 160, &self.k.ple_kv) };
+        // ple_kv takes at most 32 rows (4 tiles of 8; at Qwen3.8 also its shared memory, ceil(rows/8)*8 token strides):
+        // larger forwards run it in dense_piece-row pieces. Token bytes in e8: NVFP4 1536, FP8 2560, BF16 (Qwen4) 4096.
+        // Qwen4 FP8 rows (NVIDIA checkpoint) take 2048 bytes a token (the *_f8 kernels).
+        let f8 = self.ple.fp8_at_qwen4();
+        let tok = if nv { PLE_NV_STRIDE - 16 } else if f8 { PLE_TOKEN_BYTES_F8 } else { PLE_TOKEN_BYTES };
+        // One uint4 per thread over 16 heads x 96-byte (NVFP4), 160-byte (FP8), 128-byte (FP8, Qwen4) or 256-byte (BF16) rows.
+        let no_nv = || Error::Other("the NVFP4 PLE kernels are not in this build's module (Qwen4 reads BF16 or FP8 rows)".into());
+        let no_f8 = || Error::Other("the Qwen4 FP8-row PLE kernels are not in this build's module".into());
+        let (gather, gather_threads, kv) = if nv {
+            (
+                self.k.ple_gather_nv.as_ref().ok_or_else(no_nv)?,
+                PLE_NV_GATHER_THREADS,
+                self.k.ple_kv_nv.as_ref().ok_or_else(no_nv)?,
+            )
+        } else if f8 {
+            (self.k.ple_gather_f8.as_ref().ok_or_else(no_f8)?, PLE_F8_GATHER_THREADS, self.k.ple_kv_f8.as_ref().ok_or_else(no_f8)?)
+        } else {
+            (&self.k.ple_gather, PLE_GATHER_THREADS, &self.k.ple_kv)
+        };
         let (nk, nq, nc) = (self.w(&format!("{p}.norm_key")), self.w(&format!("{p}.norm_query")), self.w(&format!("{p}.norm_conv")));
         let (gated, normed, eps) = (self.b.gated.device_ptr(), self.b.normed.device_ptr(), EPS);
         let (hist, cw) = (self.hist_ptr_at(f.lane), self.w(&format!("{p}.conv_w")));
@@ -1373,13 +1766,18 @@ impl Engine {
             self.stream.launch(gather, &self.cfg((r as u32, 1, 1), gather_threads, 0), &mut args![cache, slots, e8])?;
             self.stream.launch(&self.k.ple_round_done, &self.cfg((1, 1, 1), 32, 0), &mut args![tab, n])?;
             for (r0, rr) in self.dense_pieces(r) {
-                let kv_smem = (rr.div_ceil(8) * 8 * if nv { PLE_NV_STRIDE } else { 2624 }) as u32;
+                let kv_smem = (rr.div_ceil(8) * 8 * if nv { PLE_NV_STRIDE } else { PLE_E8_STRIDE }) as u32;
                 let (e8p, kp, vp, rows) = (e8 + (r0 * tok) as u64, key + (r0 * XW * 2) as u64, value + (r0 * HID * 2) as u64, rr as u32);
-                self.stream.launch(kv, &self.cfg((48, 1, 1), 17 * 32, kv_smem), &mut args![e8p, scale, w, kp, vp, rows])?;
+                // 48 blocks x T_PLE_KV_WARPS warps cover the (C + H) / 16 tiles of ple_kv (ple.cu KV_WARPS: 17 for Qwen3.8, 14 for Qwen4).
+                // kv_smem is 0 at Qwen4 (PLE_E8_STRIDE = 0: the BF16 kernel reads e8 from global memory).
+                // Qwen4: the row scales of the per-channel FP8 [key; value] projections last (0 = none).
+                let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(&format!("{p}.kv")));
+                dgx_gpu::launch_plus!(self.stream, kv, &self.cfg((48, 1, 1), dgx_shapes::T_PLE_KV_WARPS as u32 * 32, kv_smem), q4, rs;
+                    e8p, scale, w, kp, vp, rows)?;
             }
             self.stream.launch(
                 &self.k.ple_gate,
-                &self.cfg((r as u32, 4, 1), 256, 0),
+                &self.cfg((r as u32, dgx_shapes::HC as u32, 1), 256, 0),
                 &mut args![key, value, xp, nk, nq, nc, gated, normed, eps],
             )?;
             self.stream.launch(
@@ -1436,7 +1834,7 @@ impl Engine {
     unsafe fn launch_forward_f(&self, r: usize, f: Fwd, tap: &mut Option<&mut Tap>) -> Result<()> {
         let pdl = self.opts.pdl;
         let (tok, emb, xp, ldx) = (self.host.tokens.device_ptr(), self.w("embed"), self.b.x.device_ptr(), XW as i32);
-        unsafe { self.stream.launch(&self.k.embed, &self.cfg((r as u32, 4, 1), 320, 0), &mut args![tok, emb, xp, ldx])? };
+        unsafe { self.stream.launch(&self.k.embed, &self.cfg((r as u32, dgx_shapes::HC as u32, 1), (HID / 8) as u32, 0), &mut args![tok, emb, xp, ldx])? };
         for l in 0..self.layer_types.len() {
             if Some(l) == self.ple_layer {
                 self.tap_bf16(tap, &format!("layers.{l}.ple.in"), &self.b.x, r, XW, XW)?;
@@ -1446,7 +1844,7 @@ impl Engine {
             self.tap_bf16(tap, &format!("layers.{l}.attn_hc.state"), &self.b.x, r, XW, XW)?;
             unsafe { self.hc(r, &format!("L{l}.hc_attn"), dense::HC_DOWN_STRIPS as i32, self.b.inj_attn.device_ptr())? };
             self.tap_bf16(tap, &format!("layers.{l}.attn_hc.block_input"), &self.b.block_in, r, HID, HID)?;
-            self.tap_bf16(tap, &format!("layers.{l}.attn_hc.injection"), &self.b.inj_attn, r, 4, 4)?;
+            self.tap_bf16(tap, &format!("layers.{l}.attn_hc.injection"), &self.b.inj_attn, r, dgx_shapes::HC, dgx_shapes::HC)?;
             match self.layer_types[l] {
                 LayerType::LinearAttention => unsafe {
                     self.gemv_in(r, &format!("L{l}.gdn.in"), GDN_PROJ, GDN_PROJ)?;
@@ -1470,12 +1868,13 @@ impl Engine {
             self.tap_bf16(tap, &format!("layers.{l}.mlp_hc.state"), &self.b.x, r, XW, XW)?;
             unsafe { self.hc(r, &format!("L{l}.hc_mlp"), dense::HC_DOWN_STRIPS as i32, self.b.inj_mlp.device_ptr())? };
             self.tap_bf16(tap, &format!("layers.{l}.mlp_hc.block_input"), &self.b.block_in, r, HID, HID)?;
-            self.tap_bf16(tap, &format!("layers.{l}.mlp_hc.injection"), &self.b.inj_mlp, r, 4, 4)?;
+            self.tap_bf16(tap, &format!("layers.{l}.mlp_hc.injection"), &self.b.inj_mlp, r, dgx_shapes::HC, dgx_shapes::HC)?;
             let x_in = self.b.block_in.device_ptr();
             unsafe {
                 self.moe.route_raw(&self.stream, &self.k.moe, self.w(&format!("L{l}.moe.router")), x_in, r, pdl)?;
-                self.moe.experts_raw(
+                self.moe.experts_raw_rs(
                     &self.stream,
+                    false,
                     &self.k.moe,
                     self.w(&format!("L{l}.moe.experts")),
                     self.w(&format!("L{l}.moe.scale2")),
@@ -1483,16 +1882,20 @@ impl Engine {
                     x_in,
                     r,
                     pdl,
+                    self.rs(&format!("L{l}.moe.shared")),
+                    0,
                 )?;
             }
             self.tap_f32(tap, &format!("layers.{l}.mlp_out"), &self.moe.out, r, HID)?;
-            let (yp, ip, ldi) = (self.moe.out.device_ptr(), self.b.inj_mlp.device_ptr(), 4i32);
+            let (yp, ip, ldi) = (self.moe.out.device_ptr(), self.b.inj_mlp.device_ptr(), dgx_shapes::HC as i32);
             unsafe { self.stream.launch(&self.k.combine, &self.cfg((r as u32, (HID / 256) as u32, 1), 256, 0), &mut args![xp, ldx, yp, ip, ldi])? };
         }
         self.tap_bf16(tap, "final_mixer.state", &self.b.x, r, XW, XW)?;
         unsafe { self.hc(r, "final.hc", dense::HC_DOWN_STRIPS_FINAL as i32, self.b.inj_final.device_ptr())? };
         self.tap_bf16(tap, "final_mixer.block_input", &self.b.block_in, r, HID, HID)?;
         let (wp, sp, vocab) = (self.w("lm_head"), self.w("lm_head_scales"), VOCAB as i32);
+        // Columns at or above the tokenizer's id limit come out as -inf (kernels/gemv.cu lm_head_body).
+        let real_vocab = self.opts.real_vocab.min(VOCAB) as i32;
         for (r0, r) in self.dense_pieces(r) {
             let (bi, ldb, mm) = (self.b.block_in.device_ptr() + (r0 * HID * 2) as u64, HID as i32, r as i32);
             let (lg, ldl) = (self.b.logits.device_ptr() + (r0 * VOCAB * 4) as u64, VOCAB as i32);
@@ -1504,7 +1907,7 @@ impl Engine {
                 self.stream.launch(
                     &self.k.lm_head[dense::variant(r)],
                     &self.cfg((dense::GRID, 1, 1), dense::LM_HEAD_THREADS, 0),
-                    &mut args![wp, sp, vocab, bi, ldb, mm, lg, ldl, ck, ci, stp, ctr, tl, ti, lse],
+                    &mut args![wp, sp, vocab, bi, ldb, mm, lg, ldl, ck, ci, stp, ctr, tl, ti, lse, real_vocab],
                 )?;
             }
         }

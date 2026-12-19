@@ -66,7 +66,7 @@ if [[ "$PREP" == 1 ]]; then
   cp -r "$CTX/licenses" "$CTX/LICENSE" "$CTX/NOTICE" "$CTX/THIRD_PARTY_NOTICES.md" "$CTX/seccomp-io-uring.json" "$PCTX/"
   cp target/release/examples/weights "$PCTX/dgx-weights"
   mkdir -p "$PCTX/tools/tests" "$PCTX/tools/weights"
-  cp tools/csf_decode.py tools/ple_repack_nvfp4.py "$PCTX/tools/"
+  cp tools/csf_decode.py tools/ple_repack_nvfp4.py tools/qwen4_tokenizer.py "$PCTX/tools/"
   cp tools/tests/test_csf_decode.py "$PCTX/tools/tests/"
   cp tools/weights/fp4local-b9ce18a6.manifest "$PCTX/tools/weights/"
   PSHA="$(sha256sum "$PCTX/dgx-weights" | cut -c1-12)"

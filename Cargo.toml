@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/gpu",
+    "crates/shapes",
     "crates/kernels",
     "crates/model",
     "crates/ple",
@@ -35,6 +36,7 @@ anyhow = "=1.0.104"
 thiserror = "=2.0.21"
 
 dgx-gpu = { path = "crates/gpu" }
+dgx-shapes = { path = "crates/shapes" }
 dgx-kernels = { path = "crates/kernels" }
 dgx-model = { path = "crates/model" }
 dgx-ple = { path = "crates/ple" }

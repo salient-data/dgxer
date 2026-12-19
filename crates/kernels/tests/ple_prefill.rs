@@ -59,7 +59,8 @@ fn ple_pf_kv_matches_decode_kernel() {
     pf.set_max_dynamic_shared_mem(dgx_kernels::PLE_PF_KV_SMEM).unwrap();
     let (ep, sc, rr, wp, kp, vp) = (e8_d.device_ptr(), scale, rows as i32, w_d.device_ptr(), key_a.device_ptr(), val_a.device_ptr());
     let cfg = LaunchConfig { grid: (rows.div_ceil(256) as u32, 100, 1), block: (256, 1, 1), shared_mem_bytes: dgx_kernels::PLE_PF_KV_SMEM, pdl: true };
-    unsafe { stream.launch(&pf, &cfg, &mut args![ep, sc, rr, wp, kp, vp]).unwrap() };
+    // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none (here and below).
+    unsafe { dgx_gpu::launch_plus!(stream, &pf, &cfg, dgx_shapes::IS_QWEN4, 0u64; ep, sc, rr, wp, kp, vp).unwrap() };
     // Decode kernel, 32 rows at a time.
     let kv = module.function(names::PLE_KV).unwrap();
     kv.set_max_dynamic_shared_mem(32 * 2624).unwrap();
@@ -67,7 +68,7 @@ fn ple_pf_kv_matches_decode_kernel() {
         let n = 32.min(rows - r0);
         let (ep, kp, vp, nr) = (e8_d.device_ptr() + (r0 * H) as u64, key_b.device_ptr() + (r0 * C * 2) as u64, val_b.device_ptr() + (r0 * H * 2) as u64, n as u32);
         let cfg = LaunchConfig { grid: (48, 1, 1), block: (17 * 32, 1, 1), shared_mem_bytes: (n.div_ceil(8) * 8 * 2624) as u32, pdl: true };
-        unsafe { stream.launch(&kv, &cfg, &mut args![ep, scale, wp, kp, vp, nr]).unwrap() };
+        unsafe { dgx_gpu::launch_plus!(stream, &kv, &cfg, dgx_shapes::IS_QWEN4, 0u64; ep, scale, wp, kp, vp, nr).unwrap() };
     }
     stream.synchronize().unwrap();
     for (what, a, b) in [("key", &key_a, &key_b), ("value", &val_a, &val_b)] {

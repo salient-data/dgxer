@@ -307,9 +307,8 @@ fn decode_read_latency_under_weight_streaming() {
     let load_ms = ev.1.elapsed_ms_since(&ev.0).unwrap() as f64;
     let gbs = n_load as f64 * (1u64 << 30) as f64 / (load_ms * 1e6);
     let st = r.stats();
-    let mut lat = st.round_latency_us.clone();
-    lat.sort_by(f64::total_cmp);
-    let q = |p: f64| lat[((lat.len() - 1) as f64 * p).round() as usize];
+    // Histogram quantiles: within dgx_ple::latency::REL_ERR (3.2%) of the exact ones; max is exact.
+    let q = |p: f64| st.latency.quantile(p);
     eprintln!(
         "SM clock {clock}; background stream_read {gbs:.0} GB/s; {rounds} decode rounds in {wall:.2} s \
          ({} misses, {} hits): read latency p50 {:.0} us, p90 {:.0} us, p99 {:.0} us, max {:.0} us",
@@ -318,7 +317,7 @@ fn decode_read_latency_under_weight_streaming() {
         q(0.5),
         q(0.9),
         q(0.99),
-        lat[lat.len() - 1]
+        st.latency.max_us
     );
     assert!(load_ms > wall * 1e3 + 20.0, "the background load ended before the rounds did");
     assert!(q(0.99) <= 1000.0, "p99 {} us exceeds one draft step", q(0.99));

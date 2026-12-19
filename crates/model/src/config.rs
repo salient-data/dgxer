@@ -139,36 +139,41 @@ impl TextConfig {
         (self.ngram_size - 1) * self.heads_per_ngram
     }
 
-    /// Bytes per PLE row: ple_embed_dim / ngram_heads FP8 values = 160.
+    /// Values per PLE row: ple_embed_dim / ngram_heads (160 for Qwen3.8, 128 for Qwen4). The name is from when
+    /// every row was FP8, one byte a value; a Qwen4 BF16 row is twice this many bytes (`dgx_shapes::PLE_ROW_BYTES`).
     pub fn ple_row_bytes(&self) -> usize {
         self.ple_embed_dim / self.ngram_heads()
     }
 
-    /// Fails unless every shape the kernels hard-code matches this config.
+    /// Fails unless every shape the kernels hard-code matches this config. The model sizes are
+    /// those of the model this build serves (`dgx_shapes`, selected by `DGX_MODEL`).
     pub fn check_engine_shapes(&self) -> Result<(), ConfigError> {
-        let checks: [(&str, usize, usize); 18] = [
+        use dgx_shapes as s;
+        let checks: [(&str, usize, usize); 20] = [
             ("vocab_size", self.vocab_size, 248_320),
-            ("hidden_size", self.hidden_size, 2560),
-            ("num_hidden_layers", self.num_hidden_layers, 48),
+            ("hidden_size", self.hidden_size, s::HIDDEN),
+            ("num_hidden_layers", self.num_hidden_layers, s::LAYERS),
             ("full_attention_interval", self.full_attention_interval, 4),
-            ("hc_count", self.hc_count, 4),
-            ("hc_lowrank", self.hc_lowrank, 320),
-            ("num_attention_heads", self.num_attention_heads, 24),
-            ("num_key_value_heads", self.num_key_value_heads, 2),
-            ("head_dim", self.head_dim, 256),
-            ("linear_num_key_heads", self.linear_num_key_heads, 16),
-            ("linear_num_value_heads", self.linear_num_value_heads, 48),
-            ("linear_key_head_dim", self.linear_key_head_dim, 128),
-            ("linear_value_head_dim", self.linear_value_head_dim, 128),
-            ("num_experts", self.num_experts, 512),
-            ("num_experts_per_tok", self.num_experts_per_tok, 10),
-            ("moe_intermediate_size", self.moe_intermediate_size, 640),
-            ("ngram_heads", self.ngram_heads(), 16),
-            ("ple_row_bytes", self.ple_row_bytes(), 160),
+            ("hc_count", self.hc_count, s::HC),
+            ("hc_lowrank", self.hc_lowrank, s::RANK),
+            ("num_attention_heads", self.num_attention_heads, s::NQ),
+            ("num_key_value_heads", self.num_key_value_heads, s::NKV),
+            ("head_dim", self.head_dim, s::HEAD_DIM),
+            ("linear_num_key_heads", self.linear_num_key_heads, s::NK),
+            ("linear_num_value_heads", self.linear_num_value_heads, s::NV),
+            ("linear_key_head_dim", self.linear_key_head_dim, s::GDN_DIM),
+            ("linear_value_head_dim", self.linear_value_head_dim, s::GDN_DIM),
+            ("num_experts", self.num_experts, s::NEXP),
+            ("num_experts_per_tok", self.num_experts_per_tok, s::TOPK),
+            ("moe_intermediate_size", self.moe_intermediate_size, s::INTER),
+            ("shared_expert_intermediate_size", self.shared_expert_intermediate_size, s::SHARED_INTER),
+            ("ple_embed_dim", self.ple_embed_dim, s::PLE_DIM),
+            ("ngram_heads", self.ngram_heads(), s::NGRAM_HEADS),
+            ("ple_row_bytes", self.ple_row_bytes(), s::PLE_HEAD),
         ];
         for (name, got, want) in checks {
             if got != want {
-                return Err(ConfigError::Shape(format!("{name} = {got}, engine expects {want}")));
+                return Err(ConfigError::Shape(format!("{name} = {got}, engine (built for {}) expects {want}", s::MODEL)));
             }
         }
         let expected_layer = |i: usize| {
@@ -234,7 +239,11 @@ impl TextConfig {
             }
         }
         for (name, mut shape) in want {
-            let (dtype, got) = get(&name).ok_or_else(|| ConfigError::Shape(format!("{name} is missing")))?;
+            // compressed-tensors NVFP4 (RedHatAI Qwen4) names a routed expert's packed codes `weight_packed`.
+            let packed = name.contains(".mlp.experts.").then(|| name.replace(".weight", ".weight_packed"));
+            let (dtype, got) = get(&name)
+                .or_else(|| packed.as_deref().and_then(&get))
+                .ok_or_else(|| ConfigError::Shape(format!("{name} is missing")))?;
             // NVFP4 (U8) packs two 4-bit values per byte along K, the last dimension
             if dtype == "U8" {
                 let k = shape.last_mut().unwrap();

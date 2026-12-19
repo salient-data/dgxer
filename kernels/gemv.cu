@@ -22,6 +22,11 @@
 #include "stream.cuh"
 #include <cuda_fp8.h>
 
+#include "shapes.cuh"
+
+// gemv_in and gemv_proj_out (and their x2 and m64 variants) take the per-channel row scales in Qwen4 builds:
+// DGX_RS_* in shapes.cuh.
+
 namespace gemv {
 
 using bf16 = __nv_bfloat16;
@@ -102,6 +107,43 @@ gemv_pack_fp8(const bf16* __restrict__ src, int rows, int K, long long lds, uint
               float* __restrict__ scales, int strip0) {
     pack_fp8_body<false>(src, rows, K, lds, dst, scales, strip0);
 }
+
+#if DGX_MODEL == DGX_MODEL_QWEN4
+// Per-channel FP8 (one scale per output row, e.g. RedHatAI Qwen4; PACK-PLAN 2b option A): the E4M3 codes of
+// rows [0, rows) of src (row stride lds bytes, K columns) go into the strip layout unchanged, and every block scale
+// of those strips is 1. The row scales are applied by the kernels, in FP32, after the block-scaled sums.
+// Grid and threads as gemv_pack_fp8. Qwen4 builds only.
+extern "C" __global__ void __launch_bounds__(256)
+gemv_pack_fp8_codes(const uint8_t* __restrict__ src, int rows, int K, long long lds, uint4* __restrict__ dst,
+                    float* __restrict__ scales, int strip0) {
+    const int KCH = K / CHUNK_K, KSB = ksb(K);
+    const int rb = blockIdx.x, kb = blockIdx.y;
+    const int r0 = rb * 128, r1 = min(r0 + 128, rows);
+    const int k0 = kb * SCALE_K, kw = min(SCALE_K, K - k0);
+    const int nstrips = (r1 - r0 + STRIP_ROWS - 1) / STRIP_ROWS, nch = kw / CHUNK_K;
+    for (int v = threadIdx.x; v < nstrips * nch * 32; v += blockDim.x) {
+        const int lane = v & 31, cc = (v >> 5) % nch, st = (v >> 5) / nch;
+        const int g = lane >> 2, q = lane & 3;
+        const int r = r0 + st * STRIP_ROWS + g;
+        uint32_t words[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint32_t word = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = k0 + cc * CHUNK_K + t * 16 + 2 * q + (j & 1) + (j >> 1) * 8;
+                const uint32_t code = r < r1 ? src[(long long)r * lds + k] : 0u;
+                word |= code << (8 * j);
+            }
+            words[t] = word;
+        }
+        const int s = strip0 + rb * (128 / STRIP_ROWS) + st;
+        dst[((size_t)s * KCH + kb * 2 + cc) * 32 + lane] = make_uint4(words[0], words[1], words[2], words[3]);
+    }
+    for (int st = threadIdx.x; st < nstrips; st += blockDim.x)
+        scales[(size_t)(strip0 + rb * (128 / STRIP_ROWS) + st) * KSB + kb] = 1.f;
+}
+#endif
 
 // As gemv_pack_fp8 with power-of-two block scales: for MXFP8 checkpoint weights
 // expanded by mxfp8_to_bf16.
@@ -220,7 +262,7 @@ mxfp8_to_bf16(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, lon
 // ---------------------------------------------------------------------------
 // gemv_in: K = 2560, BF16 out
 // ---------------------------------------------------------------------------
-constexpr int IN_K = 2560, IN_KCH = IN_K / CHUNK_K, IN_KS = 8, IN_CPW = IN_KCH / IN_KS;
+constexpr int IN_K = dgx_shape::HIDDEN, IN_KCH = IN_K / CHUNK_K, IN_KS = 8, IN_CPW = IN_KCH / IN_KS;
 
 template <int MT, int TERMS = 1>
 struct InCfg {
@@ -234,22 +276,22 @@ struct InCfg {
 // TERMS = 2: w / scales are an FP8x2 weight of `strips` strips (stream.cuh).
 template <int MT, int TERMS = 1>
 __device__ __forceinline__ void gemv_in_body(const uint4* w, const float* scales, int strips, const bf16* x,
-                                             int ldx, int M, bf16* out, int ldo) {
+                                             int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {
     using S = typename InCfg<MT, TERMS>::S;
     __shared__ float red[S::RED_FLOATS];
     const int sb = split_begin(strips, blockIdx.x, gridDim.x), se = split_begin(strips, blockIdx.x + 1, gridDim.x);
     const uint4* w_lo = TERMS == 2 ? x2_lo_codes(w, strips, IN_KCH) : nullptr;
     const float* s_lo = TERMS == 2 ? x2_lo_scales(scales, strips, IN_KCH) : nullptr;
     S::run(w, scales, IN_KCH, 0, sb, se, x, ldx, M, red, [&](int s, int n, int m, float v) {
-        out[(size_t)m * ldo + s * 8 + n] = __float2bfloat16_rn(v);
+        out[(size_t)m * ldo + s * 8 + n] = __float2bfloat16_rn(DGX_RS_APPLY(v, s * 8 + n));
     }, w_lo, s_lo);
 }
 
 #define GEMV_IN(MT)                                                                                      \
     extern "C" __global__ void __launch_bounds__(IN_KS * 32, 1)                                          \
         gemv_in_m##MT(const uint4* __restrict__ w, const float* __restrict__ scales, int strips,         \
-                      const bf16* x, int ldx, int M, bf16* out, int ldo) {     \
-        gemv_in_body<MT>(w, scales, strips, x, ldx, M, out, ldo);                                        \
+                      const bf16* x, int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {     \
+        gemv_in_body<MT>(w, scales, strips, x, ldx, M, out, ldo DGX_RS_ARG);                                        \
     }
 GEMV_IN(8)
 GEMV_IN(16)
@@ -258,8 +300,8 @@ GEMV_IN(32)
 #define GEMV_IN_X2(MT)                                                                                   \
     extern "C" __global__ void __launch_bounds__(IN_KS * 32, 1)                                          \
         gemv_in_x2_m##MT(const uint4* __restrict__ w, const float* __restrict__ scales, int strips,      \
-                         const bf16* x, int ldx, int M, bf16* out, int ldo) {                            \
-        gemv_in_body<MT, 2>(w, scales, strips, x, ldx, M, out, ldo);                                     \
+                         const bf16* x, int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {                            \
+        gemv_in_body<MT, 2>(w, scales, strips, x, ldx, M, out, ldo DGX_RS_ARG);                                     \
     }
 GEMV_IN_X2(8)
 GEMV_IN_X2(16)
@@ -277,7 +319,7 @@ GEMV_IN_X2(32)
 // next run's first strip writes red half 0 while the previous run's last epilogue may still read it.
 template <int GS>
 __device__ __forceinline__ void gemv_in_m64g_body(const uint4* w, const float* scales, int strips, const bf16* x,
-                                                  int ldx, int M, bf16* out, int ldo) {
+                                                  int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {
     using S = typename InCfg<32>::S;
     __shared__ float red[S::RED_FLOATS];
     const int sb = split_begin(strips, blockIdx.x, gridDim.x), se = split_begin(strips, blockIdx.x + 1, gridDim.x);
@@ -289,7 +331,7 @@ __device__ __forceinline__ void gemv_in_m64g_body(const uint4* w, const float* s
             __syncthreads();
             bf16* oh = out + (size_t)(32 * h) * ldo;
             S::run(w, scales, IN_KCH, 0, g0, g1, x + (size_t)(32 * h) * ldx, ldx, mh, red,
-                   [&](int s, int n, int m, float v) { oh[(size_t)m * ldo + s * 8 + n] = __float2bfloat16_rn(v); });
+                   [&](int s, int n, int m, float v) { oh[(size_t)m * ldo + s * 8 + n] = __float2bfloat16_rn(DGX_RS_APPLY(v, s * 8 + n)); });
         }
     }
 }
@@ -297,29 +339,49 @@ __device__ __forceinline__ void gemv_in_m64g_body(const uint4* w, const float* s
 #define GEMV_IN_M64G(GS)                                                                                 \
     extern "C" __global__ void __launch_bounds__(IN_KS * 32, 1)                                          \
         gemv_in_m64g##GS(const uint4* __restrict__ w, const float* __restrict__ scales, int strips,      \
-                         const bf16* x, int ldx, int M, bf16* out, int ldo) {                            \
-        gemv_in_m64g_body<GS>(w, scales, strips, x, ldx, M, out, ldo);                                   \
+                         const bf16* x, int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {                            \
+        gemv_in_m64g_body<GS>(w, scales, strips, x, ldx, M, out, ldo DGX_RS_ARG);                                   \
     }
 GEMV_IN_M64G(8)
 
 // ---------------------------------------------------------------------------
 // gemv_proj_out: 6144 -> 2560 with the hyper-connection residual epilogue
 // ---------------------------------------------------------------------------
-// Grid 48 = 16 row groups (20 strips = 160 outputs each) x 3 K-thirds (2048
-// inputs each). Every block streams exactly 20 x 16 KB. The three partial
-// sums of a row group meet in `partial`; the block that finishes a row group
-// last adds them in K order and applies, for each stream s of 4,
-//   y = bf16(p0 + p1 + p2)
-//   X[m][s*2560 + n] = bf16(X + y * 2 * sigmoid(inj[m][s] / 4))
+// Grid PO_KSPLIT x PO_RG blocks: PO_RG row groups (PO_STRIPS strips of 8 outputs
+// each) x PO_KSPLIT K parts (PO_KCH / PO_KSPLIT chunks of 64 inputs each). Every
+// block streams exactly PO_STRIPS x 16 KB. The PO_KSPLIT partial sums of a row
+// group meet in `partial`; the block that finishes a row group last adds them
+// in K order and applies, for each stream s of HC,
+//   y = bf16(p0 + p1 (+ p2))
+//   X[m][s*HIDDEN + n] = bf16(X + y * 2 * sigmoid(inj[m][s] / 4))
 // which is the hyper-connection combine of the attention output.
-constexpr int PO_K = 6144, PO_N = 2560, PO_KCH = PO_K / CHUNK_K, PO_KSPLIT = 3, PO_RG = 16;
+// Qwen3.8: PO_K 6144 -> PO_N 2560, grid 3 x 16 = 48 (PO_STRIPS 20, PO_CPW 2).
+// Qwen4:   PO_K 4096 -> PO_N 2048, grid 2 x 16 = 32 (PO_STRIPS 16, PO_CPW 2).
+// The host launches exactly PO_KSPLIT x PO_RG blocks (dgx_kernels::dense::PROJ_OUT_GRID),
+// not the 48-block grid of the other dense kernels.
+// The input width is the attention output (NQ * HEAD_DIM) or the GDN output (GDN_VDIM); both are
+// 6144 for Qwen3.8 and 4096 for Qwen4.
+static_assert(dgx_shape::NQ * dgx_shape::HEAD_DIM == dgx_shape::GDN_VDIM, "gemv_proj_out serves both attention and GDN outputs");
+// Tuning (shapes.def T_PO_KSPLIT, T_PO_RG). Constraints, asserted below:
+//   PO_KCH == PO_KSPLIT * PO_KS * PO_CPW (the K parts tile the chunks exactly), and
+//   PO_N / 8 == PO_RG * PO_STRIPS (the row groups tile the strips exactly).
+// Qwen3.8: PO_KCH = 6144 / 64 = 96 = 3 x 16 x 2; strips 2560 / 8 = 320 = 16 x 20.
+// Qwen4: PO_K 4096 gives PO_KCH = 64, which PO_KSPLIT 3 does not divide (64 / 3), so PO_KSPLIT is 2:
+//   64 = 2 x 16 x 2 (PO_CPW 2, as for Qwen3.8, so the streamer is instantiated the same way);
+//   strips 2048 / 8 = 256 = 16 x 16 (PO_STRIPS 16). PO_KSPLIT 4 would need a 64-block grid, which
+//   is 1.33 waves on 48 SMs; 32 blocks leave 16 SMs idle in this kernel. The choice is unmeasured.
+constexpr int PO_K = dgx_shape::GDN_VDIM, PO_N = dgx_shape::HIDDEN, PO_KCH = PO_K / CHUNK_K, PO_KSPLIT = dgx_shape::T_PO_KSPLIT, PO_RG = dgx_shape::T_PO_RG;
 constexpr int PO_KS = 16, PO_CPW = PO_KCH / PO_KSPLIT / PO_KS, PO_STRIPS = PO_N / 8 / PO_RG;
+static_assert(PO_KSPLIT * PO_KS * PO_CPW == PO_KCH, "gemv_proj_out: the K parts must tile the K chunks exactly");
+static_assert(PO_RG * PO_STRIPS == PO_N / 8, "gemv_proj_out: the row groups must tile the output strips exactly");
+static_assert(PO_KSPLIT * PO_RG <= 48, "gemv_proj_out: one block per SM");
+static_assert(PO_RG <= 16, "gemv_proj_out: the host zeroes PROJ_OUT_COUNTERS (16) counters, one per row group");
 
 // TERMS = 2: w / scales are an FP8x2 weight of PO_N / 8 strips (stream.cuh).
 template <int MT, int TERMS = 1>
 __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scales, const bf16* x, int ldx, int M,
                                               bf16* X, int ldX, const bf16* inj, int ldinj, float* partial,
-                                              unsigned* counters) {
+                                              unsigned* counters DGX_RS_PARAM) {
     using S = Streamer<PO_CPW, PO_KS, MT, TERMS == 2 ? 1 : 2, TERMS>;
     __shared__ float red[S::RED_FLOATS];
     __shared__ bool last;
@@ -345,9 +407,9 @@ __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scale
         float v = 0.f;
 #pragma unroll
         for (int k = 0; k < PO_KSPLIT; ++k) v += __ldcg(partial + ((size_t)k * 32 + m) * PO_N + n);
-        const float y = bf16_round(v);
+        const float y = bf16_round(DGX_RS_APPLY(v, n));
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < dgx_shape::HC; ++s) {
             const float g = 2.f / (1.f + __expf(-ld_act_bf16(inj + m * ldinj + s) * 0.25f));
             bf16* p = X + (size_t)m * ldX + s * PO_N + n;
             *p = __float2bfloat16_rn(ld_act_bf16(p) + y * g);
@@ -362,8 +424,8 @@ __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scale
         gemv_proj_out_m##MT(const uint4* __restrict__ w, const float* __restrict__ scales,                    \
                             const bf16* x, int ldx, int M, bf16* X, int ldX,       \
                             const bf16* inj, int ldinj, float* __restrict__ partial,            \
-                            unsigned* __restrict__ counters) {                                                \
-        proj_out_body<MT>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters);                       \
+                            unsigned* __restrict__ counters DGX_RS_PARAM) {                                                \
+        proj_out_body<MT>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);                       \
     }
 GEMV_PROJ_OUT(8)
 GEMV_PROJ_OUT(16)
@@ -374,8 +436,8 @@ GEMV_PROJ_OUT(32)
         gemv_proj_out_x2_m##MT(const uint4* __restrict__ w, const float* __restrict__ scales,                 \
                                const bf16* x, int ldx, int M, bf16* X, int ldX,                               \
                                const bf16* inj, int ldinj, float* __restrict__ partial,                       \
-                               unsigned* __restrict__ counters) {                                             \
-        proj_out_body<MT, 2>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters);                    \
+                               unsigned* __restrict__ counters DGX_RS_PARAM) {                                             \
+        proj_out_body<MT, 2>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);                    \
     }
 GEMV_PROJ_OUT_X2(8)
 GEMV_PROJ_OUT_X2(16)
@@ -395,7 +457,7 @@ __device__ __forceinline__ float kfloat(uint32_t k) {
     return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
 }
 
-constexpr int LM_K = 2560, LM_KCH = LM_K / CHUNK_K, LM_KS = IN_KS;
+constexpr int LM_K = dgx_shape::HIDDEN, LM_KCH = LM_K / CHUNK_K, LM_KS = IN_KS;
 constexpr int LM_THREADS = LM_KS * 32;
 constexpr int LM_SLICE_MAX = 5184;  // >= 8 * ceil(31040 / 48) logits per block, and >= 48 * 64 candidates
 
@@ -521,12 +583,16 @@ __device__ void block_select_topk(int n, LmSmem& sm) {
 // [32][gridDim.x]; counter: one u32, zero before the first launch and left
 // zero. Outputs: top_logit [M][64] (descending, ties by lower token id),
 // top_idx [M][64], lse [M].
+// real_vocab (<= vocab): the tokenizer's id limit. Columns real_vocab .. vocab - 1 are padding: the kernel stores
+// -inf there, so the full logits, the top-64 (padding ranks last, behind every real token), the log-sum-exp (which
+// sums only real columns) and every sampler path that reads them see a padded id as impossible. Pass vocab for no
+// padding.
 // TERMS = 2: w / scales are an FP8x2 weight of vocab / 8 strips (stream.cuh).
 template <int MT, int TERMS = 1>
 __device__ __forceinline__ void lm_head_body(const uint4* w, const float* scales, int vocab, const bf16* x,
                                              int ldx, int M, float* logits, int ldl, uint32_t* cand_key,
                                              uint32_t* cand_idx, float2* stats, unsigned* counter,
-                                             float* top_logit, uint32_t* top_idx, float* lse) {
+                                             float* top_logit, uint32_t* top_idx, float* lse, int real_vocab) {
     using S = typename InCfg<MT, TERMS>::S;
     __shared__ float red[S::RED_FLOATS];
     __shared__ LmSmem sm;
@@ -537,7 +603,8 @@ __device__ __forceinline__ void lm_head_body(const uint4* w, const float* scales
     const uint4* w_lo = TERMS == 2 ? x2_lo_codes(w, strips, LM_KCH) : nullptr;
     const float* s_lo = TERMS == 2 ? x2_lo_scales(scales, strips, LM_KCH) : nullptr;
     S::run(w, scales, LM_KCH, 0, sb, se, x, ldx, M, red, [&](int s, int n, int m, float v) {
-        logits[(size_t)m * ldl + s * 8 + n] = v;
+        const int col = s * 8 + n;
+        logits[(size_t)m * ldl + col] = col < real_vocab ? v : -INFINITY;
     }, w_lo, s_lo);
     __syncthreads();
 
@@ -548,12 +615,19 @@ __device__ __forceinline__ void lm_head_body(const uint4* w, const float* scales
         float mx = -INFINITY;
         for (int i = tid; i < nn; i += LM_THREADS) {
             const float v = __ldcg(row + i);
-            sm.key[i] = fkey(v);
+            // Every NaN takes the top key (positive NaN, above +Inf), whatever its sign bit: fkey alone ranks a NaN
+            // with the sign bit set below -Inf, which would keep it out of the top-64 and so out of the sampler's
+            // non-finite check (kernels/sample.cu sample_prep).
+            sm.key[i] = isnan(v) ? 0xffffffffu : fkey(v);
             mx = fmaxf(mx, v);
         }
         mx = block_max(mx, sm);
         float se_ = 0.f;
-        for (int i = tid; i < nn; i += LM_THREADS) se_ += __expf(kfloat(sm.key[i]) - mx);
+        // A -inf column (padding, or a slice with no real column, where mx is -inf too) adds 0, never exp(-inf - -inf).
+        for (int i = tid; i < nn; i += LM_THREADS) {
+            const float v = kfloat(sm.key[i]);
+            se_ += v == -INFINITY ? 0.f : __expf(v - mx);
+        }
         se_ = block_sum(se_, sm);
         if (tid == 0) stats[m * G + b] = make_float2(mx, se_);
         block_select_topk(nn, sm);
@@ -587,7 +661,7 @@ __device__ __forceinline__ void lm_head_body(const uint4* w, const float* scales
             for (int i = 0; i < G; ++i) gmax = fmaxf(gmax, __ldcg(&stats[m * G + i].x));
             for (int i = 0; i < G; ++i) {
                 const float2 st = __ldcg(&stats[m * G + i]);
-                sum += st.y * __expf(st.x - gmax);
+                if (st.x > -INFINITY) sum += st.y * __expf(st.x - gmax);  // a slice of padding only has st.y == 0
             }
             lse[m] = gmax + logf(sum);
         }
@@ -615,9 +689,9 @@ __device__ __forceinline__ void lm_head_body(const uint4* w, const float* scales
         const uint4* __restrict__ w, const float* __restrict__ scales, int vocab, const bf16* x, \
         int ldx, int M, float* logits, int ldl, uint32_t* __restrict__ cand_key,                \
         uint32_t* __restrict__ cand_idx, float2* __restrict__ stats, unsigned* __restrict__ counter,         \
-        float* top_logit, uint32_t* top_idx, float* lse) {            \
+        float* top_logit, uint32_t* top_idx, float* lse, int real_vocab) {                                   \
         lm_head_body<MT>(w, scales, vocab, x, ldx, M, logits, ldl, cand_key, cand_idx, stats, counter,       \
-                         top_logit, top_idx, lse);                                                           \
+                         top_logit, top_idx, lse, real_vocab);                                               \
     }
 GEMV_LM_HEAD(8)
 GEMV_LM_HEAD(16)
@@ -628,9 +702,9 @@ GEMV_LM_HEAD(32)
         const uint4* __restrict__ w, const float* __restrict__ scales, int vocab, const bf16* x,             \
         int ldx, int M, float* logits, int ldl, uint32_t* __restrict__ cand_key,                             \
         uint32_t* __restrict__ cand_idx, float2* __restrict__ stats, unsigned* __restrict__ counter,         \
-        float* top_logit, uint32_t* top_idx, float* lse) {                                                   \
+        float* top_logit, uint32_t* top_idx, float* lse, int real_vocab) {                                   \
         lm_head_body<MT, 2>(w, scales, vocab, x, ldx, M, logits, ldl, cand_key, cand_idx, stats, counter,    \
-                            top_logit, top_idx, lse);                                                        \
+                            top_logit, top_idx, lse, real_vocab);                                            \
     }
 GEMV_LM_HEAD_X2(8)
 GEMV_LM_HEAD_X2(16)

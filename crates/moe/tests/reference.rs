@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use dgx_gpu::{Context, DeviceBuffer, Module, Stream};
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
-use dgx_moe::{HIDDEN, MoeKernels, MoeLayer, MoeScratch, NUM_EXPERTS, Plan, ROUTER_OUT, SHARED_BYTES, SHARED_ITEM, TOP_K};
+use dgx_moe::{HIDDEN, MoeKernels, MoeLayer, MoeScratch, NUM_EXPERTS, Plan, RANKS, ROUTER_OUT, SHARED_BYTES, SHARED_ITEM, TOP_K};
 
 /// Reads `tests/data/{name}`. Fixtures are not distributed: generate them locally from your own licensed checkpoint
 /// as crates/TEST-FIXTURES.md describes. A missing fixture skips the test, unless
 /// `DGX_REQUIRE_FIXTURES=1`, which makes it fail.
 fn local_fixture(name: &str) -> Option<Vec<u8>> {
-    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/tests/data/{}{name}", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
     match std::fs::read(&path) {
         Ok(b) => Some(b),
         Err(e) if std::env::var_os("DGX_REQUIRE_FIXTURES").is_none() => {
@@ -63,7 +63,7 @@ fn parse() -> Option<Vec<Case>> {
             let out = f(take(rows * HIDDEN * 4));
             Case { layer: h[0], forced: h[1] == 1, rows, x, ids, w, sw, logits, out }
         })
-        .collect()
+        .map(Some).collect()
 }
 
 struct Gpu {
@@ -496,5 +496,74 @@ fn wide_rows_match_32_row_halves() {
         let hi = run_t8(&x[32 * HIDDEN..], &ids[32 * TOP_K..], &w[32 * TOP_K..], &sw[32..]);
         assert_rows_identical(&full, &[lo, hi].concat(), rows, &format!("moe_experts_t8_w64, {rows} rows vs halves"));
         eprintln!("moe_experts_t8_w64 {rows} rows: bit-identical to 32-row halves");
+    }
+}
+
+/// H3: `moe_route` (the decode router: GEMV, grid barrier, `topk_warp`, plan) on a row whose input holds a NaN
+/// or +Inf, so that every router logit of the row is non-finite. The row must go to the distinct experts 0..TOP_K-1 at
+/// weight 1/TOP_K each (10 and 0.1 on Qwen3.8, 8 and 0.125 on Qwen4), the plan must stay complete (every (row, rank) member listed once), and every other row's top-k
+/// ids, weights and shared weight must be bit-identical to the clean launch. Needs no checkpoint or fixture: the
+/// router is synthetic (all weights positive, so one +Inf input makes every logit +Inf). The poisoned launch follows
+/// a clean one on the same scratch, and a clean launch follows it.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn route_nonfinite_row_routes_to_first_experts() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let g = gpu();
+    let s = MoeScratch::new(&g.ctx, 64).unwrap();
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let bf16 = |f: f32| (f.to_bits() >> 16) as u16;
+    let router: Vec<u16> = (0..ROUTER_OUT * HIDDEN).map(|_| bf16(0.001 + 0.03 * next())).collect();
+    let router_d = upload(&g.ctx, &router);
+    let first: Vec<i32> = (0..TOP_K as i32).collect();
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+    let route = |x: &[u16], rows: usize| {
+        let xd = upload(&g.ctx, x);
+        unsafe { s.route_raw(&g.stream, &g.k, router_d.device_ptr(), xd.device_ptr(), rows, false).unwrap() };
+        g.stream.synchronize().unwrap();
+        s.read_plan().unwrap()
+    };
+    for (rows, row, label, value) in [(24usize, 5usize, "NaN", f32::NAN), (24, 11, "+Inf", f32::INFINITY), (48, 40, "NaN, 48 rows", f32::NAN)] {
+        let x: Vec<u16> = (0..rows * HIDDEN).map(|_| bf16((next() - 0.5) * 4.0)).collect();
+        let clean = route(&x, rows);
+        let mut bad = x.clone();
+        bad[row * HIDDEN + 17] = bf16(value);
+        let hit = route(&bad, rows);
+
+        assert_eq!(hit.rows, rows);
+        assert_eq!(hit.topk_id[row * TOP_K..(row + 1) * TOP_K], first[..], "{label}: poisoned row {row} ids");
+        for k in 0..TOP_K {
+            let w = hit.topk_w[row * TOP_K + k];
+            assert!((w - 1.0 / TOP_K as f32).abs() < 1e-7, "{label}: poisoned row {row} weight {k} is {w}, want 1/{TOP_K}");
+        }
+        // The plan is complete: every row's TOP_K routed ranks and its shared rank are listed once.
+        let members: std::collections::BTreeSet<(i32, i32)> = hit.members.iter().copied().collect();
+        assert_eq!(hit.members.len(), rows * RANKS, "{label}: plan member count");
+        assert_eq!(members.len(), rows * RANKS, "{label}: plan lists a (row, rank) twice");
+        assert_eq!(hit.items.iter().map(|&(_, _, n)| n).sum::<usize>(), hit.members.len(), "{label}: plan item counts");
+        for r in 0..rows {
+            let mut ids = hit.topk_id[r * TOP_K..(r + 1) * TOP_K].to_vec();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), TOP_K, "{label}: row {r} has repeated experts");
+        }
+        for r in (0..rows).filter(|&r| r != row) {
+            assert_eq!(hit.topk_id[r * TOP_K..(r + 1) * TOP_K], clean.topk_id[r * TOP_K..(r + 1) * TOP_K], "{label}: row {r} ids");
+            assert_eq!(bits(&hit.topk_w[r * TOP_K..(r + 1) * TOP_K]), bits(&clean.topk_w[r * TOP_K..(r + 1) * TOP_K]), "{label}: row {r} weights");
+            assert_eq!(hit.shared_w[r].to_bits(), clean.shared_w[r].to_bits(), "{label}: row {r} shared_w");
+        }
+        assert_ne!(clean.topk_id[row * TOP_K..(row + 1) * TOP_K], first[..], "clean row {row} routes to experts 0..9 by chance");
+        // No state outlives the poisoned launch.
+        let again = route(&x, rows);
+        assert!(again.topk_id == clean.topk_id && bits(&again.topk_w) == bits(&clean.topk_w) && bits(&again.shared_w) == bits(&clean.shared_w));
+        eprintln!(
+            "moe_route nonfinite row {row} ({label}): ids 0..{} weights 1/{TOP_K}, plan complete, other {} rows bit-identical ({rows} rows), clean relaunch identical",
+            TOP_K - 1,
+            rows - 1
+        );
     }
 }

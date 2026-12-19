@@ -12,9 +12,10 @@
 //!    but its last token, which writes prefix snapshots every 2,048 tokens.
 //!    With [`WorkerConfig::pack_admission`], every further waiting prompt that
 //!    gets a lane and fits joins the same pass (one packed pass);
-//! 3. runs the open pass: to its end by default ([`WorkerConfig::prefill_first`]),
-//!    or with `--prefill-interleave` at most `prefill_rows_per_round` row-layers
-//!    per round while other lanes are decoding, so their rounds keep coming;
+//! 3. runs the open pass: to its end ([`WorkerConfig::prefill_first`]; the server's
+//!    default on Qwen3.8), or interleaved, at most `prefill_rows_per_round` row-layers
+//!    per round while other lanes are decoding, so their rounds keep coming (the
+//!    server's default on Qwen4, 65536: worker.rs `SERVER_PREFILL_FIRST`);
 //! 4. runs one decode round: one token for every running lane.
 //!
 //! Decoding is by the speculative multi-lane round ([`WorkerConfig::spec`]:
@@ -25,8 +26,17 @@
 //! logprobs come from the round's top 64. Only an engine without `spec`
 //! (`--no-spec`) decodes by [`dgx_engine::Engine::step`], one lane at a time,
 //! sampled on the host from the top 64 ([`sample`]).
+//!
+//! A device error does not end the worker. A lane-attributed one (a
+//! non-finite value in its output, a catch-up overflow) fails that lane's request
+//! alone with an error event; one with no lane fails every in-flight request,
+//! resets the worker and keeps serving, with `/health` degraded for a while
+//! ([`robust`]). If the reset itself fails on a CUDA call the process exits with
+//! [`EXIT_WORKER_RESET_FAILED`].
 
 pub mod config;
+mod ple_watch;
+pub mod robust;
 pub mod sample;
 mod worker;
 
@@ -36,6 +46,8 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use dgx_server::engine::{Engine, GenerateRequest, RequestHandle, RequestId, WaitQueue, WaitTicket};
 use tokio::sync::mpsc;
 
+pub use ple_watch::EXIT_PLE_FAILED;
+pub use robust::EXIT_WORKER_RESET_FAILED;
 pub use worker::{SpecConfig, WorkerConfig};
 
 /// The production speculative-round settings for the checkpoint at `dir` (its
@@ -55,6 +67,38 @@ pub fn spec_config(dir: &std::path::Path) -> anyhow::Result<SpecConfig> {
 pub fn seq_rows(spec: Option<&SpecConfig>) -> usize {
     let copy = dgx_engine::copy_index::CopyConfig::from_env().ok().filter(|c| c.enabled).map_or(0, |c| c.max_width.min(31) as usize + 1);
     spec.map_or(dgx_kernels::QSA_ATTEND_ROWS, |s| (s.max_depth as usize + 1).max(copy).max(dgx_kernels::QSA_ATTEND_ROWS))
+}
+
+/// Context positions kept free past a request's last token. Admission reserves
+/// [`round_tokens`](dgx_sched::sched::round_tokens) (default 32) past the prompt, and a decoding lane can
+/// have two rounds in flight of up to `seq_rows` rows each ([`seq_rows`]: depth + 1, or the widest copy
+/// window + 1 with copy drafts on). The worker stops a lane this far from `max_ctx`.
+pub fn context_margin(seq_rows: usize) -> usize {
+    (2 * seq_rows).max(dgx_sched::sched::round_tokens())
+}
+
+/// The usable context: `max_ctx` less [`context_margin`]. The one value behind the API's prompt and
+/// max_tokens checks, /v1/models' max_model_len and its 400 text, the worker's prompt check and its
+/// stop margin, so a request the API accepts is admitted and runs to its max_tokens. 262,080 at a
+/// 262,144 context with copy drafts on (seq_rows 32), 262,112 with them off (seq_rows 9 at depth 8).
+pub fn usable_context(max_ctx: usize, seq_rows: usize) -> usize {
+    max_ctx.saturating_sub(context_margin(seq_rows))
+}
+
+/// Checks that a lane's pages hold the writes of its rounds in flight. Admission and
+/// [`grow`](dgx_sched::sched::Scheduler::grow) keep `ceil((len + round_tokens) / BLOCK) + 1` pages for a lane of
+/// `len` tokens, so at least `len + round_tokens + BLOCK` positions; two rounds in flight write up to
+/// `2 x seq_rows` positions past `len`. dgx-serve-cuda runs this at startup, so a wider copy window or a deeper draft
+/// fails there with one line instead of writing past the lane's pages.
+pub fn page_reserve_covers(seq_rows: usize, round_tokens: usize) -> anyhow::Result<()> {
+    let (need, have) = (2 * seq_rows, round_tokens + dgx_sched::prefix::BLOCK);
+    anyhow::ensure!(
+        need <= have,
+        "two rounds in flight write up to {need} positions past a lane's length (2 x seq_rows {seq_rows}), but its pages hold {have} (DGX_ROUND_TOKENS {round_tokens} + one {}-token page): raise DGX_ROUND_TOKENS to at least {}, or lower the draft depth or the copy window",
+        dgx_sched::prefix::BLOCK,
+        need.saturating_sub(dgx_sched::prefix::BLOCK)
+    );
+    Ok(())
 }
 
 /// The deterministic test mode: every lane drafts `depth` deep, no confidence
@@ -81,6 +125,18 @@ pub(crate) struct Counts {
     pub ready: AtomicBool,
     /// The speculative rounds' counters (None without speculation).
     pub spec: Mutex<Option<dgx_server::engine::SpecCounters>>,
+    /// Contained device errors: /metrics counters and the /health degraded state.
+    pub robust: robust::Robust,
+    /// The PLE reader's failure cell, set once the engine is built. A recorded failure is fatal: `/health` is
+    /// unhealthy, submissions are refused, and the process exits ([`ple_watch`]).
+    pub ple: std::sync::OnceLock<Arc<dgx_ple::ReaderFailure>>,
+}
+
+impl Counts {
+    /// The recorded PLE reader failure, if any.
+    pub(crate) fn ple_failure(&self) -> Option<String> {
+        self.ple.get().and_then(|f| f.get()).map(str::to_string)
+    }
 }
 
 pub struct CudaEngine {
@@ -123,8 +179,28 @@ impl CudaEngine {
                 if eng.weights.manifest.dense_x2() { "bf16 (fp8x2)" } else { "fp8" },
                 if eng.options().kv_fp8 { "fp8" } else { "bf16" }
             );
+            // The reader's failure cell, shared with /health and the exit watch. The watch exits the process even if
+            // the worker is blocked in a CUDA call behind a stalled round (ple_watch).
+            let failure = eng.ple.failure();
+            let _ = c.ple.set(failure.clone());
+            // After a failure the watch also releases the round table's device waits (ple_watch RELEASE_INVARIANT).
+            let table = eng.ple.round_table();
+            if let Err(e) = ple_watch::spawn_exit_watch(failure, ple_watch::EXIT_GRACE, move || table.release_waits(), |code| std::process::exit(code)) {
+                eprintln!("dgx-engine: could not start the PLE exit watch: {e}");
+            }
             let _ = ready_tx.send(Ok(desc));
-            if let Err(e) = worker::run(eng, rx, c, cfg) {
+            if let Err(e) = worker::run(eng, rx, c.clone(), cfg) {
+                if let Some(why) = c.ple_failure() {
+                    // The worker stopped on an error and the reader has failed: the failure is the cause.
+                    eprintln!("dgx-engine: {e:#}; the PLE reader failed: {why}; exiting with code {}", EXIT_PLE_FAILED);
+                    std::process::exit(EXIT_PLE_FAILED);
+                }
+                if e.downcast_ref::<worker::ResetFailed>().is_some() {
+                    // A CUDA call failed while the worker recovered from a device error: the context cannot be
+                    // trusted, and there is no in-process re-init. A supervisor restarts the process.
+                    eprintln!("dgx-engine: {e:#}; exiting with code {EXIT_WORKER_RESET_FAILED}");
+                    std::process::exit(EXIT_WORKER_RESET_FAILED);
+                }
                 eprintln!("dgx-engine worker stopped: {e:#}");
             }
         })?;
@@ -149,6 +225,9 @@ impl Drop for CudaEngine {
 
 impl Engine for CudaEngine {
     fn submit(self: Arc<Self>, req: GenerateRequest) -> anyhow::Result<RequestHandle> {
+        if let Some(why) = self.counts.ple_failure() {
+            anyhow::bail!("engine failed: the PLE reader failed: {why}");
+        }
         let ticket = self.queue.enter()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -180,8 +259,74 @@ impl Engine for CudaEngine {
         self.counts.spec.lock().unwrap().clone()
     }
 
-    /// The worker thread runs and has entered its round loop.
+    fn degraded(&self) -> Option<String> {
+        match self.counts.ple_failure() {
+            Some(why) => Some(format!("failed: the PLE reader failed: {why}")),
+            None => self.counts.robust.degraded_text(),
+        }
+    }
+
+    fn robust_counters(&self) -> dgx_server::engine::RobustCounters {
+        self.counts.robust.counters()
+    }
+
+    /// The worker thread runs and has entered its round loop, and the PLE reader has not failed.
     fn healthy(&self) -> bool {
-        self.counts.ready.load(Ordering::Acquire) && self.worker.lock().unwrap().as_ref().is_some_and(|w| !w.is_finished())
+        self.counts.ready.load(Ordering::Acquire)
+            && self.counts.ple_failure().is_none()
+            && self.worker.lock().unwrap().as_ref().is_some_and(|w| !w.is_finished())
+    }
+}
+
+/// The page reserve against the rounds in flight.
+#[cfg(test)]
+mod page_reserve_tests {
+    use dgx_sched::lane::{LaneParams, Mailbox};
+    use dgx_sched::prefix::BLOCK;
+    use dgx_sched::sched::{Config, Scheduler};
+
+    /// The widest copy window (31, the cap in [`crate::seq_rows`]) plus one row: 32 rows a round.
+    const MAX_COPY_SEQ_ROWS: usize = 31 + 1;
+
+    #[test]
+    fn the_default_page_reserve_covers_two_rounds_at_the_widest_copy_window() {
+        crate::page_reserve_covers(MAX_COPY_SEQ_ROWS, 32).unwrap();
+        crate::page_reserve_covers(8 + 1, 32).unwrap();
+    }
+
+    #[test]
+    fn the_reserve_holds_up_to_round_tokens_plus_one_page_and_fails_one_past_it() {
+        for rt in [32, 64] {
+            crate::page_reserve_covers((rt + BLOCK) / 2, rt).unwrap();
+            let e = crate::page_reserve_covers((rt + BLOCK) / 2 + 1, rt).unwrap_err().to_string();
+            assert!(!e.contains('\n'), "one line: {e}");
+        }
+    }
+
+    #[test]
+    fn a_copy_window_of_64_fails_at_startup_with_one_line() {
+        let e = crate::page_reserve_covers(64 + 1, 32).unwrap_err().to_string();
+        assert!(!e.contains('\n'), "one line: {e}");
+        assert!(e.contains("2 x seq_rows 65") && e.contains("DGX_ROUND_TOKENS 32"), "{e}");
+    }
+
+    /// The scheduler itself: after admission and at every length a lane decodes to, its pages hold the worst write of
+    /// two rounds in flight at the widest copy window (len + 2 x 32 - 1), up to the last token of max_tokens.
+    #[test]
+    fn scheduler_pages_hold_two_rounds_in_flight_at_the_widest_copy_window() {
+        let rt = dgx_sched::sched::round_tokens();
+        crate::page_reserve_covers(MAX_COPY_SEQ_ROWS, rt).unwrap();
+        for (l, m) in [(1usize, 1usize), (63, 1), (64, 64), (1000, 23), (1983, 64), (5000, 700)] {
+            let mut s = Scheduler::new(Config { pages: 600, pages_per_lane: 260, snapshots: 4 });
+            let mut mb = Box::<Mailbox>::default();
+            let p: Vec<u32> = (0..l as u32).map(|i| 1000 + i % 97).collect();
+            let a = s.admit_reserving(1, &p, m).unwrap();
+            s.start(&mut mb, a.lane, LaneParams::default());
+            for len in l..=l + m {
+                assert!(s.grow(a.lane, len).is_some(), "grow at {len} (prompt {l}, max_tokens {m})");
+                let cap = s.page_rows[a.lane].len() * BLOCK;
+                assert!(cap >= len + 2 * MAX_COPY_SEQ_ROWS, "prompt {l}, max_tokens {m}, len {len}: pages hold {cap} positions, the worst write is {}", len + 2 * MAX_COPY_SEQ_ROWS - 1);
+            }
+        }
     }
 }

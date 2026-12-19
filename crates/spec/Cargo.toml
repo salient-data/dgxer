@@ -12,6 +12,7 @@ dgx-loader.workspace = true
 dgx-model.workspace = true
 dgx-moe.workspace = true
 dgx-ple.workspace = true
+dgx-shapes.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -5,15 +5,19 @@ Computes, in NumPy and float64, the outputs of one sparse MoE block of the
 target model (router, routed experts and gated shared expert) from the
 checkpoint's weights and config:
 
-- router: ``gate`` (BF16 [512, 2560]) logits; softmax over 512 experts
-  (``scoring_func="softmax"``), top-10, renormalised (``norm_topk_prob``);
+- router: ``gate`` (BF16 [NEXP, HID]) logits; softmax over NEXP experts
+  (``scoring_func="softmax"``), top-TOPK, renormalised (``norm_topk_prob``);
+  NEXP, TOPK, HID, INTER come from the checkpoint's config.json (reference_common/shapes.py);
 - routed expert e: ``down(silu(gate(x)) * up(x))`` with NVFP4 weights
   dequantised as E2M1 code x E4M3 block scale (16 inputs) x weight_scale_2
   (low nibble = even element); activations stay BF16
-  (W4A16), so ``input_scale`` is not used;
+  (W4A16), so ``input_scale`` is not used. A Qwen4 checkpoint (compressed-tensors) is read
+  through reference_common/ckpt.py in the same ModelOpt convention (scale2 = 1 / weight_global_scale);
 - shared expert: the same MLP on BF16 weights quantised to FP8 E4M3 with one
   FP32 scale per 128x128 block (scale = amax / 448, round to nearest even),
-  the engine's format, times ``sigmoid(shared_expert_gate(x))``.
+  the engine's format, times ``sigmoid(shared_expert_gate(x))``. Qwen4's shared expert is
+  FP8 per output channel in the checkpoint: it is used as stored, FP8 value x row scale,
+  not requantised (QWEN4-PENDING: matches PACK-PLAN 2b);
 
 The SwiGLU output is rounded to BF16 before the down projection, as in the
 kernel. Everything else is float64.
@@ -26,7 +30,6 @@ Usage: python moe_ref.py <checkpoint_dir> <out_fixture.bin>
 Needs numpy and ml_dtypes.
 """
 
-import json
 import struct
 import sys
 from pathlib import Path
@@ -34,47 +37,41 @@ from pathlib import Path
 import ml_dtypes
 import numpy as np
 
-LAYERS = [0, 23, 47]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "reference_common"))
+import ckpt as rc  # noqa: E402
+import shapes as rs  # noqa: E402
+
+# The shape-dependent values below are set by configure(S) from the checkpoint's config.json.
+LAYERS = None  # layers sampled: first, a middle one that exists in both models, last
 ROWS = [1, 2, 5, 10, 20, 32]
 # Distinct routed experts per layer for the forced plans: rows 1..20 follow the
 # measured means (N=1 k=0..4, N=2 k=4, N=4 k=4); 32 rows extrapolates.
-FORCED_DISTINCT = {1: 10, 2: 16, 5: 31, 10: 57, 20: 98, 32: 140}
-HID, INTER, NEXP, TOPK = 2560, 640, 512, 10
+FORCED_DISTINCT_BY_MODEL = {
+    "qwen38": {1: 10, 2: 16, 5: 31, 10: 57, 20: 98, 32: 140},
+    # QWEN4-ESTIMATE: no measured plans exist for Qwen4 (8 of 256 experts a token). Each value is
+    # Qwen3.8's fraction of the most distinct experts possible (rows x TOPK: 1.0, 0.8, 0.62, 0.57,
+    # 0.49, 0.44) applied to Qwen4's rows x 8, rounded. Each stays within [TOPK, min(NEXP, rows x TOPK)].
+    "qwen4": {1: 8, 2: 13, 5: 25, 10: 46, 20: 78, 32: 112},
+}
+FORCED_DISTINCT = None
+HID = INTER = NEXP = TOPK = None
 SEED = 20261017
 MAGIC = 0x31454F4D  # "MOE1"
 
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float64)
 
-
-def read_headers(ckpt: Path):
-    out = {}
-    for path in sorted(ckpt.glob("*.safetensors")):
-        with open(path, "rb") as f:
-            n = struct.unpack("<Q", f.read(8))[0]
-            header = json.loads(f.read(n))
-        header.pop("__metadata__", None)
-        for name, info in header.items():
-            s, e = info["data_offsets"]
-            out[name] = (path, 8 + n + s, e - s, info["dtype"], info["shape"])
-    return out
+Ckpt = rc.Checkpoint  # the siblings (moe_prefill_ref, moe_row_ref) take their checkpoint reader from here
 
 
-class Ckpt:
-    def __init__(self, path):
-        self.h = read_headers(Path(path))
-
-    def raw(self, name):
-        path, off, nb, dtype, shape = self.h[name]
-        with open(path, "rb") as f:
-            f.seek(off)
-            b = f.read(nb)
-        assert len(b) == nb
-        return b, dtype, shape
-
-    def tensor(self, name):
-        b, dtype, shape = self.raw(name)
-        dt = {"BF16": ml_dtypes.bfloat16, "U8": np.uint8, "F8_E4M3": ml_dtypes.float8_e4m3fn, "F32": np.float32}[dtype]
-        return np.frombuffer(b, dt).reshape(shape)
+def configure(S):
+    """Set the module's shape-dependent values from a reference_common.shapes.Shapes."""
+    global LAYERS, FORCED_DISTINCT, HID, INTER, NEXP, TOPK
+    HID, INTER, NEXP, TOPK = S.hidden, S.inter, S.nexp, S.topk
+    # 0, 23 and the last layer (47 at Qwen3.8: unchanged there; 39 at Qwen4, which has no layer 47).
+    LAYERS = [0, 23, S.layers - 1]
+    FORCED_DISTINCT = FORCED_DISTINCT_BY_MODEL[S.model]
+    for rows, d in FORCED_DISTINCT.items():
+        assert TOPK <= d <= min(NEXP, rows * TOPK), (rows, d)
 
 
 def bf16_round(a):
@@ -82,12 +79,21 @@ def bf16_round(a):
 
 
 def dequant_nvfp4(ck, name):
-    w = ck.tensor(name + ".weight")  # [N, K/2] u8
-    s = ck.tensor(name + ".weight_scale").astype(np.float64)  # [N, K/16]
-    s2 = float(ck.tensor(name + ".weight_scale_2"))
+    w, s, s2, _ = ck.nvfp4(name)  # w [N, K/2] u8; s [N, K/16] E4M3; s2 in ModelOpt convention
+    s = s.astype(np.float64)  # [N, K/16]
+    s2 = float(s2)
     codes = np.stack([w & 0x0F, w >> 4], axis=-1).reshape(w.shape[0], -1)  # low nibble first
     vals = E2M1[codes]
     return vals * np.repeat(s, 16, axis=1) * s2
+
+
+def shared_weight(ck, name):
+    """The shared expert's weight as float64: BF16 weights go through the engine's FP8 128x128
+    block quantisation; Qwen4's FP8 per-channel weights are used as stored."""
+    d = ck.dense(name)
+    if d.is_bf16:
+        return quant_fp8_block(d.w)  # d.w holds the BF16 values exactly, as the bf16 tensor did
+    return d.dequant_f64()  # QWEN4-PENDING: matches PACK-PLAN 2b
 
 
 def quant_fp8_block(w):
@@ -113,7 +119,7 @@ def mlp(wg, wu, wd, x):
 
 
 def route(wr, wsg, x):
-    logits = x @ wr.T  # [R, 512]
+    logits = x @ wr.T  # [R, NEXP]
     m = logits.max(axis=1, keepdims=True)
     p = np.exp(logits - m)
     p /= p.sum(axis=1, keepdims=True)
@@ -140,6 +146,7 @@ def forced_ids(rng, rows, distinct):
 
 
 def main():
+    configure(rs.init(sys.argv[1]))
     ck = Ckpt(sys.argv[1])
     out_path = Path(sys.argv[2])
     rng = np.random.default_rng(SEED)
@@ -174,7 +181,7 @@ def main():
                     # Accumulate in rank order per row, like the kernel's final sum.
                     for i, (r, k) in enumerate(zip(rr, kk)):
                         c.setdefault("parts", {})[(r, k)] = y[i]
-        sg, su, sd = (quant_fp8_block(ck.tensor(f"{pre}shared_expert.{p}.weight")) for p in ("gate_proj", "up_proj", "down_proj"))
+        sg, su, sd = (shared_weight(ck, f"{pre}shared_expert.{p}.weight") for p in ("gate_proj", "up_proj", "down_proj"))
         for c in layer_cases:
             ys = mlp(sg, su, sd, c["x"])
             for r in range(c["rows"]):

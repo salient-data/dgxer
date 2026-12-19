@@ -16,23 +16,68 @@ pub static FATBIN: &[u8] = &FATBIN_ALIGNED.0;
 pub const GDN_STEP_SMEM: u32 = 74752;
 /// Dynamic shared memory of the QSA prefill kernels (qsa_prefill.cu: SC_SMEM, AttLayout<KV>::SMEM).
 pub const QSA_PF_SCORE_SMEM: u32 = 52224;
-/// Dynamic shared bytes of `qsa_pf_topk_sb`, checked by a static_assert in qsa_prefill.cu.
-pub const QSA_PF_TOPK_SB_SMEM: u32 = 31856;
-pub const QSA_PF_ATTEND_KV8_SMEM: u32 = 92672;
-pub const QSA_PF_ATTEND_KV16_SMEM: u32 = 100096;
+/// Dynamic shared bytes of `qsa_pf_topk_sb` (SB_SMEM in qsa_prefill.cu): SB_CAP 2816 u64 candidate slots, the
+/// SB_WORDS = MAX_CTX / 4 / 32 mask words, 260 histogram ints, 8 warp ints and 64 bytes. It follows MAX_CTX, not the
+/// model: 22528 + 8192 + 1040 + 32 + 64 = 31856 for both models at MAX_CTX 262144.
+pub const QSA_PF_TOPK_SB_SMEM: u32 = (2816 * 8 + (dgx_shapes::MAX_CTX / 4 / 32) * 4 + 260 * 4 + 8 * 4 + 64) as u32;
+const _: () = assert!(dgx_shapes::MAX_CTX != 262144 || QSA_PF_TOPK_SB_SMEM == 31856, "qsa_pf_topk_sb shared memory mirror");
+
+/// `AttLayout<KV>::SMEM` of qsa_prefill.cu for `rows` query rows per CTA (AttCfg::ROWS) and `esz` bytes per KV
+/// element: Q_BYTES + K_BYTES + V_BYTES + 4096, with Q_BYTES = rows * GROUP * (HEAD_DIM + 8) * 2,
+/// K_BYTES = 64 * (HEAD_DIM * esz + 16) and V_BYTES = HEAD_DIM * (64 * esz + 16).
+const fn qsa_pf_attend_smem(rows: usize, esz: usize) -> usize {
+    let hd = dgx_shapes::HEAD_DIM;
+    rows * dgx_shapes::GROUP * (hd + 8) * 2 + 64 * (hd * esz + 16) + hd * (64 * esz + 16) + 1024 * 4
+}
+/// FP8 KV (ROWS 8, 1 byte): Qwen3.8 50688 + 17408 + 20480 + 4096 = 92672; Qwen4 33792 + 17408 + 20480 + 4096 = 75776.
+pub const QSA_PF_ATTEND_KV8_SMEM: u32 = qsa_pf_attend_smem(dgx_shapes::T_QSA_PF_ROWS_KV8, 1) as u32;
+/// BF16 KV (ROWS 4, 2 bytes): Qwen3.8 25344 + 33792 + 36864 + 4096 = 100096; Qwen4 16896 + 33792 + 36864 + 4096 = 91648.
+pub const QSA_PF_ATTEND_KV16_SMEM: u32 = qsa_pf_attend_smem(dgx_shapes::T_QSA_PF_ROWS_KV16, 2) as u32;
+const _: () = assert!(QSA_PF_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 75776 } else { 92672 }, "qsa_pf_attend (fp8) shared memory mirror");
+const _: () = assert!(QSA_PF_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 91648 } else { 100096 }, "qsa_pf_attend (bf16) shared memory mirror");
 /// Dynamic shared memory of `ple_pf_kv` (ple_pf::SMEM in ple_prefill.cu).
 pub const PLE_PF_KV_SMEM: u32 = 67584;
 /// Dynamic shared memory of `gdn_chunk_fwd` (SMEM in gdn_chunk.cu).
 pub const GDN_CHUNK_SMEM: u32 = 89856;
-/// Dynamic shared memory of `qsa_attend_kv8` and `qsa_attend_kv16`; set like [`GDN_STEP_SMEM`].
-pub const QSA_ATTEND_KV8_SMEM: u32 = 90140;
-pub const QSA_ATTEND_KV16_SMEM: u32 = 99820;
+/// `AttendSmem<KV>::BYTES` of qsa.cu for `kv_bytes` bytes per KV element (1: FP8, BATCH 192, 3 stages; 2: BF16,
+/// BATCH 96, 2 stages), field by field: the staged K | V tokens, the P and ALPHA tables (LMT m-tiles of 16 rows,
+/// P_STRIDE 40), the ATT_ROWS x 512 u16 selections, the MAX_CTX / 4 / 32 word block bitmap, and the per-batch tables.
+const fn qsa_attend_smem(kv_bytes: usize) -> usize {
+    let (batch, stages) = if kv_bytes == 1 { (192, 3) } else { (96, 2) };
+    let rowb = 2 * dgx_shapes::HEAD_DIM * kv_bytes + 16;
+    let lmt = QSA_QROWS.div_ceil(16);
+    let p = stages * 32 * rowb;
+    let alpha = p + lmt * 16 * 40 * 2;
+    let sel = alpha + lmt * 16 * 4;
+    let map = sel + QSA_ATTEND_ROWS * 512 * 2;
+    let ublk = map + (dgx_shapes::MAX_CTX / 4 / 32) * 4;
+    let off = ublk + batch * 4;
+    let tmask = off + batch * 4 * 8;
+    let tm = tmask + batch * 4 * 2;
+    let key = tm + batch * 4 * 2;
+    let order = key + batch * 4;
+    let cmask = order + batch * 4;
+    let page = cmask + batch * 4 / 32 * 4;
+    let rows = page + batch * 4;
+    let warp = rows + 3 * QSA_ATTEND_ROWS * 4;
+    warp + 33 * 4 + 12
+}
+/// Dynamic shared memory of `qsa_attend_kv8` and `qsa_attend_kv16`; set like [`GDN_STEP_SMEM`]. Qwen3.8 (LMT 7):
+/// 90140 and 99820. Qwen4 (LMT 5, two m-tiles of 1344 bytes fewer): 87452 and 97132.
+pub const QSA_ATTEND_KV8_SMEM: u32 = qsa_attend_smem(1) as u32;
+pub const QSA_ATTEND_KV16_SMEM: u32 = qsa_attend_smem(2) as u32;
+const _: () = assert!(QSA_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 87452 } else { 90140 }, "qsa_attend (fp8) shared memory mirror");
+const _: () = assert!(QSA_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 97132 } else { 99820 }, "qsa_attend (bf16) shared memory mirror");
 /// Ints of `qsa_select_topk` scratch per row; zero it once, each launch leaves it zeroed.
 pub const QSA_TOPK_SCRATCH_PER_ROW: usize = 4096 + 2 * 8 + 1 + 8192;
-/// Floats of `qsa_attend_*` scratch per sequence: 2 kv heads x 24 splits x 108 query rows x (128 + 2).
-pub const QSA_ATTEND_PART_PER_SEQ: usize = 2 * 24 * 108 * 130;
+/// Floats of `qsa_attend_*` scratch per sequence: NKV kv heads x 24 splits x QROWS (ATT_ROWS x GROUP) query
+/// rows x (HEAD_DIM / 2 + 2) (qsa.cu PART_ROW). Qwen3.8: 2 x 24 x 108 x 130.
+pub const QSA_ATTEND_PART_PER_SEQ: usize =
+    dgx_shapes::NKV * 24 * (QSA_ATTEND_ROWS * dgx_shapes::GROUP) * (dgx_shapes::HEAD_DIM / 2 + 2);
 /// Verify rows of one sequence that `qsa_attend_*` serves in one piece (qsa::ATT_ROWS).
 pub const QSA_ATTEND_ROWS: usize = 9;
+/// Query rows per kv head of `qsa_attend_*` (qsa.cu QROWS = ATT_ROWS x GROUP): the merge grid's x.
+pub const QSA_QROWS: usize = QSA_ATTEND_ROWS * dgx_shapes::GROUP;
 
 /// Attention pieces per sequence for forwards of up to `seq_rows` rows of one sequence:
 /// 1 (the plain `qsa_attend_*`), 2 (`_p2`, up to 18 rows) or 4 (`_p4`, up to 36 rows).
@@ -75,6 +120,10 @@ pub mod names {
     pub const GEMV_PACK_FP8: &CStr = c"gemv_pack_fp8";
     /// `gemv_pack_fp8_pow2`: as `gemv_pack_fp8` with power-of-two block scales (MXFP8 sources).
     pub const GEMV_PACK_FP8_POW2: &CStr = c"gemv_pack_fp8_pow2";
+    /// `gemv_pack_fp8_codes(const u8* src, int rows, int K, i64 lds, uint4* dst, f32* scales, int strip0)`: per-channel
+    /// FP8 codes into the strip layout unchanged, block scales 1 (the row scales are applied by the kernels). Grid and
+    /// block as `gemv_pack_fp8`. Built only for Qwen4 (DGX_MODEL=2).
+    pub const GEMV_PACK_FP8_CODES: &CStr = c"gemv_pack_fp8_codes";
     /// `mxfp8_to_bf16(const u8* w, const u8* scales, i64 n, bf16* out)`: E4M3 values with one
     /// UE8M0 scale per 32 elements, expanded exactly to BF16.
     pub const MXFP8_TO_BF16: &CStr = c"mxfp8_to_bf16";
@@ -87,7 +136,9 @@ pub mod names {
     /// int ldinj, f32* partial, u32* counters)`; K = 6144, N = 2560.
     pub const GEMV_PROJ_OUT: [&CStr; 3] = [c"gemv_proj_out_m8", c"gemv_proj_out_m16", c"gemv_proj_out_m32"];
     /// `gemv_lm_head_m{8,16,32}(w, scales, int vocab, const bf16* x, int ldx, int M, f32* logits, int ldl,
-    /// u32* cand_key, u32* cand_idx, float2* stats, u32* counter, f32* top_logit, u32* top_idx, f32* lse)`.
+    /// u32* cand_key, u32* cand_idx, float2* stats, u32* counter, f32* top_logit, u32* top_idx, f32* lse,
+    /// int real_vocab)`. Logit columns >= `real_vocab` (<= `vocab`; the tokenizer's id limit) are stored as -inf, so
+    /// they rank last in the top-64 and add nothing to `lse`; pass `vocab` for none.
     pub const GEMV_LM_HEAD: [&CStr; 3] = [c"gemv_lm_head_m8", c"gemv_lm_head_m16", c"gemv_lm_head_m32"];
     /// `hc_pre_m{8,16,32}(const bf16* X, int ldX, int M, const bf16* norm_w, wd, sd, int down_strips, wu, su,
     /// bf16* block_in, int ldb, bf16* inj, f32 eps, f32* P, f32* rrms, bf16* act, u32* barrier)`.
@@ -138,14 +189,23 @@ pub mod names {
 
     // PLE layer (kernels/ple.cu). Rows R <= 32; C = 10240, H = 2560; BF16 as u16.
     /// `ple_gather(const uint4* cache, const u32* slots /*[R][16]*/, uint4* e8 /*[R][2560] fp8*/)`; grid R x 160 threads.
+    /// At Qwen4 the rows are BF16: `e8` is [R][4096] bytes and the grid R x 256 threads (`dgx_shapes::PLE_ROW_BYTES`).
     pub const PLE_GATHER: &CStr = c"ple_gather";
-    /// `ple_gather_nvfp4(cache, slots, uint4* e4 /*[R][1536] NVFP4 rows*/)`; grid R x 96 threads.
+    /// `ple_gather_nvfp4(cache, slots, uint4* e4 /*[R][1536] NVFP4 rows*/)`; grid R x 96 threads. Qwen3.8 build only
+    /// (not compiled at Qwen4, so never look it up there).
     pub const PLE_GATHER_NVFP4: &CStr = c"ple_gather_nvfp4";
     /// `ple_kv_nvfp4`: as `ple_kv` on `ple_gather_nvfp4` output, `scale` = weight_scale_2;
-    /// dynamic shared memory ceil(R/8) * 8 * 1552 bytes.
+    /// dynamic shared memory ceil(R/8) * 8 * 1552 bytes. Qwen3.8 build only.
     pub const PLE_KV_NVFP4: &CStr = c"ple_kv_nvfp4";
+    /// `ple_gather_f8(cache, slots, uint4* e8 /*[R][2048] FP8*/)`; grid R x 128 threads, 128-byte cache slots.
+    /// FP8 E4M3 PLE rows in a Qwen4 build (NVIDIA checkpoint). Qwen4 build only (not compiled at Qwen3.8).
+    pub const PLE_GATHER_F8: &CStr = c"ple_gather_f8";
+    /// `ple_kv_f8`: as `ple_kv` on `ple_gather_f8` output; `scale` = the table scale (BF16-exact), value =
+    /// bf16_rne(f32(e4m3) * scale); no dynamic shared memory. Qwen4 build only.
+    pub const PLE_KV_F8: &CStr = c"ple_kv_f8";
     /// `ple_kv(const u8* e8, float scale, const uint4* w_tiled, bf16* key /*[R][C]*/, bf16* value /*[R][H]*/, u32 rows)`;
     /// weights tiled by `dgx_ple::kv_weights::tile`; grid 48 x 544 threads, dynamic smem `ceil(R/8) * 8 * 2624` bytes.
+    /// At Qwen4 (BF16 rows, `scale` unused): grid 48 x 448 threads, no dynamic shared memory.
     pub const PLE_KV: &CStr = c"ple_kv";
     /// `ple_gate(key, value, x, norm_key, norm_query, norm_conv, bf16* gated, bf16* normed, float eps)`; grid (R, 4) x 256.
     pub const PLE_GATE: &CStr = c"ple_gate";
@@ -189,6 +249,11 @@ pub mod names {
     /// `mtp_draft_pick(seqs, rows, const i32* step, i32* tokens, i32* q_ids, f32* q_p, i32* next_tok, f32* cum_q,
     /// i32* ring, int ring_stride, const u32* skip /*null: none; skip[s] != 0: no draft (copied)*/)`; grid S x 64.
     pub const MTP_DRAFT_PICK: &CStr = c"mtp_draft_pick";
+
+    /// `nonfinite_scan(const u8* base, u64 bytes_per_region, const u32* regions, u32 n_regions, u32 kind /*0 FP8 E4M3,
+    /// 1 BF16*/, u32* flag)`: sets *flag if any element of the listed regions is non-finite (kernels/nonfinite.cu;
+    /// the prefix cache's insert check). Grid (n_regions, any) x 256.
+    pub const NONFINITE_SCAN: &CStr = c"nonfinite_scan";
 
     // Copy drafts (kernels/copy.cu, copy.cuh; host side dgx_engine::copy_index).
     /// `copy_index_clear(u32* table, i64 words)`; any grid.
@@ -280,7 +345,9 @@ pub mod names {
     /// PLE key/value projection for prefill (ple_prefill.cu): `(e8, scale, rows, w_tiled, key, value)`,
     /// grid (ceil(rows / 256), 100) x 256, [`PLE_PF_KV_SMEM`](super::PLE_PF_KV_SMEM) bytes
     pub const PLE_PF_KV: &CStr = c"ple_pf_kv";
-    /// `ple_pf_kv_nvfp4`: as `ple_pf_kv` on `ple_gather_nvfp4` output, `scale` = weight_scale_2.
+    /// `ple_pf_kv_f8`: as `ple_pf_kv` on `ple_gather_f8` output ([rows][2048] FP8), `scale` = the table scale. Qwen4 build only.
+    pub const PLE_PF_KV_F8: &CStr = c"ple_pf_kv_f8";
+    /// `ple_pf_kv_nvfp4`: as `ple_pf_kv` on `ple_gather_nvfp4` output, `scale` = weight_scale_2. Qwen3.8 build only.
     pub const PLE_PF_KV_NVFP4: &CStr = c"ple_pf_kv_nvfp4";
     /// QSA prefill (qsa_prefill.cu), one sequence: grid (ceil(T / 16), ceil(vis_max / 128)) x 256,
     /// [`QSA_PF_SCORE_SMEM`](super::QSA_PF_SCORE_SMEM) bytes

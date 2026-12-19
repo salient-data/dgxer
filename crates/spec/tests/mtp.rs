@@ -34,7 +34,8 @@ impl Arr {
 }
 
 fn fixture() -> HashMap<String, Arr> {
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mtp_ref.bin")).unwrap();
+    let path = format!("{}/tests/data/{}mtp_ref.bin", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
     let mut p = &bytes[..];
     let mut take = |n: usize| {
         let (a, b) = p.split_at(n);
@@ -192,7 +193,8 @@ fn pre_fc_fc_and_combine_match_reference() {
         let f = names::GEMV_IN[dense::variant(rows_in)];
         let a = (w.device_ptr(), s.device_ptr(), strips as i32, xd.device_ptr(), H as i32, rows_in as i32, out.device_ptr(), H as i32);
         let cfg = LaunchConfig { grid: (dense::GRID, 1, 1), block: (dense::IN_THREADS, 1, 1), shared_mem_bytes: 0, pdl: true };
-        e.launch(f, cfg, &mut args![a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7]);
+        // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
+        dgx_gpu::launch_plus!(e, f, cfg, dgx_shapes::IS_QWEN4, 0u64; a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7);
         let (ulp, n, rel) = compare(&as_f(out.to_vec().unwrap()), &as_f(fx[want].get::<u16>()));
         eprintln!("{name}: max {ulp:.1} ulp, {n} of {} differ, rel L2 {rel:.1e}", rows_in * H);
         assert!(rel < 2e-3, "{name}");

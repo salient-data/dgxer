@@ -11,6 +11,10 @@
 //!   output rounding, at least 8 times closer than the one-term FP8 weight.
 //!
 //! Needs a GPU; GPU memory stays under 1 GB.
+//!
+//! Qwen3.8 builds only: the BF16-dense x2 option and these tests' shapes (`dense::HC_DOWN_STRIPS`, the 324 x 10240
+//! down projection) are Qwen3.8's. On a `DGX_MODEL=qwen4` build every test prints [`NA_QWEN4`] and returns before
+//! touching CUDA, and `dense_x2_model_scope` (no GPU, not ignored) says which case applies.
 
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -37,6 +41,24 @@ fn env() -> Env {
     Env { ctx, module, stream, _serial: serial }
 }
 
+/// The line every test prints, then returns, on a Qwen4 build (run-fixes.sh reads it as N/A).
+const NA_QWEN4: &str = "dense_x2: N/A on DGX_MODEL=qwen4 (the BF16-dense x2 option is Qwen3.8-only)";
+
+/// True (after printing [`NA_QWEN4`]) on a Qwen4 build: the calling test must return.
+fn na_on_qwen4() -> bool {
+    if dgx_shapes::IS_QWEN4 {
+        println!("{NA_QWEN4}");
+    }
+    dgx_shapes::IS_QWEN4
+}
+
+#[test]
+fn dense_x2_model_scope() {
+    if !na_on_qwen4() {
+        println!("dense_x2: runs on DGX_MODEL=qwen38 (7 GPU tests, ignored unless --ignored)");
+    }
+}
+
 fn upload<T: Copy>(ctx: &Arc<Context>, v: &[T]) -> DeviceBuffer<T> {
     let mut b = DeviceBuffer::alloc(ctx, v.len()).unwrap();
     b.copy_from_host(v).unwrap();
@@ -51,6 +73,11 @@ fn zeros<T: Copy>(ctx: &Arc<Context>, n: usize) -> DeviceBuffer<T> {
 
 fn cfg(threads: u32, smem: u32) -> LaunchConfig {
     LaunchConfig { grid: (dense::GRID, 1, 1), block: (threads, 1, 1), shared_mem_bytes: smem, pdl: true }
+}
+
+/// The `gemv_proj_out_*` launch: PROJ_OUT_GRID blocks (48 at Qwen3.8, as GRID; 32 at Qwen4).
+fn cfg_po(threads: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), ..cfg(threads, smem) }
 }
 
 // --- data ------------------------------------------------------------------------
@@ -202,12 +229,18 @@ fn pack_case(rows: usize, k: usize, seed: u64) {
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn pack_fp8x2_rebuilds_bf16_k2560() {
+    if na_on_qwen4() {
+        return;
+    }
     pack_case(300, 2560, 1);
 }
 
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn pack_fp8x2_rebuilds_bf16_k320() {
+    if na_on_qwen4() {
+        return;
+    }
     // K % 128 == 64: the last scale block is 128 x 64.
     pack_case(300, 320, 2);
 }
@@ -221,7 +254,8 @@ fn gemv_in_run(e: &Env, f: &CStr, w: &Packed, x: &DeviceBuffer<u16>, m: usize) -
     let f = e.module.function(f).unwrap();
     let (wp, sp, st, xp, ldx, mm, op, ldo) =
         (wd.device_ptr(), sd.device_ptr(), w.strips as i32, x.device_ptr(), 2560i32, m as i32, out.device_ptr(), n as i32);
-    unsafe { e.stream.launch(&f, &cfg(dense::IN_THREADS, 0), &mut args![wp, sp, st, xp, ldx, mm, op, ldo]).unwrap() };
+    // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
+    unsafe { dgx_gpu::launch_plus!(e.stream, &f, &cfg(dense::IN_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64; wp, sp, st, xp, ldx, mm, op, ldo).unwrap() };
     e.stream.synchronize().unwrap();
     out.to_vec().unwrap()
 }
@@ -229,6 +263,9 @@ fn gemv_in_run(e: &Env, f: &CStr, w: &Packed, x: &DeviceBuffer<u16>, m: usize) -
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn gemv_in_x2_reads_both_terms() {
+    if na_on_qwen4() {
+        return;
+    }
     let e = env();
     let mut rng = Rng(3);
     let (rows, k) = (2048, 2560);
@@ -246,6 +283,9 @@ fn gemv_in_x2_reads_both_terms() {
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn proj_out_x2_reads_both_terms() {
+    if na_on_qwen4() {
+        return;
+    }
     let e = env();
     let mut rng = Rng(4);
     const W: usize = 10240;
@@ -264,9 +304,9 @@ fn proj_out_x2_reads_both_terms() {
             inj.device_ptr(), 4i32, partial.device_ptr(), counters.device_ptr(),
         );
         unsafe {
-            e.stream
-                .launch(&f, &cfg(dense::PROJ_OUT_THREADS, 0), &mut args![wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp])
-                .unwrap()
+            dgx_gpu::launch_plus!(e.stream, &f, &cfg_po(dense::PROJ_OUT_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
+                wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp)
+            .unwrap()
         };
         e.stream.synchronize().unwrap();
         assert!(counters.to_vec().unwrap().iter().all(|&c| c == 0), "counters not reset");
@@ -284,6 +324,9 @@ fn proj_out_x2_reads_both_terms() {
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn lm_head_x2_reads_both_terms() {
+    if na_on_qwen4() {
+        return;
+    }
     let e = env();
     let mut rng = Rng(5);
     // A small vocabulary: 48 blocks of 32 strips (256 logits each, above the 64 candidates per block).
@@ -300,14 +343,14 @@ fn lm_head_x2_reads_both_terms() {
         let logits = zeros::<f32>(&e.ctx, m * vocab);
         let (tv, ti, lse) = (zeros::<f32>(&e.ctx, m * k), zeros::<u32>(&e.ctx, m * k), zeros::<f32>(&e.ctx, m));
         let f = e.module.function(f).unwrap();
-        let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp) = (
+        let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rv) = (
             wd.device_ptr(), sd.device_ptr(), vocab as i32, x.device_ptr(), 2560i32, m as i32, logits.device_ptr(),
             vocab as i32, ck.device_ptr(), ci.device_ptr(), st.device_ptr(), counter.device_ptr(), tv.device_ptr(),
-            ti.device_ptr(), lse.device_ptr(),
+            ti.device_ptr(), lse.device_ptr(), vocab as i32,
         );
         unsafe {
             e.stream
-                .launch(&f, &cfg(dense::LM_HEAD_THREADS, 0), &mut args![wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp])
+                .launch(&f, &cfg(dense::LM_HEAD_THREADS, 0), &mut args![wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rv])
                 .unwrap()
         };
         e.stream.synchronize().unwrap();
@@ -330,6 +373,9 @@ fn lm_head_x2_reads_both_terms() {
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn hc_pre_x2_reads_both_terms() {
+    if na_on_qwen4() {
+        return;
+    }
     let e = env();
     let mut rng = Rng(6);
     // Down: 320 rows plus 4 injection rows (41 strips, the layer mixers' layout); up: 10240 x 320.
@@ -381,6 +427,9 @@ fn hc_pre_x2_reads_both_terms() {
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn gemv_in_x2_matches_the_bf16_product() {
+    if na_on_qwen4() {
+        return;
+    }
     let e = env();
     let mut rng = Rng(8);
     let (rows, k, m) = (1024, 2560, 8);

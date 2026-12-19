@@ -167,6 +167,25 @@ pub struct SpecCounters {
     pub accepted_per_pos: Vec<u64>,
 }
 
+/// Errors the engine contained instead of stopping, exported on `/metrics` as
+/// `dgx_worker_resets_total` and `dgx_lane_errors_total{kind=...}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RobustCounters {
+    /// Times the worker reset itself after a device error it could not attribute to a lane.
+    pub worker_resets: u64,
+    /// Requests stopped for a non-finite value in their output.
+    pub lane_errors_nonfinite: u64,
+    /// Requests stopped for a catch-up overflow in their lane. Reserved: a catch-up overflow cannot happen, and the
+    /// device has no per-lane word for one, so this stays 0.
+    pub lane_errors_catchup: u64,
+    /// Finished turns the prefix cache did not take because the insert check found a non-finite value.
+    pub nonfinite_cache_rejects: u64,
+    /// Prompt-end snapshots not cached because the insert check found a non-finite value.
+    pub prompt_snap_rejected: u64,
+    /// Prompt-end snapshots not cached because the lane's check slot was busy (unreachable by design).
+    pub prompt_snap_check_busy: u64,
+}
+
 /// The limits of an engine's waiting queue: the requests submitted and not yet
 /// admitted to a lane.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -308,5 +327,15 @@ pub trait Engine: Send + Sync + 'static {
     /// while it is false.
     fn healthy(&self) -> bool {
         true
+    }
+    /// Why the engine is degraded while it still serves: after a worker reset, until enough
+    /// rounds finish clean. `/health` stays 200 and says `degraded: worker reset at <time>,
+    /// <reason>`. None: not degraded.
+    fn degraded(&self) -> Option<String> {
+        None
+    }
+    /// Counters of the errors the engine contained (`/metrics`).
+    fn robust_counters(&self) -> RobustCounters {
+        RobustCounters::default()
     }
 }

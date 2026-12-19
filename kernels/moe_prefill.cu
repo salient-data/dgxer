@@ -44,6 +44,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include "nvfp4_actquant.cuh"
+#include "shapes.cuh"
 
 #define MOE_PF_MAX_ROWS 16384
 #define MOE_PF_ROWS_PER_BLOCK 256  // moe_pf_count / moe_pf_place
@@ -72,6 +73,10 @@ struct MoePfPlan {
     int item_unit[MOE_NEXP + 1];    // first gate-up unit of the item (x2 for down)
     int expert_count[MOE_NEXP];
 };
+
+// The GEMM units split the slices into groups of MOE_PF_NS (one per warp): gate-up MOE_A_UNITS / NS
+// groups, down MOE_B_UNITS / NS. Qwen3.8: 40 / 8 = 5, 80 / 8 = 10. Qwen4: 32 / 8 = 4, 64 / 8 = 8.
+static_assert(MOE_A_UNITS % MOE_PF_NS == 0 && MOE_B_UNITS % MOE_PF_NS == 0, "moe_pf: slices must split into whole weight groups");
 
 namespace moepf {
 
@@ -186,11 +191,14 @@ moe_pf_count(const int* __restrict__ ids, int rows, int* __restrict__ block_cnt)
     pdl_launch_dependents();
 }
 
-// moe_pf_scan(block_cnt, nblk, plan, block_base [nblk][512])
-// One block of 512 threads (one per expert): per-block member offsets, items,
-// GEMM unit numbering.
-extern "C" __global__ void __launch_bounds__(512)
+// moe_pf_scan(block_cnt, nblk, plan, block_base [nblk][NEXP])
+// One block of NEXP threads (one per expert; 512 for Qwen3.8, 256 for Qwen4): per-block member offsets,
+// items, GEMM unit numbering. The launch is LaunchConfig::linear(1, NUM_EXPERTS) (crates/moe/src/prefill.rs),
+// so thread e is expert e and no thread indexes past the expert arrays; the lane loops below read
+// EXP_PER_LANE (NEXP / 32) experts per lane of warp 0, which covers all NEXP.
+extern "C" __global__ void __launch_bounds__(MOE_NEXP)
 moe_pf_scan(const int* __restrict__ block_cnt, int nblk, MoePfPlan* __restrict__ P, int* __restrict__ block_base) {
+    static_assert(MOE_NEXP >= 32 && MOE_NEXP % 32 == 0 && MOE_NEXP <= 1024, "moe_pf_scan: one thread per expert, a block of at most 1024 threads, warp 0 scans");
     __shared__ int tot[MOE_NEXP], start[MOE_NEXP], item_of[MOE_NEXP], tiles[MOE_NEXP];
     const int e = threadIdx.x;
     pdl_wait();
@@ -205,7 +213,7 @@ moe_pf_scan(const int* __restrict__ block_cnt, int nblk, MoePfPlan* __restrict__
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x;
         int c = 0, z = 0, m = 0;
-        for (int i = 16 * lane; i < 16 * lane + 16; ++i) {
+        for (int i = dgx_shape::EXP_PER_LANE * lane; i < dgx_shape::EXP_PER_LANE * lane + dgx_shape::EXP_PER_LANE; ++i) {
             c += tot[i];
             z += tot[i] > 0;
             m += (tot[i] + MOE_PF_MT - 1) / MOE_PF_MT;
@@ -217,7 +225,7 @@ moe_pf_scan(const int* __restrict__ block_cnt, int nblk, MoePfPlan* __restrict__
             if (lane >= o) ci += cu, zi += zu, mi += mu;
         }
         int cb = ci - c, zb = zi - z, mb = mi - m;
-        for (int i = 16 * lane; i < 16 * lane + 16; ++i) {
+        for (int i = dgx_shape::EXP_PER_LANE * lane; i < dgx_shape::EXP_PER_LANE * lane + dgx_shape::EXP_PER_LANE; ++i) {
             start[i] = cb;
             item_of[i] = zb;
             tiles[i] = mb;
@@ -228,8 +236,8 @@ moe_pf_scan(const int* __restrict__ block_cnt, int nblk, MoePfPlan* __restrict__
         if (lane == 31) {
             P->n_items = zb;
             // Gate-up: 40 slices / NS weight groups per member tile; down: 80 / NS.
-            P->gu_units = mb * (40 / MOE_PF_NS);
-            P->dn_units = mb * (80 / MOE_PF_NS);
+            P->gu_units = mb * (MOE_A_UNITS / MOE_PF_NS);
+            P->dn_units = mb * (MOE_B_UNITS / MOE_PF_NS);
             P->item_unit[zb] = mb;
         }
     }
@@ -448,13 +456,18 @@ struct LoadDesc {
 // unit overlaps the end of the current one. GU = gate-up (A = quantised rows
 // gathered by member_row, K = 2560, epilogue SwiGLU -> NVFP4 h) or down
 // (A = h of the members in order, K = 640, epilogue BF16 partials).
-template <bool GU>
+// PDN (per-expert down scale, option B): the down projection's activation
+// scale is in_dn_e[e] for expert e instead of one scalar per layer. GU then
+// quantises expert e's h with g2 = 1 / in_dn_e[e] (in place of in_next) and down
+// rescales with in_dn_e[e] (in place of in_a); with PDN false in_dn_e is unused.
+template <bool GU, bool PDN = false>
 __device__ __forceinline__ void gemm(uint8_t* sm, PlanCache& pc, const MoePfPlan* P, const uint8_t* __restrict__ aq,
                                      const uint8_t* __restrict__ as, const int* __restrict__ member_row,
                                      const uint4* __restrict__ wexp, const float* __restrict__ s2, float in_a,
                                      float in_next, uint8_t* __restrict__ hq, uint8_t* __restrict__ hs,
                                      uint16_t* __restrict__ y, const float* __restrict__ row_in,
-                                     const uint8_t* __restrict__ aq2, const uint8_t* __restrict__ as2) {
+                                     const uint8_t* __restrict__ aq2, const uint8_t* __restrict__ as2,
+                                     const float* __restrict__ in_dn_e = nullptr) {
     constexpr int KT = GU ? MOE_HID / 128 : MOE_INTER / 128;
     // Residual pass (gate-up only, aq2 non-null): each unit runs its K tiles twice,
     // over q1 then over q2 = NVFP4(x - q1) against the same weight tiles, into one
@@ -462,7 +475,7 @@ __device__ __forceinline__ void gemm(uint8_t* sm, PlanCache& pc, const MoePfPlan
     const int KS = (GU && aq2) ? 2 * KT : KT;
     constexpr int AROWB = GU ? MOE_HID / 2 : MOE_INTER / 2;
     constexpr int SROWB = GU ? MOE_HID / 16 : MOE_INTER / 16;
-    constexpr int GROUPS = (GU ? 40 : 80) / MOE_PF_NS;
+    constexpr int GROUPS = (GU ? MOE_A_UNITS : MOE_B_UNITS) / MOE_PF_NS;
     static_assert(KT >= MOE_PF_STAGES - 1, "the load side runs at most one unit ahead");
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int wn = warp & 7, wm = warp >> 3;  // T4 slice of the unit; members 64wm .. 64wm+63
@@ -622,7 +635,9 @@ __device__ __forceinline__ void gemm(uint8_t* sm, PlanCache& pc, const MoePfPlan
         const int sl = wg * MOE_PF_NS + wn;
         if constexpr (GU) {
             const float s2gu = s2[e * 3];  // gate and up share weight_scale_2
-            const float g2 = __fdiv_rn(1.f, in_next), rg2 = __fdiv_rn(1.f, g2);
+            float in_nx = in_next;
+            if constexpr (PDN) in_nx = __ldg(in_dn_e + e);
+            const float g2 = __fdiv_rn(1.f, in_nx), rg2 = __fdiv_rn(1.f, g2);
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
@@ -663,7 +678,9 @@ __device__ __forceinline__ void gemm(uint8_t* sm, PlanCache& pc, const MoePfPlan
                     }
                 }
         } else {
-            const float alpha = __fmul_rn(in_a, s2[e * 3 + 2]);
+            float in_e = in_a;
+            if constexpr (PDN) in_e = __ldg(in_dn_e + e);
+            const float alpha = __fmul_rn(in_e, s2[e * 3 + 2]);
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
@@ -727,6 +744,35 @@ moe_pf_dn(const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs, const 
     __shared__ moepf::PlanCache pc;
     pdl_wait();
     moepf::gemm<false>(moe_pf_smem, pc, P, hq, hs, nullptr, wexp, s2, in_dn, 0.f, nullptr, nullptr, y, nullptr, nullptr, nullptr);
+    pdl_launch_dependents();
+}
+
+// moe_pf_gu_e / moe_pf_dn_e: moe_pf_gu / moe_pf_dn with one down-projection
+// activation scale per expert, in_dn_e [MOE_NEXP] (device, ModelOpt convention
+// amax / 2688), for checkpoints whose down input scales differ per expert
+// (compressed-tensors). Same grid and shared memory as moe_pf_gu.
+extern "C" __global__ void __launch_bounds__(MOE_PF_THREADS, 1)
+moe_pf_gu_e(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, const MoePfPlan* __restrict__ P,
+            const int* __restrict__ member_row, const uint4* __restrict__ wexp, const float* __restrict__ s2, float in_gu,
+            const float* __restrict__ in_dn_e, uint8_t* __restrict__ hq, uint8_t* __restrict__ hs,
+            const float* __restrict__ row_in, const uint8_t* __restrict__ xq2, const uint8_t* __restrict__ xs2) {
+    extern __shared__ __align__(16) uint8_t moe_pf_smem[];
+    __shared__ moepf::PlanCache pc;
+    pdl_wait();
+    moepf::gemm<true, true>(moe_pf_smem, pc, P, xq, xs, member_row, wexp, s2, in_gu, 0.f, hq, hs, nullptr, row_in, xq2, xs2,
+                            in_dn_e);
+    pdl_launch_dependents();
+}
+
+extern "C" __global__ void __launch_bounds__(MOE_PF_THREADS, 1)
+moe_pf_dn_e(const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs, const MoePfPlan* __restrict__ P,
+            const uint4* __restrict__ wexp, const float* __restrict__ s2, const float* __restrict__ in_dn_e,
+            uint16_t* __restrict__ y) {
+    extern __shared__ __align__(16) uint8_t moe_pf_smem[];
+    __shared__ moepf::PlanCache pc;
+    pdl_wait();
+    moepf::gemm<false, true>(moe_pf_smem, pc, P, hq, hs, nullptr, wexp, s2, 0.f, 0.f, nullptr, nullptr, y, nullptr, nullptr,
+                             nullptr, in_dn_e);
     pdl_launch_dependents();
 }
 
@@ -810,8 +856,8 @@ moe_pf16_gu(const MoePfPlan* __restrict__ P, const int* __restrict__ member_row,
                 xp[r][h] = m < mc ? x + (size_t)moe::ld_act_u32(member_row + ms + m) * MOE_HID : nullptr;
             }
         float acc[MOE_PF16_RT][4][4];
-        moe::run<moe::Fp4, MOE_PF16_RT, false, MOE_EXPERT_STAGES>(acc, wexp + (size_t)e * MOE_EXP_U4 + (size_t)s * 20 * MOE_T4_U4,
-                                                                 20, xp, nullptr, lane);
+        moe::run<moe::Fp4, MOE_PF16_RT, false, MOE_EXPERT_STAGES>(acc, wexp + (size_t)e * MOE_EXP_U4 + (size_t)s * MOE_KT4_GU * MOE_T4_U4,
+                                                                 MOE_KT4_GU, xp, nullptr, lane);
         const float sg = s2[e * 3], su = s2[e * 3 + 1];
 #pragma unroll
         for (int r = 0; r < MOE_PF16_RT; ++r)
@@ -861,7 +907,7 @@ moe_pf16_dn(const MoePfPlan* __restrict__ P, const uint16_t* __restrict__ hbuf, 
             }
         float acc[MOE_PF16_RT][4][4];
         moe::run<moe::Fp4, MOE_PF16_RT, false, MOE_EXPERT_STAGES>(
-            acc, wexp + (size_t)e * MOE_EXP_U4 + MOE_EXP_GU_U4 + (size_t)s * 5 * MOE_T4_U4, 5, xp, nullptr, lane);
+            acc, wexp + (size_t)e * MOE_EXP_U4 + MOE_EXP_GU_U4 + (size_t)s * MOE_KT4_DN * MOE_T4_U4, MOE_KT4_DN, xp, nullptr, lane);
         const float sd = s2[e * 3 + 2];
 #pragma unroll
         for (int r = 0; r < MOE_PF16_RT; ++r)
@@ -905,7 +951,7 @@ __device__ __forceinline__ void gemm16(uint8_t* sm, PlanCache& pc, const MoePfPl
     constexpr int KT = GU ? MOE_HID / 128 : MOE_INTER / 128;
     constexpr int KS = 2 * KT;
     constexpr int LD = GU ? MOE_HID : MOE_INTER;
-    constexpr int GROUPS = (GU ? 40 : 80) / MOE_PF_NS;
+    constexpr int GROUPS = (GU ? MOE_A_UNITS : MOE_B_UNITS) / MOE_PF_NS;
     static_assert(KS >= MOE_PF_STAGES - 1, "the load side runs at most one unit ahead");
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int wn = warp & 7, wm = warp >> 3;
@@ -1212,6 +1258,10 @@ moe_pf_finalize(const uint16_t* __restrict__ y, const int* __restrict__ pos_of, 
 // adjacent in launch order, so its activation rows come from DRAM once and
 // from L2 for the other 2. Wide tiles keep the kernel off the L2 limit.
 #define MOE_PF_RT_STAGES 4
+// MOE_PF_RT_N is fixed by the warp layout (4 warps x 48 outputs) and the loads (128 + 64 router rows), so it has
+// no per-model value. The grid x tiles (crates/moe/src/prefill.rs ROUTER_TILES = ceil(MOE_NLOGIT / 192)) must
+// cover MOE_NLOGIT: Qwen3.8 513 outputs, 3 tiles; Qwen4 257 outputs, 2 tiles (384 >= 257). The kernel predicates
+// every router row load and logit store on n < MOE_NLOGIT, so the last tile may be partial.
 #define MOE_PF_RT_N 192
 #define MOE_PF_RT_STAGE ((128 + MOE_PF_RT_N) * 64)  // bytes: 128 activation + 192 router rows x 32 BF16
 extern "C" __global__ void __launch_bounds__(512)
@@ -1321,9 +1371,9 @@ moe_pf_topk(const float* __restrict__ logits, int rows, int* __restrict__ ids, f
     pdl_wait();
     for (int r = blockIdx.x * 8 + (threadIdx.x >> 5); r < rows; r += gridDim.x * 8) {
         const float* lr = logits + (size_t)r * MOE_LOGIT_STRIDE;
-        float l[16];
+        float l[dgx_shape::EXP_PER_LANE];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) l[i] = __uint_as_float(moe::ld_act_u32(lr + lane + 32 * i));
+        for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i) l[i] = __uint_as_float(moe::ld_act_u32(lr + lane + 32 * i));
         const float z = __uint_as_float(moe::ld_act_u32(lr + MOE_NEXP));
         float wk, s;
         int ik;

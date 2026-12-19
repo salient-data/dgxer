@@ -73,6 +73,10 @@
 use std::path::PathBuf;
 
 use dgx_engine::Options;
+
+// The three copies of the padded vocabulary width agree (dgx-server does not depend on dgx-engine).
+const _: () = assert!(dgx_server::api::DEFAULT_REAL_VOCAB == dgx_engine::VOCAB);
+const _: () = assert!(dgx_server::tokenizer::MODEL_VOCAB as usize == dgx_engine::VOCAB);
 use dgx_serving::{CudaEngine, WorkerConfig, config};
 
 #[path = "../../../engine/src/bin/common/load.rs"]
@@ -86,6 +90,7 @@ fn main() -> anyhow::Result<()> {
         print!("{}", cfg.table());
         return Ok(());
     }
+    config::check_qwen4_dense_precision(cfg.str("qwen4_dense_precision"), dgx_shapes::IS_QWEN4).map_err(|e| anyhow::anyhow!(e))?;
     // SAFETY: no other thread exists yet (no runtime, no worker, no reader), so writing the environment races
     // with nothing. The engine's readers then see the file's and the command line's values in their DGX_* variables.
     unsafe { cfg.apply_env() };
@@ -98,6 +103,12 @@ fn main() -> anyhow::Result<()> {
         None => dgx_model::default_checkpoint_dir(),
     };
     let model = cfg.str("model").to_string();
+    let files = dgx_server::ModelFiles {
+        chat_template: cfg.given("chat_template").map(PathBuf::from),
+        tokenizer: cfg.given("tokenizer").map(PathBuf::from),
+        qwen4_default_effort: dgx_server::api::DefaultEffort::parse(cfg.str("qwen4_default_effort"))
+            .ok_or_else(|| anyhow::anyhow!("qwen4_default_effort must be off, low, high or xhigh"))?,
+    };
     let packed = match cfg.given("packed") {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(std::env::var("HOME")? + "/.cache/dgxer/qwen38-flash-next.dgxw"),
@@ -113,6 +124,7 @@ fn main() -> anyhow::Result<()> {
     wc.prefill_rows_per_round = cfg.parse("prefill_rows_per_round")?;
     wc.prefill_first = cfg.flag("prefill_first");
     wc.pass_rows = cfg.parse("pass_rows")?;
+    wc.first_round_ahead = cfg.flag("first_round_ahead");
     if let Some(ms) = cfg.given("admit_window_ms") {
         wc.admit_window = std::time::Duration::from_secs_f64(ms.trim().parse::<f64>()? / 1e3);
     }
@@ -175,19 +187,47 @@ fn main() -> anyhow::Result<()> {
             ),
         }
     }
-    let opts = Options { max_ctx, lanes, snapshots, kv_pages, max_rows, seq_rows: dgx_serving::seq_rows(wc.spec.as_ref()), kv_fp8, ..Options::default() };
+    // The real vocabulary (dgx_server::real_vocab): the engine stores -inf in logit columns at or above it,
+    // the API refuses prompt ids at or above it, and the host sampler (--no-spec) never chooses or reports an id at or
+    // above it (a9). One value from the tokenizer.json the server loads; the server state reads it again and must agree
+    // (checked below). Zero or wider than the logits fails startup, so the exclusion is never silently off.
+    let rv = {
+        let p = files.tokenizer_path(&ckpt);
+        dgx_server::real_vocab(&dgx_server::tokenizer::Tokenizer::from_file(&p)?, &p)?
+    };
+    wc.real_vocab = rv;
+    eprintln!("dgx-serve-cuda: real vocab {rv} of {} padded", dgx_engine::VOCAB);
+    let opts = Options { max_ctx, lanes, snapshots, kv_pages, max_rows, seq_rows: dgx_serving::seq_rows(wc.spec.as_ref()), kv_fp8, real_vocab: rv, ..Options::default() };
+    // The usable context: the server's max_model_len, from the same function as the worker's checks.
+    let seq_rows = opts.seq_rows;
+    // The pages a lane holds past its length must cover its rounds in flight (one line on failure).
+    dgx_serving::page_reserve_covers(seq_rows, dgx_sched::sched::round_tokens())?;
+    let (usable, margin) = (dgx_serving::usable_context(max_ctx, seq_rows), dgx_serving::context_margin(seq_rows));
     let dir = ckpt.clone();
-    let engine = CudaEngine::start(move || load::engine_from_dgxw_in(&dir, &packed, opts), wc)?;
+    // The most tokens one PLE round carries: a prefill pass (admit: at most min(pass_rows, max_ctx), or one
+    // prompt cut at pass_rows) or a decode round (max_rows). The PLE reserve is sized from it, so no prompt can
+    // exhaust it.
+    let round_bound = wc.pass_rows.min(max_ctx).max(max_rows);
+    let engine = CudaEngine::start(move || load::engine_from_dgxw_with_round_bound(&dir, &packed, opts, round_bound), wc)?;
     if wc.prefill_first {
         eprintln!("dgx-serve-cuda: prefill first (a prompt's passes run to their end while lanes decode)");
     } else {
         eprintln!("dgx-serve-cuda: prefill interleaved, {} row-layers per round", wc.prefill_rows_per_round);
     }
+    eprintln!("dgx-serve-cuda: first round ahead {}", if wc.first_round_ahead { "on (a started lane's first round queues before the next pass)" } else { "off" });
     eprintln!("dgx-serve-cuda: kv reservation: prompt + min(max_tokens, {}) + a round per request", dgx_sched::sched::reserve_max_new());
+    eprintln!("dgx-serve-cuda: usable context {usable} tokens (max_ctx {max_ctx} less a margin of {margin} for rounds in flight, seq_rows {seq_rows})");
     let desc = dgx_server::engine::Engine::describe(&*engine);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
-        let state = dgx_server::app_state_with_vision(&ckpt, engine, &model, max_ctx, vision)?;
+        let state = dgx_server::app_state_with_files(&ckpt, files, engine, &model, usable, vision)?;
+        anyhow::ensure!(state.real_vocab == rv, "the server state's real vocab {} is not the engine's {rv}", state.real_vocab);
+        // Qwen4 only (REASONING-DEFAULT-SPEC): the effective default effort, once, so block arm checks can require it.
+        if state.cfg.chat_format == dgx_server::api::ChatFormat::Qwen4 {
+            eprintln!("dgx-serve-cuda: qwen4 default effort {}", state.cfg.qwen4_default_effort.as_str());
+            // The accepted reasoning_effort names and their mapping (v1.1 effort table); any other name is HTTP 400.
+            eprintln!("dgx-serve-cuda: qwen4 effort names {}", dgx_server::api::qwen4_effort_accepted());
+        }
         let auth = if api_key.is_some() { "API key required" } else { "no API key" };
         let app = dgx_server::auth::protect(dgx_server::api::router(state), api_key);
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;

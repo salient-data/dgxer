@@ -32,6 +32,7 @@
 #include "common.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "shapes.cuh"
 
 #define MOE_PF8_STAGES 3
 #define MOE_PF8_STAGE_B (MOE_PF_NS * MOE_T8_U4 * 16)
@@ -93,11 +94,11 @@ template <bool GU>
 __device__ __forceinline__ void gemm(uint8_t* sm, moepf::PlanCache& pc, float (*red)[MOE_PF_NS], const MoePfPlan* P,
                                      const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as,
                                      const int* __restrict__ member_row, const uint4* __restrict__ wexp,
-                                     uint8_t* __restrict__ hq, float2* __restrict__ hs, uint16_t* __restrict__ y) {
+                                     uint8_t* __restrict__ hq, float2* __restrict__ hs, uint16_t* __restrict__ y DGX_RS_PARAM) {
     constexpr int K = GU ? MOE_HID : MOE_INTER;
     constexpr int KT = K / 64;
     constexpr int KSB = K / 128;
-    constexpr int GROUPS = (GU ? 40 : 80) / MOE_PF_NS;
+    constexpr int GROUPS = (GU ? MOE_A_UNITS : MOE_B_UNITS) / MOE_PF_NS;
     constexpr int WOFF = GU ? 0 : MOE_SH_GU_U4;
     static_assert(KT >= MOE_PF8_STAGES - 1, "the load side runs at most one unit ahead");
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -263,6 +264,10 @@ __device__ __forceinline__ void gemm(uint8_t* sm, moepf::PlanCache& pc, float (*
         moepf::unit_of(pc, blockIdx.x + (s / KT) * G, GROUPS, item, wg, mt);
         const int ms = pc.start[item] + mt * MOE_PF_MT, mc = min(MOE_PF_MT, pc.count[item] - mt * MOE_PF_MT);
         const int sl = wg * MOE_PF_NS + wn;
+        // Per-channel FP8 row scales (Qwen4; null = none): expert e's gate rows, up rows, down rows at
+        // rowscale + e (2 MOE_INTER + MOE_HID), the moe.cu MOE_RS_STRIDE layout. One FP32 multiply on the
+        // K-complete, block-scaled sum, before SwiGLU (gate-up) or the BF16 store (down).
+        DGX_RS_ONLY(const float* rs_e = rowscale ? rowscale + (size_t)pc.expert[item] * (2 * MOE_INTER + MOE_HID) : nullptr;)
         if constexpr (GU) {
             // Slice sl holds gate (n-tiles 0, 1) and up (2, 3) of intermediate
             // values 16sl + 8j + 2t + i, j = 0..1: h of the unit's 128-value group wg.
@@ -278,7 +283,16 @@ __device__ __forceinline__ void gemm(uint8_t* sm, moepf::PlanCache& pc, float (*
                     for (int j = 0; j < 2; ++j)
 #pragma unroll
                         for (int i = 0; i < 2; ++i) {
+#if DGX_MODEL == DGX_MODEL_QWEN4
+                            const int c = 16 * sl + 8 * j + 2 * t + i;  // gate row c, up row MOE_INTER + c
+                            float gv = __fmul_rn(acc[mi][j][2 * h + i], fg), uv = __fmul_rn(acc[mi][j + 2][2 * h + i], fu);
+                            if (rs_e) {
+                                gv = __fmul_rn(gv, __ldg(rs_e + c));
+                                uv = __fmul_rn(uv, __ldg(rs_e + MOE_INTER + c));
+                            }
+#else
                             const float gv = __fmul_rn(acc[mi][j][2 * h + i], fg), uv = __fmul_rn(acc[mi][j + 2][2 * h + i], fu);
+#endif
                             hv[mi][h][j][i] = __bfloat162float(__float2bfloat16_rn(moepf::silu_mul(gv, uv)));
                             amax = fmaxf(amax, fabsf(hv[mi][h][j][i]));
                         }
@@ -324,7 +338,18 @@ __device__ __forceinline__ void gemm(uint8_t* sm, moepf::PlanCache& pc, float (*
                     uint32_t v[4], o[4];
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
+#if DGX_MODEL == DGX_MODEL_QWEN4
+                        // Output row (down_proj row) 32 sl + 8j + 2t + {0, 1}, before the transpose below.
+                        float y0 = __fmul_rn(acc[mi][j][2 * h], f), y1 = __fmul_rn(acc[mi][j][2 * h + 1], f);
+                        if (rs_e) {
+                            const float* rd = rs_e + 2 * MOE_INTER + 32 * sl + 8 * j + 2 * t;
+                            y0 = __fmul_rn(y0, __ldg(rd));
+                            y1 = __fmul_rn(y1, __ldg(rd + 1));
+                        }
+                        const __nv_bfloat162 b = __floats2bfloat162_rn(y0, y1);
+#else
                         const __nv_bfloat162 b = __floats2bfloat162_rn(__fmul_rn(acc[mi][j][2 * h], f), __fmul_rn(acc[mi][j][2 * h + 1], f));
+#endif
                         v[j] = *reinterpret_cast<const uint32_t*>(&b);
                     }
 #pragma unroll
@@ -382,23 +407,23 @@ moe_pf8_quant_x(const uint16_t* __restrict__ x, int rows, uint8_t* __restrict__ 
 extern "C" __global__ void __launch_bounds__(MOE_PF_THREADS, 1)
 moe_pf8_gu(const uint8_t* __restrict__ xq, const float2* __restrict__ xs, const MoePfPlan* __restrict__ P,
            const int* __restrict__ member_row, const uint4* __restrict__ wexp, uint8_t* __restrict__ hq,
-           float2* __restrict__ hs) {
+           float2* __restrict__ hs DGX_RS_PARAM) {
     extern __shared__ __align__(16) uint8_t moe_pf8_smem[];
     __shared__ moepf::PlanCache pc;
     __shared__ float red[MOE_PF_MT][MOE_PF_NS];
     pdl_wait();
-    moepf8::gemm<true>(moe_pf8_smem, pc, red, P, xq, reinterpret_cast<const uint8_t*>(xs), member_row, wexp, hq, hs, nullptr);
+    moepf8::gemm<true>(moe_pf8_smem, pc, red, P, xq, reinterpret_cast<const uint8_t*>(xs), member_row, wexp, hq, hs, nullptr DGX_RS_ARG);
     pdl_launch_dependents();
 }
 
 // moe_pf8_dn(hq8, hs8, plan, w_experts, y [members][2560] bf16). Grid as moe_pf8_gu.
 extern "C" __global__ void __launch_bounds__(MOE_PF_THREADS, 1)
 moe_pf8_dn(const uint8_t* __restrict__ hq, const float2* __restrict__ hs, const MoePfPlan* __restrict__ P,
-           const uint4* __restrict__ wexp, uint16_t* __restrict__ y) {
+           const uint4* __restrict__ wexp, uint16_t* __restrict__ y DGX_RS_PARAM) {
     extern __shared__ __align__(16) uint8_t moe_pf8_smem[];
     __shared__ moepf::PlanCache pc;
     pdl_wait();
-    moepf8::gemm<false>(moe_pf8_smem, pc, nullptr, P, hq, reinterpret_cast<const uint8_t*>(hs), nullptr, wexp, nullptr, nullptr, y);
+    moepf8::gemm<false>(moe_pf8_smem, pc, nullptr, P, hq, reinterpret_cast<const uint8_t*>(hs), nullptr, wexp, nullptr, nullptr, y DGX_RS_ARG);
     pdl_launch_dependents();
 }
 

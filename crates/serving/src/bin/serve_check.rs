@@ -426,7 +426,7 @@ fn cancel(rt: &tokio::runtime::Runtime, eng: &Arc<CudaEngine>, n_tok: u32, faile
     })
 }
 
-/// The multipass check's stall limit: it finishes in about 65 s on RC2.
+/// The multipass check's stall limit.
 const MULTIPASS_LIMIT: Duration = Duration::from_secs(180);
 
 /// A prompt longer than two passes admitted while five lanes decode: its later

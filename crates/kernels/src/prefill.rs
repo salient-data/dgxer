@@ -39,8 +39,8 @@ pub fn band_for(k: usize) -> i32 {
 
 pub const QUANT_THREADS: u32 = 256;
 pub const HC_NORM_THREADS: u32 = 256;
-/// Column strips per hyper-connection stream (2560 / 8).
-pub const HC_STRIPS_PER_STREAM: usize = 320;
+/// Column strips per hyper-connection stream (HIDDEN / 8; Qwen3.8: 320).
+pub const HC_STRIPS_PER_STREAM: usize = dgx_shapes::HIDDEN / crate::dense::STRIP_ROWS;
 
 /// Scale blocks along K.
 pub fn ksb(k: usize) -> usize {

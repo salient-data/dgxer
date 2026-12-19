@@ -153,14 +153,12 @@ fn rounds_with_ple_join_and_draft_prefetch() {
         gaps[gaps.len() / 2],
         gaps[gaps.len() - 1]
     );
-    let mut lat = st.round_latency_us.clone();
-    lat.sort_by(f64::total_cmp);
     let to_accept: Vec<f64> = (8..6 + rounds as usize).map(|t| (log[(t % 64) * 4 + 1] - log[(t % 64) * 4]) as f64 / 1e3).collect();
     let loop_us: Vec<f64> = (8..6 + rounds as usize).map(|t| (log[(t % 64) * 4 + 2] - log[(t % 64) * 4 + 1]) as f64 / 1e3).collect();
     eprintln!(
         "PLE submit -> complete p50 {:.0} us max {:.0} us; round start -> accept mean {:.0} us; draft loop mean {:.0} us",
-        lat[lat.len() / 2],
-        lat[lat.len() - 1],
+        st.latency.quantile(0.5),
+        st.latency.max_us,
         to_accept.iter().sum::<f64>() / to_accept.len() as f64,
         loop_us.iter().sum::<f64>() / loop_us.len() as f64
     );

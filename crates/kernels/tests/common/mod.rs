@@ -7,6 +7,53 @@ use std::sync::Arc;
 use dgx_gpu::{Context, DeviceBuffer, Module};
 use dgx_kernels::FATBIN;
 
+/// One stale KV token row of `vals` values: FP8 E4M3 NaN (0x7f), or in BF16 NaN alternating with Inf. A reused page
+/// can hold such values past its write position (#736).
+pub fn stale_row(vals: usize, bf16: bool) -> Vec<u8> {
+    if bf16 {
+        (0..vals).flat_map(|j| (if j % 2 == 0 { 0x7fc0u16 } else { 0x7f80 }).to_le_bytes()).collect()
+    } else {
+        vec![0x7f; vals]
+    }
+}
+
+/// Builds KV page `dst` of the device cache `kv` the way a completion-hit follow-up gets it, and checks the result is
+/// `want` (the page's final bytes on the host, stale past the write position).
+/// 1. Page `src` holds the cached completion: `want` with slots `split..end` stale (the follow-up has not run yet).
+/// 2. Page `dst` starts stale everywhere (a reused page).
+/// 3. One whole-page device copy `src` -> `dst`, as `Engine::copy_kv_page` makes it (cuMemcpyDtoD of the page).
+/// 4. The follow-up writes slots `split..end` of `dst` (its new tokens).
+/// A page holds `nkv` heads of `page` slots of `row` bytes, head-major.
+#[allow(clippy::too_many_arguments)]
+pub fn cow_page(kv: &DeviceBuffer<u8>, want: &[u8], stale: &[u8], src: usize, dst: usize, nkv: usize, page: usize, split: usize, end: usize) {
+    use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemcpyDtoD_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
+    let row = stale.len();
+    let bytes = nkv * page * row;
+    assert_eq!(want.len(), bytes);
+    assert!(split <= end && end <= page);
+    let at = |p: usize, h: usize, s: usize| kv.device_ptr() + (p * bytes + (h * page + s) * row) as u64;
+    let mut cached = want.to_vec();
+    for h in 0..nkv {
+        for s in split..end {
+            cached[(h * page + s) * row..][..row].copy_from_slice(stale);
+        }
+    }
+    let stale_page: Vec<u8> = stale.iter().copied().cycle().take(bytes).collect();
+    let mut got = vec![0u8; bytes];
+    unsafe {
+        assert_eq!(cuMemcpyHtoD_v2(at(src, 0, 0), cached.as_ptr().cast(), bytes), CUDA_SUCCESS);
+        assert_eq!(cuMemcpyHtoD_v2(at(dst, 0, 0), stale_page.as_ptr().cast(), bytes), CUDA_SUCCESS);
+        assert_eq!(cuMemcpyDtoD_v2(at(dst, 0, 0), at(src, 0, 0), bytes), CUDA_SUCCESS);
+        for h in 0..nkv {
+            for s in split..end {
+                assert_eq!(cuMemcpyHtoD_v2(at(dst, h, s), want[(h * page + s) * row..].as_ptr().cast(), row), CUDA_SUCCESS);
+            }
+        }
+        assert_eq!(cuMemcpyDtoH_v2(got.as_mut_ptr().cast(), at(dst, 0, 0), bytes), CUDA_SUCCESS);
+    }
+    assert!(got == want, "the copied page differs from the intended one");
+}
+
 pub fn setup() -> (Arc<Context>, Arc<Module>) {
     let ctx = Context::new(0).expect("CUDA context");
     let module = Module::load(&ctx, FATBIN).expect("load fatbin");
@@ -14,7 +61,7 @@ pub fn setup() -> (Arc<Context>, Arc<Module>) {
 }
 
 pub fn fixture(name: &str) -> Vec<u8> {
-    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/tests/data/{}{name}", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"))
 }
 

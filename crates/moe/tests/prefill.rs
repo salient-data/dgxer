@@ -23,7 +23,7 @@ struct Fixture {
 /// as crates/TEST-FIXTURES.md describes. A missing fixture skips the test, unless
 /// `DGX_REQUIRE_FIXTURES=1`, which makes it fail.
 fn local_fixture(name: &str) -> Option<Vec<u8>> {
-    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/tests/data/{}{name}", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
     match std::fs::read(&path) {
         Ok(b) => Some(b),
         Err(e) if std::env::var_os("DGX_REQUIRE_FIXTURES").is_none() => {
@@ -253,4 +253,72 @@ fn w4a16_tiled_sizes() {
     for rows in [1024, 2048, 4096, 8192, 16384] {
         w4a16_tiled(rows);
     }
+}
+
+/// H3: `moe_pf_topk` (the prefill router's top-k, `topk_warp`) sends a router row with a NaN or +Inf logit to
+/// the experts 0..TOP_K-1 at weight 1/TOP_K each (10 and 0.1 on Qwen3.8, 8 and 0.125 on Qwen4), and leaves every other
+/// row exactly as it was. The kernel is launched on its
+/// own, on synthetic router logits (no checkpoint, no fixture): a clean launch first, then each poisoned launch into
+/// the same output buffers (a row the kernel skipped would keep the clean launch's values), then a clean launch again.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn pf_topk_nonfinite_row_routes_to_first_experts() {
+    use dgx_gpu::{LaunchConfig, args};
+    const ROWS: usize = 40;
+    // A logits row: the experts, the shared-expert gate, then padding up to a multiple of 8 floats (MOE_LOGIT_STRIDE).
+    let nexp = dgx_moe::NUM_EXPERTS;
+    let stride = (nexp + 1).div_ceil(8) * 8;
+    let ctx = Context::new(0).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let topk = module.function(c"moe_pf_topk").unwrap();
+    let stream = Stream::new(&ctx).unwrap();
+
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut clean = vec![0f32; ROWS * stride];
+    for r in 0..ROWS {
+        for c in 0..=nexp {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            clean[r * stride + c] = ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 8.0;
+        }
+    }
+
+    let ids_d = DeviceBuffer::<i32>::alloc(&ctx, ROWS * TOP_K).unwrap();
+    let w_d = DeviceBuffer::<f32>::alloc(&ctx, ROWS * TOP_K).unwrap();
+    let sw_d = DeviceBuffer::<f32>::alloc(&ctx, ROWS).unwrap();
+    let run = |logits: &[f32]| {
+        let lg = upload(&ctx, logits);
+        let (p_lg, rows_i, p_id, p_w, p_sw) = (lg.device_ptr(), ROWS as i32, ids_d.device_ptr(), w_d.device_ptr(), sw_d.device_ptr());
+        let cfg = LaunchConfig::linear((ROWS.div_ceil(8) as u32).min(48 * 32), 256);
+        unsafe { stream.launch(&topk, &cfg, &mut args![p_lg, rows_i, p_id, p_w, p_sw]).unwrap() };
+        stream.synchronize().unwrap();
+        let w: Vec<u32> = w_d.to_vec().unwrap().into_iter().map(f32::to_bits).collect();
+        let sw: Vec<u32> = sw_d.to_vec().unwrap().into_iter().map(f32::to_bits).collect();
+        (ids_d.to_vec().unwrap(), w, sw)
+    };
+
+    let (cid, cw, csw) = run(&clean);
+    let first: Vec<i32> = (0..TOP_K as i32).collect();
+    for r in 0..ROWS {
+        assert_ne!(cid[r * TOP_K..(r + 1) * TOP_K], first[..], "clean row {r} routes to experts 0..9 by chance");
+        assert!(cw[r * TOP_K..(r + 1) * TOP_K].iter().all(|&b| f32::from_bits(b).is_finite()));
+    }
+    for (label, row, col, value) in [("NaN", 13, 200, f32::NAN), ("+Inf", 27, 3, f32::INFINITY), ("NaN, last row", ROWS - 1, nexp - 1, f32::NAN)] {
+        let mut bad = clean.clone();
+        bad[row * stride + col] = value;
+        let (id, w, sw) = run(&bad);
+        assert_eq!(id[row * TOP_K..(row + 1) * TOP_K], first[..], "{label}: poisoned row {row} ids");
+        for k in 0..TOP_K {
+            let wk = f32::from_bits(w[row * TOP_K + k]);
+            assert!((wk - 1.0 / TOP_K as f32).abs() < 1e-7, "{label}: poisoned row {row} weight {k} is {wk}, want 1/{TOP_K}");
+        }
+        for r in (0..ROWS).filter(|&r| r != row) {
+            assert_eq!(id[r * TOP_K..(r + 1) * TOP_K], cid[r * TOP_K..(r + 1) * TOP_K], "{label}: row {r} ids");
+            assert_eq!(w[r * TOP_K..(r + 1) * TOP_K], cw[r * TOP_K..(r + 1) * TOP_K], "{label}: row {r} weights");
+            assert_eq!(sw[r], csw[r], "{label}: row {r} shared_w");
+        }
+        eprintln!("moe_pf_topk nonfinite row {row} ({label}): ids 0..{} weights 1/{TOP_K}, other {} rows bit-identical ({ROWS} rows)", TOP_K - 1, ROWS - 1);
+    }
+    // No state outlives a poisoned launch.
+    assert!(run(&clean) == (cid, cw, csw), "clean launch after the poisoned ones differs");
+    eprintln!("moe_pf_topk clean relaunch after poisoned launches: bit-identical ({ROWS} rows)");
 }

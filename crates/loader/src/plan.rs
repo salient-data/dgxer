@@ -36,6 +36,7 @@
 //! | Entry | Format | Source |
 //! |---|---|---|
 //! | `mtp.L0.moe.experts` (MtpExperts region) | experts x [`dgx_moe::SHARED_BYTES`]: the shared expert's FP8 T8 layout, `mtp_pack_expert` (the checkpoint's FP8 bytes and BF16 block scales, not requantised) | `mlp.experts.*.{gate,up,down}_proj.{weight,weight_scale_inv}` |
+//! | `mtp.L0.moe.experts` (fused BF16, nvidia Qwen4) | as above: the shared expert's T8 layout, packed as `moe.shared` is (block scales from the BF16 values) | `mlp.experts.gate_up_proj` [E][2 x INTER][HIDDEN] (gate rows, then up rows, per expert), `mlp.experts.down_proj` [E][HIDDEN][INTER], one expert's byte ranges per job |
 //! | `mtp.draft_head` | [`DRAFT_HEAD_BYTES`]: NVFP4 T4 tiles of the draft vocabulary (`mtp_head_amax`, `mtp_head_quant`, `moe_pack_nvfp4`) | `lm_head.weight` rows 0..65535 and 248044..248076 |
 //! | `mtp.draft_head_gscale` | f32: the draft head's global scale | |
 //!
@@ -87,6 +88,57 @@ pub enum DenseFormat {
     Fp8x2,
 }
 
+/// How a checkpoint stores its routed NVFP4 experts. Decided once per checkpoint from the tensor names; any other
+/// layout is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertSrc {
+    /// ModelOpt (nvidia Qwen3.8 checkpoints): `weight` (U8 codes), `weight_scale` (E4M3 per 16 inputs),
+    /// `weight_scale_2` (F32, multiplied).
+    ModelOpt,
+    /// compressed-tensors (RedHatAI Qwen4): `weight_packed` (U8 codes, same nibble order), `weight_scale` (E4M3 per
+    /// 16 inputs), `weight_global_scale` (F32, divided). The packer stores scale2 = 1 / weight_global_scale in F32,
+    /// which can differ from the division in the last bit (PACK-PLAN 2a).
+    CompressedTensors,
+}
+
+impl ExpertSrc {
+    /// The suffixes of one projection's three tensors: codes, block scales, global scale.
+    pub fn suffixes(self) -> [&'static str; 3] {
+        match self {
+            ExpertSrc::ModelOpt => ["weight", "weight_scale", "weight_scale_2"],
+            ExpertSrc::CompressedTensors => ["weight_packed", "weight_scale", "weight_global_scale"],
+        }
+    }
+
+    /// The F32 the pack stores in `{e}.scale2` for a stored global scale `g`; the decode kernels multiply the
+    /// accumulator by it. ModelOpt's `weight_scale_2` is stored as it is, bit for bit (even NaN payloads), so no
+    /// requantisation or rounding enters. compressed-tensors' `weight_global_scale` divides, so its F32 reciprocal is
+    /// stored (PACK-PLAN 2a).
+    pub fn scale2(self, g: f32) -> f32 {
+        match self {
+            ExpertSrc::ModelOpt => g,
+            ExpertSrc::CompressedTensors => 1.0 / g,
+        }
+    }
+}
+
+/// How one dense source tensor (an [N][K] weight) is stored. Decided per tensor: one checkpoint mixes them (RedHatAI
+/// Qwen4 keeps the mixers BF16 and the attention and shared-expert weights FP8 per channel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseSrc {
+    Bf16,
+    /// E4M3 with a UE8M0 `{weight}_scale` [N][K/32] (nvidia/Qwen3.8-Flash-Next-FP4-Local).
+    Mxfp8,
+    /// E4M3 with a BF16 `{weight}_scale` [N][1], one scale per output row (RedHatAI Qwen4). Packed exactly: the FP8
+    /// codes with block scales of 1 and the row scales applied by the kernels (PACK-PLAN 2b, option A).
+    Fp8Channel,
+}
+
+/// Suffix of a per-channel FP8 entry's row scales ([`DenseSrc::Fp8Channel`]): `{entry}_rowscales`, f32, one per
+/// strip row. Its presence in the manifest is what tells the engine to apply row scales for that entry.
+pub const ROWSCALES_SUFFIX: &str = "_rowscales";
+pub use dgx_moe::T8_RS_FLOATS;
+
 const LM: &str = "model.language_model.";
 /// Largest row piece of an FP8 weight packed in one job (as in the kernel tests).
 pub const FP8_PIECE_ROWS: usize = 16384;
@@ -101,10 +153,10 @@ pub const DRAFT_BASE: usize = 65_536;
 pub const SPECIAL0: usize = 248_044;
 pub const N_SPECIAL: usize = 33;
 pub const DRAFT_ROWS: usize = 65_600;
-/// Bytes of the packed draft head: DRAFT_ROWS / 32 slices x 20 T4 tiles of 2304 bytes.
-pub const DRAFT_HEAD_BYTES: u64 = (DRAFT_ROWS / 32 * 20 * 2304) as u64;
+/// Bytes of the packed draft head: DRAFT_ROWS / 32 slices x HIDDEN / 128 T4 tiles (20 for Qwen3.8) of 2304 bytes.
+pub const DRAFT_HEAD_BYTES: u64 = (DRAFT_ROWS / 32 * (dgx_shapes::HIDDEN / 128) * 2304) as u64;
 /// BF16 bytes of the staged draft rows.
-pub const DRAFT_STAGE_BYTES: u64 = ((DRAFT_BASE + N_SPECIAL) * 2560 * 2) as u64;
+pub const DRAFT_STAGE_BYTES: u64 = ((DRAFT_BASE + N_SPECIAL) * dgx_shapes::HIDDEN * 2) as u64;
 
 /// What to load. [`Options::full`] is the engine's set; tests load a subset.
 #[derive(Clone, Debug)]
@@ -148,6 +200,14 @@ pub enum Work {
     /// scales, expanded to BF16 in the loader's scratch, then packed with
     /// power-of-two block scales.
     Mxfp8 { w: usize, s: usize, k: usize, rows: usize, strip0: usize },
+    /// A per-channel FP8 piece ([`DenseSrc::Fp8Channel`]): the E4M3 codes of `rows` x `k`, unchanged, into the
+    /// strip layout with block scales of 1 (`gemv_pack_fp8_codes`, Qwen4 builds only).
+    Fp8Codes { w: usize, s: usize, k: usize, rows: usize, strip0: usize },
+    /// A BF16 [rows][1] row-scale source widened to f32 (exact) at byte `at` of a `_rowscales` entry.
+    RowScalesBf16 { entry: usize, at: u64 },
+    /// One per-channel FP8 expert (gate, up, down E4M3 weights) into T8 slot `slot` of `entry`: the codes unchanged,
+    /// every tile block scale 1 (`mtp_pack_expert` with BF16 ones as its block scales).
+    T8Codes { entry: usize, slot: usize },
     /// `gemv_pack_fp8x2` of one BF16 piece into an FP8x2 entry of `strips`
     /// strips in all: the hi term at the start of `w` and `s`, the lo term at
     /// byte `packed_bytes(strips, k)` of `w` and float `scale_count(strips, k)` of `s`.
@@ -157,15 +217,19 @@ pub enum Work {
     /// An F32 source rounded to BF16 (nearest even) at byte `at` of a BF16 entry:
     /// norms the FP4-Local checkpoint stores in F32 where the kernels read BF16.
     CopyF32Bf16 { entry: usize, at: u64 },
-    /// Routed experts `e0 .. e0 + n` (nine sources each: gate, up, down x weight, weight_scale,
-    /// weight_scale_2); `slot0` is the first one's index within the entry.
-    Experts { experts: usize, scale2: usize, slot0: usize, n: usize },
-    /// The shared expert: gate, up, down (BF16).
-    Shared { entry: usize },
+    /// Routed experts `e0 .. e0 + n` (nine sources each: gate, up, down x codes, block scales, global scale, as
+    /// [`ExpertSrc::suffixes`]); `slot0` is the first one's index within the entry. With
+    /// [`ExpertSrc::CompressedTensors`] the stored scale2 is 1 / weight_global_scale.
+    Experts { experts: usize, scale2: usize, slot0: usize, n: usize, src: ExpertSrc },
+    /// One expert in the shared expert's FP8 T8 layout: gate, up, down (BF16 sources, possibly byte ranges of a
+    /// fused tensor), 128 x 128 block scales from the values, into slot `slot` of `entry` (the shared expert
+    /// is slot 0 of its own entry).
+    Shared { entry: usize, slot: usize },
     /// The shared expert from MXFP8: gate, up, down, each weight then its scales.
     SharedMx { entry: usize },
-    /// PLE key and value projections (BF16), tiled on the host.
-    PleKv { entry: usize },
+    /// PLE key and value projections, tiled on the host as BF16: BF16 sources as they are, or (`fp8`) per-channel
+    /// FP8 codes widened to BF16 exactly (the row scales are separate `RowScalesBf16` jobs).
+    PleKv { entry: usize, fp8: bool },
     /// One MTP routed expert (gate, up, down weight, then their
     /// weight_scale_inv) into slot `slot` of the T8 entry.
     MtpExpert { entry: usize, slot: usize },
@@ -234,9 +298,68 @@ impl Builder<'_> {
         Ok(Src { tensor: name.into(), start: 0, len: self.tensor(name)?.bytes })
     }
 
-    /// Whether `t` is an MXFP8 weight (E4M3 values; UE8M0 scales in `{t}_scale`).
-    fn is_mxfp8(&self, t: &str) -> Result<bool> {
-        Ok(format!("{:?}", self.tensor(t)?.dtype) == "F8_E4M3")
+    /// How dense weight `t` is stored; refuses any layout the packer does not know.
+    fn dense_src(&self, t: &str) -> Result<DenseSrc> {
+        let e = self.tensor(t)?;
+        let bad = |m: String| Error::Tensor(t.into(), m);
+        if e.shape.len() != 2 {
+            return Err(bad(format!("expected an [N][K] weight, found {:?} {:?}", e.dtype, e.shape)));
+        }
+        let (n, k) = (e.shape[0], e.shape[1]);
+        match format!("{:?}", e.dtype).as_str() {
+            "BF16" => Ok(DenseSrc::Bf16),
+            "F8_E4M3" => {
+                let sn = format!("{t}_scale");
+                let sc = self.tensor(&sn)?;
+                let sd = format!("{:?}", sc.dtype);
+                if k % 32 == 0 && sc.shape == [n, k / 32] && sd != "BF16" && sd != "F32" {
+                    Ok(DenseSrc::Mxfp8)
+                } else if sc.shape == [n, 1] && sd == "BF16" {
+                    // Only Qwen4 builds' kernels take row scales (kernels/shapes.cuh DGX_RS_*); elsewhere the scales
+                    // would be dropped.
+                    if !dgx_shapes::IS_QWEN4 {
+                        return Err(bad("FP8 per channel needs a Qwen4 build (DGX_MODEL=2): row scales".into()));
+                    }
+                    Ok(DenseSrc::Fp8Channel)
+                } else {
+                    Err(bad(format!(
+                        "F8_E4M3 weight whose scale {sn} is {sd} {:?}: neither MXFP8 ([{n}][{}] UE8M0) nor FP8 per channel ([{n}][1] BF16)",
+                        sc.shape,
+                        k / 32
+                    )))
+                }
+            }
+            d => Err(bad(format!("dense weight of dtype {d}: expected BF16 or F8_E4M3"))),
+        }
+    }
+
+    /// Row-scale jobs of one per-channel FP8 T8 expert: gate rows, up rows, down rows (BF16 [rows][1] each) at byte
+    /// `at` of entry `rs` ([`T8_RS_FLOATS`] f32), the order moe_experts reads them in (moe.cu MOE_RS_STRIDE).
+    fn t8_rowscales(&mut self, rs: usize, at: u64, gate: &str, up: &str, down: &str) -> Result<()> {
+        let mut o = at;
+        for (t, n) in [(gate, dgx_moe::INTER), (up, dgx_moe::INTER), (down, dgx_moe::HIDDEN)] {
+            let sc = self.tensor(&format!("{t}_scale"))?;
+            if sc.shape != [n, 1] {
+                return Err(Error::Tensor(sc.name.clone(), format!("expected [{n}][1] BF16 row scales, found {:?}", sc.shape)));
+            }
+            self.jobs.push(Job { srcs: vec![Src { tensor: format!("{t}_scale"), start: 0, len: (n * 2) as u64 }], work: Work::RowScalesBf16 { entry: rs, at: o } });
+            o += (n * 4) as u64;
+        }
+        Ok(())
+    }
+
+    /// How the routed experts under prefix `p` are stored, read from expert `x`.
+    fn expert_src(&self, p: &str, x: usize) -> Result<ExpertSrc> {
+        let q = format!("{p}experts.{x}.gate_proj.");
+        let has = |s: &str| self.index.get(&format!("{q}{s}")).is_some();
+        let codes_u8 = |s: &str| self.index.get(&format!("{q}{s}")).is_some_and(|e| format!("{:?}", e.dtype) == "U8");
+        if codes_u8("weight") && has("weight_scale") && has("weight_scale_2") && !has("weight_packed") {
+            Ok(ExpertSrc::ModelOpt)
+        } else if codes_u8("weight_packed") && has("weight_scale") && has("weight_global_scale") && !has("weight") {
+            Ok(ExpertSrc::CompressedTensors)
+        } else {
+            Err(Error::Tensor(format!("{q}*"), "routed expert is neither ModelOpt NVFP4 nor compressed-tensors NVFP4".into()))
+        }
     }
 
     /// An [N][K] FP8-packed weight made of `tensors` (BF16 or MXFP8) concatenated along N.
@@ -255,42 +378,62 @@ impl Builder<'_> {
     fn fp8_terms(&mut self, name: &str, tensors: &[String], x2: bool) -> Result<()> {
         let terms: u64 = if x2 { 2 } else { 1 };
         let mut rows = Vec::new();
+        let mut srcs = Vec::new();
         let mut k = 0;
         for t in tensors {
-            let e = self.tensor(t)?;
-            let dtype = format!("{:?}", e.dtype);
-            if !(dtype == "BF16" || dtype == "F8_E4M3") || e.shape.len() != 2 {
-                return Err(Error::Tensor(t.clone(), format!("expected BF16 or F8_E4M3 [N][K], found {:?} {:?}", e.dtype, e.shape)));
-            }
-            if dtype == "F8_E4M3" {
-                if x2 {
-                    return Err(Error::Tensor(
-                        t.clone(),
-                        "BF16 dense (FP8x2) needs BF16 dense weights; this checkpoint stores them in MXFP8, \
+            let src = self.dense_src(t)?;
+            if x2 && src != DenseSrc::Bf16 {
+                // The MXFP8 wording is v1's, word for word (tests/plan_x2.rs checks for "MXFP8").
+                let stored = match src {
+                    DenseSrc::Mxfp8 => "in MXFP8",
+                    _ => "as FP8 with one scale per output channel",
+                };
+                return Err(Error::Tensor(
+                    t.clone(),
+                    format!(
+                        "BF16 dense (FP8x2) needs BF16 dense weights; this checkpoint stores them {stored}, \
                          which the FP8 pack already holds exactly (use nvidia/Qwen3.8-Flash-Next-NVFP4)"
-                            .into(),
-                    ));
-                }
-                let sc = self.tensor(&format!("{t}_scale"))?;
-                if sc.shape != [e.shape[0], e.shape[1] / 32] {
-                    return Err(Error::Tensor(format!("{t}_scale"), format!("expected [{}][{}] UE8M0, found {:?}", e.shape[0], e.shape[1] / 32, sc.shape)));
-                }
+                    ),
+                ));
             }
+            // Row scales cover a whole entry, so an entry is either all per-channel FP8 or none of it.
+            if srcs.first().is_some_and(|&s0: &DenseSrc| (s0 == DenseSrc::Fp8Channel) != (src == DenseSrc::Fp8Channel)) {
+                return Err(Error::Tensor(t.clone(), format!("{name} mixes FP8 per-channel and other dense formats")));
+            }
+            let e = self.tensor(t)?;
             if k != 0 && e.shape[1] != k {
                 return Err(Error::Tensor(t.clone(), format!("K {} differs from {k}", e.shape[1])));
             }
             k = e.shape[1];
             rows.push(e.shape[0]);
+            srcs.push(src);
         }
         let first = dense::segment_strips(&rows);
         let strips = first.last().unwrap() + dense::strips(*rows.last().unwrap());
         let w = self.m.add(name, Region::Dense, terms * dense::packed_bytes(strips, k) as u64);
         let s = self.m.add(format!("{name}_scales"), Region::Dense, terms * (dense::scale_count(strips, k) * 4) as u64);
+        // Per-channel FP8: one f32 scale per strip row (padding rows stay 0), applied by the kernels after the
+        // block-scaled sums (block scales are 1).
+        let rs = (srcs[0] == DenseSrc::Fp8Channel)
+            .then(|| self.m.add(format!("{name}{ROWSCALES_SUFFIX}"), Region::Dense, (strips * dense::STRIP_ROWS * 4) as u64));
         for (i, t) in tensors.iter().enumerate() {
-            let mx = self.is_mxfp8(t)?;
+            if let Some(rs) = rs {
+                // BF16 [rows][1] -> f32 at the segment's first strip row: exact.
+                let n = rows[i];
+                self.jobs.push(Job {
+                    srcs: vec![Src { tensor: format!("{t}_scale"), start: 0, len: (n * 2) as u64 }],
+                    work: Work::RowScalesBf16 { entry: rs, at: (first[i] * dense::STRIP_ROWS * 4) as u64 },
+                });
+            }
             for r0 in (0..rows[i]).step_by(FP8_PIECE_ROWS) {
                 let r1 = (r0 + FP8_PIECE_ROWS).min(rows[i]);
                 let strip0 = first[i] + r0 / 8;
+                if srcs[i] == DenseSrc::Fp8Channel {
+                    let src = Src { tensor: t.clone(), start: (r0 * k) as u64, len: ((r1 - r0) * k) as u64 };
+                    self.jobs.push(Job { srcs: vec![src], work: Work::Fp8Codes { w, s, k, rows: r1 - r0, strip0 } });
+                    continue;
+                }
+                let mx = srcs[i] == DenseSrc::Mxfp8;
                 if x2 {
                     let src = Src { tensor: t.clone(), start: (r0 * k * 2) as u64, len: ((r1 - r0) * k * 2) as u64 };
                     self.jobs.push(Job { srcs: vec![src], work: Work::Fp8x2 { w, s, k, rows: r1 - r0, strip0, strips } });
@@ -315,6 +458,13 @@ impl Builder<'_> {
     fn copy(&mut self, name: &str, region: Region, tensors: &[String]) -> Result<()> {
         let f32_src = |e: &dgx_model::TensorEntry| format!("{:?}", e.dtype) == "F32";
         let out = |e: &dgx_model::TensorEntry| if f32_src(e) { e.bytes / 2 } else { e.bytes };
+        // Copied entries are read as BF16 (or their stored type); 1-byte FP8 codes would be misread silently.
+        for t in tensors {
+            let d = format!("{:?}", self.tensor(t)?.dtype);
+            if d.starts_with("F8") {
+                return Err(Error::Tensor(t.clone(), format!("{name}: a copied entry cannot hold {d} codes (no dequantizing copy)")));
+            }
+        }
         let bytes: u64 = tensors.iter().map(|t| self.tensor(t).map(out)).sum::<Result<u64>>()?;
         let entry = self.m.add(name, region, bytes);
         let mut at = 0;
@@ -333,6 +483,18 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Refuses per-channel FP8 for weights whose kernels take no row scales (`what` names the consumer): packing
+    /// them would drop the scales silently. The S5 row-scale path covers gemv_in, gemv_proj_out, the prefill GEMMs
+    /// and the T8 expert kernels only.
+    fn no_row_scales(&self, what: &str, tensors: &[String]) -> Result<()> {
+        for t in tensors {
+            if self.dense_src(t)? == DenseSrc::Fp8Channel {
+                return Err(Error::Tensor(t.clone(), format!("per-channel FP8 {what}: its kernels take no row scales")));
+            }
+        }
+        Ok(())
+    }
+
     /// A hyper-connection mixer; `target`: of the target model (not the MTP head).
     fn hc(&mut self, name: &str, prefix: &str, inject: bool, target: bool) -> Result<()> {
         self.copy(&format!("{name}.norm"), Region::Dense, &[format!("{prefix}hc_norm.weight")])?;
@@ -340,8 +502,12 @@ impl Builder<'_> {
         if inject {
             down.push(format!("{prefix}block_inject_weight.weight"));
         }
+        let up = [format!("{prefix}input_mix_weight_up.weight")];
+        // hc_pre and pf_hc_* are row-scale free.
+        self.no_row_scales("hyper-connection mixer", &down)?;
+        self.no_row_scales("hyper-connection mixer", &up)?;
         self.dense(&format!("{name}.down"), &down, target)?;
-        self.dense(&format!("{name}.up"), &[format!("{prefix}input_mix_weight_up.weight")], target)
+        self.dense(&format!("{name}.up"), &up, target)
     }
 
     /// Router, routed NVFP4 experts and shared expert of target layer `l`.
@@ -353,8 +519,23 @@ impl Builder<'_> {
     }
 
     /// `{e}.experts` (T4 tiles in `region`) and `{e}.scale2` from the NVFP4 experts under prefix `p`.
+    ///
+    /// **Lossless for ModelOpt (nvidia/Qwen4-35B-NVFP4; the same path as Qwen3.8).** `moe_pack_nvfp4` only moves
+    /// bits: each FP4 code nibble goes to its T4 tile position (kernels/moe.cu, `P[8]` nibble permutation), each E4M3
+    /// block scale byte (one per 16 inputs) to the tile's scale rows. `Work::Experts` stores `weight_scale_2`'s F32
+    /// bits unchanged in `{e}.scale2`, and the decode kernels multiply the accumulator by it (moe.cu
+    /// `acc * sg`, `acc * sd`), as ModelOpt defines the global scale. compressed-tensors' `weight_global_scale` is the
+    /// reciprocal and is divided in ([`ExpertSrc::CompressedTensors`]). Nothing is requantised.
+    /// `tests/plan_nvidia.rs::t4_pack_is_lossless` checks the tile layout bit for bit on the CPU.
+    ///
+    /// `input_scale` (ModelOpt, per expert and projection) is not packed here. `dgx_moe::input_scales` reads expert
+    /// 0's `gate_proj.input_scale` and `down_proj.input_scale` as the layer's two activation scales. Only W4A4
+    /// prefill uses them: `moe_pf_row_scale` (kernels/moe_prefill.cu) takes `in_r = max(input_scale, amax_r / 2688)`
+    /// per row. W4A16 prefill (the Qwen4 default) and decode ignore them. Expert 0's value stands for the layer only
+    /// if every expert has the same one: `examples/input_scale_check.rs` reports it for a checkpoint.
     fn nvfp4_experts(&mut self, e: &str, p: &str, region: Region, experts: &std::ops::Range<usize>) -> Result<()> {
         let n = experts.len();
+        let src = self.expert_src(p, experts.start)?;
         let ex = self.m.add(format!("{e}.experts"), region, (n * dgx_moe::EXPERT_BYTES) as u64);
         let s2 = self.m.add(format!("{e}.scale2"), Region::Dense, (n * 3 * 4) as u64);
         let mut x0 = experts.start;
@@ -363,12 +544,17 @@ impl Builder<'_> {
             let mut srcs = Vec::with_capacity(9 * cnt);
             for x in x0..x0 + cnt {
                 for proj in ["gate_proj", "up_proj", "down_proj"] {
-                    for suffix in ["weight", "weight_scale", "weight_scale_2"] {
+                    for suffix in src.suffixes() {
                         srcs.push(self.whole(&format!("{p}experts.{x}.{proj}.{suffix}"))?);
+                    }
+                    // The global scale is one F32; the kernels read the codes and block scales unchanged.
+                    let g = self.tensor(&format!("{p}experts.{x}.{proj}.{}", src.suffixes()[2]))?;
+                    if format!("{:?}", g.dtype) != "F32" || g.bytes != 4 {
+                        return Err(Error::Tensor(g.name.clone(), format!("expected one F32, found {:?} {:?}", g.dtype, g.shape)));
                     }
                 }
             }
-            self.jobs.push(Job { srcs, work: Work::Experts { experts: ex, scale2: s2, slot0: x0 - experts.start, n: cnt } });
+            self.jobs.push(Job { srcs, work: Work::Experts { experts: ex, scale2: s2, slot0: x0 - experts.start, n: cnt, src } });
             x0 += cnt;
         }
         Ok(())
@@ -379,7 +565,20 @@ impl Builder<'_> {
         self.copy(&format!("{e}.router"), Region::Dense, &[format!("{p}gate.weight"), format!("{p}shared_expert_gate.weight")])?;
         let shared = self.m.add(format!("{e}.shared"), Region::Dense, dgx_moe::SHARED_BYTES as u64);
         let w = |proj: &str| format!("{p}shared_expert.{proj}.weight");
-        if self.is_mxfp8(&w("gate_proj"))? {
+        let src = self.dense_src(&w("gate_proj"))?;
+        for proj in ["up_proj", "down_proj"] {
+            if self.dense_src(&w(proj))? != src {
+                return Err(Error::Tensor(w(proj), format!("shared expert projections differ in format from gate_proj ({src:?})")));
+            }
+        }
+        if src == DenseSrc::Fp8Channel {
+            // T8 tiles of the unchanged codes with block scales 1 (`mtp_pack_expert` on a buffer of BF16 ones), and
+            // the row scales in `{e}.shared_rowscales` (gate rows, up rows, down rows), applied by moe_experts.
+            let srcs = ["gate_proj", "up_proj", "down_proj"].iter().map(|proj| self.whole(&w(proj))).collect::<Result<Vec<_>>>()?;
+            self.jobs.push(Job { srcs, work: Work::T8Codes { entry: shared, slot: 0 } });
+            let rs = self.m.add(format!("{e}.shared{ROWSCALES_SUFFIX}"), Region::Dense, (T8_RS_FLOATS * 4) as u64);
+            self.t8_rowscales(rs, 0, &w("gate_proj"), &w("up_proj"), &w("down_proj"))?;
+        } else if src == DenseSrc::Mxfp8 {
             let mut srcs = Vec::with_capacity(6);
             for proj in ["gate_proj", "up_proj", "down_proj"] {
                 srcs.push(self.whole(&w(proj))?);
@@ -388,7 +587,7 @@ impl Builder<'_> {
             self.jobs.push(Job { srcs, work: Work::SharedMx { entry: shared } });
         } else {
             let srcs = ["gate_proj", "up_proj", "down_proj"].iter().map(|proj| self.whole(&w(proj))).collect::<Result<Vec<_>>>()?;
-            self.jobs.push(Job { srcs, work: Work::Shared { entry: shared } });
+            self.jobs.push(Job { srcs, work: Work::Shared { entry: shared, slot: 0 } });
         }
         // The prefill GEMMs read the strip layout: a second copy (about 4.9 MB per layer).
         self.fp8(&format!("{e}.shared_gu"), &[format!("{p}shared_expert.gate_proj.weight"), format!("{p}shared_expert.up_proj.weight")])?;
@@ -418,13 +617,71 @@ impl Builder<'_> {
         self.hc("mtp.L0.hc_mlp", &format!("{p}mlp_hyper_connection."), true, false)?;
         self.qsa("mtp.L0.qsa", &format!("{p}self_attn."), false)?;
         self.router_shared("mtp.L0.moe", &format!("{p}mlp."))?;
-        // NVFP4 MTP experts (FP4-Local) pack as the target layers' T4 tiles.
-        if format!("{:?}", self.tensor(&format!("{p}mlp.experts.0.gate_proj.weight"))?.dtype) == "U8" {
+        // NVFP4 MTP experts (FP4-Local) pack as the target layers' T4 tiles; FP8 with 128 x 128 block scales
+        // (`weight_scale_inv`, nvidia Qwen3.8 NVFP4) as the shared expert's T8 layout. FP8 per channel (RedHatAI
+        // Qwen4: `weight_scale` [N][1]) as T8 codes with block scales 1 plus row scales; anything else is refused.
+        if self.index.get(&format!("{p}mlp.experts.gate_up_proj")).is_some() {
+            return self.mtp_fused_bf16_experts(p, experts).and_then(|()| self.draft_head());
+        }
+        let q = format!("{p}mlp.experts.{}.gate_proj.", experts.start);
+        let dtype = format!("{:?}", self.tensor(&format!("{q}weight")).or_else(|_| self.tensor(&format!("{q}weight_packed")))?.dtype);
+        if dtype == "U8" {
             self.nvfp4_experts("mtp.L0.moe", &format!("{p}mlp."), Region::MtpExperts, experts)?;
-        } else {
+        } else if dtype == "F8_E4M3" && self.index.get(&format!("{q}weight_scale_inv")).is_some() {
             self.mtp_fp8_experts(p, experts)?;
+        } else if self.dense_src(&format!("{q}weight"))? == DenseSrc::Fp8Channel {
+            // T8 tiles of the unchanged codes, block scales 1; row scales per expert in `{entry}_rowscales`.
+            let entry = self.m.add("mtp.L0.moe.experts", Region::MtpExperts, (experts.len() * dgx_moe::SHARED_BYTES) as u64);
+            let rs = self.m.add(format!("mtp.L0.moe.experts{ROWSCALES_SUFFIX}"), Region::Dense, (experts.len() * T8_RS_FLOATS * 4) as u64);
+            for x in experts.clone() {
+                let w = |proj: &str| format!("{p}mlp.experts.{x}.{proj}.weight");
+                for proj in ["up_proj", "down_proj"] {
+                    if self.dense_src(&w(proj))? != DenseSrc::Fp8Channel {
+                        return Err(Error::Tensor(w(proj), "MTP expert projections differ in format from gate_proj".into()));
+                    }
+                }
+                let srcs = ["gate_proj", "up_proj", "down_proj"].iter().map(|proj| self.whole(&w(proj))).collect::<Result<Vec<_>>>()?;
+                let slot = x - experts.start;
+                self.jobs.push(Job { srcs, work: Work::T8Codes { entry, slot } });
+                self.t8_rowscales(rs, (slot * T8_RS_FLOATS * 4) as u64, &w("gate_proj"), &w("up_proj"), &w("down_proj"))?;
+            }
+        } else {
+            return Err(Error::Tensor(format!("{q}weight"), format!("MTP routed expert of unsupported format ({dtype})")));
         }
         self.draft_head()
+    }
+
+    /// The MTP layer's routed experts from fused BF16 tensors (nvidia/Qwen4-35B-NVFP4): `experts.gate_up_proj`
+    /// [E][2 x INTER][HIDDEN] (per expert: the INTER gate rows, then the INTER up rows; HF layout, the split of
+    /// a generator not distributed with this release) and `experts.down_proj` [E][HIDDEN][INTER]. Each expert is three byte
+    /// ranges of those tensors, packed exactly as the shared expert is ([`Work::Shared`]: FP8 T8 tiles, block scales
+    /// from the values) into slot `x - experts.start` of `mtp.L0.moe.experts`. No row scales and no scale2: the
+    /// kernels take a null pointer for both (the MTP head's `experts_scale2` and `experts_rs` are 0).
+    fn mtp_fused_bf16_experts(&mut self, p: &str, experts: &std::ops::Range<usize>) -> Result<()> {
+        let (gu_name, dn_name) = (format!("{p}mlp.experts.gate_up_proj"), format!("{p}mlp.experts.down_proj"));
+        let (inter, hidden) = (dgx_moe::INTER, dgx_moe::HIDDEN);
+        for (name, rows, cols) in [(&gu_name, 2 * inter, hidden), (&dn_name, hidden, inter)] {
+            let e = self.tensor(name)?;
+            let d = format!("{:?}", e.dtype);
+            if d != "BF16" || e.shape.len() != 3 || e.shape[1..] != [rows, cols] || e.shape[0] < experts.end {
+                return Err(Error::Tensor(
+                    name.clone(),
+                    format!("fused MTP experts: expected BF16 [>= {}][{rows}][{cols}], found {d} {:?}", experts.end, e.shape),
+                ));
+            }
+        }
+        let entry = self.m.add("mtp.L0.moe.experts", Region::MtpExperts, (experts.len() * dgx_moe::SHARED_BYTES) as u64);
+        let (part, gu, dn) = ((inter * hidden * 2) as u64, (2 * inter * hidden * 2) as u64, (hidden * inter * 2) as u64);
+        for x in experts.clone() {
+            let (g0, d0) = (x as u64 * gu, x as u64 * dn);
+            let srcs = vec![
+                Src { tensor: gu_name.clone(), start: g0, len: part },
+                Src { tensor: gu_name.clone(), start: g0 + part, len: part },
+                Src { tensor: dn_name.clone(), start: d0, len: dn },
+            ];
+            self.jobs.push(Job { srcs, work: Work::Shared { entry, slot: x - experts.start } });
+        }
+        Ok(())
     }
 
     /// The MTP layer's FP8 routed experts in the shared expert's T8 layout.
@@ -447,7 +704,7 @@ impl Builder<'_> {
     fn draft_head(&mut self) -> Result<()> {
         let tiles = self.m.add("mtp.draft_head", Region::Dense, DRAFT_HEAD_BYTES);
         let gscale = self.m.add("mtp.draft_head_gscale", Region::Dense, 4);
-        let row = 2560 * 2;
+        let row = dgx_shapes::HIDDEN * 2;
         for (first, n, at0) in [(0, DRAFT_BASE, 0u64), (SPECIAL0, N_SPECIAL, (DRAFT_BASE * row) as u64)] {
             let (start, len) = ((first * row) as u64, (n * row) as u64);
             for s in (0..len).step_by(COPY_PIECE as usize) {
@@ -496,10 +753,28 @@ pub fn build_with(cfg: &TextConfig, index: &CheckpointIndex, opts: &Options, den
         // ple_layer_ids name the layer a PLE layer runs before, so id l + 1 attaches it to the end of layer l.
         if cfg.ple_layer_ids.contains(&(l + 1)) {
             let q = format!("{p}ple.");
-            let srcs = vec![b.whole(&format!("{q}key_proj.weight"))?, b.whole(&format!("{q}value_proj.weight"))?];
-            let bytes = srcs.iter().map(|s| s.len).sum();
+            // PleKv tiles BF16 weights. Per-channel FP8 (RedHatAI Qwen4): the E4M3 codes widened to BF16 (exact),
+            // tiled the same way, and the row scales in `L{l}.ple.kv_rowscales` ([key rows; value rows] f32), applied
+            // by ple_kv / ple_pf_kv. Anything else (MXFP8, mixed formats) is refused.
+            let (kt, vt) = (format!("{q}key_proj.weight"), format!("{q}value_proj.weight"));
+            let src = b.dense_src(&kt)?;
+            if b.dense_src(&vt)? != src || !matches!(src, DenseSrc::Bf16 | DenseSrc::Fp8Channel) {
+                return Err(Error::Tensor(vt, format!("PLE key/value: only both BF16 or both FP8 per channel have a pack path (key {src:?})")));
+            }
+            let fp8 = src == DenseSrc::Fp8Channel;
+            let srcs = vec![b.whole(&kt)?, b.whole(&vt)?];
+            // BF16 tiles: 2 bytes a weight, from 1-byte FP8 codes or 2-byte BF16 sources.
+            let bytes = srcs.iter().map(|s| s.len).sum::<u64>() * if fp8 { 2 } else { 1 };
             let entry = b.m.add(format!("L{l}.ple.kv"), Region::Dense, bytes);
-            b.jobs.push(Job { srcs, work: Work::PleKv { entry } });
+            b.jobs.push(Job { srcs, work: Work::PleKv { entry, fp8 } });
+            if fp8 {
+                let (nk, nv) = (b.tensor(&kt)?.shape[0], b.tensor(&vt)?.shape[0]);
+                let rs = b.m.add(format!("L{l}.ple.kv{ROWSCALES_SUFFIX}"), Region::Dense, ((nk + nv) * 4) as u64);
+                for (t, n, at) in [(&kt, nk, 0), (&vt, nv, nk * 4)] {
+                    let srcs = vec![Src { tensor: format!("{t}_scale"), start: 0, len: (n * 2) as u64 }];
+                    b.jobs.push(Job { srcs, work: Work::RowScalesBf16 { entry: rs, at: at as u64 } });
+                }
+            }
             for n in ["norm_key", "norm_query", "norm_conv"] {
                 b.copy(&format!("L{l}.ple.{n}"), Region::Dense, &[format!("{q}{n}.weight")])?;
             }
@@ -510,6 +785,8 @@ pub fn build_with(cfg: &TextConfig, index: &CheckpointIndex, opts: &Options, den
         b.hc("final.hc", &format!("{LM}hyper_connection_mixer."), false, true)?;
     }
     if opts.lm_head {
+        // gemv_lm_head is row-scale free.
+        b.no_row_scales("lm_head", &["lm_head.weight".to_string()])?;
         b.dense("lm_head", &["lm_head.weight".to_string()], true)?;
     }
     if opts.embed {

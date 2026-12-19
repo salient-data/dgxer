@@ -31,7 +31,10 @@ These are errors, so a typo cannot pass silently:
 - a setting given twice on the command line, by any of its flags. Before the settings table the last flag won;
 - a key given twice in the file;
 - a file key that the table does not have;
-- a value outside the setting's type or range.
+- a value outside the setting's type or range;
+- a retired setting, by its flag, its file key or its variable (set to anything but empty). The error names the
+  setting and why it went. The one retired setting is `qwen4_unknown_effort`, removed in v1.1 before any release
+  shipped it: Qwen4 now maps `reasoning_effort` names itself (see "Qwen4 reasoning effort names" below).
 
 `--print-config` prints every setting and where its value came from (`default`, `file PATH:LINE`,
 `env DGX_...` or `cli --flag`), then exits. It needs no checkpoint and loads nothing. Each output line is also
@@ -40,24 +43,100 @@ a config file line. Unset settings and the API key are printed as comment lines.
 At startup the server prints one line before any other:
 
 ```text
-dgx-serve-cuda: config: 87 settings, M non-default: name=value ...
+dgx-serve-cuda: config: 97 settings, M non-default: name=value ...
 ```
 
-With no changes the line reads `config: 87 settings, 0 non-default`. The API key is shown as `<set>`. Every
+With no changes the line reads `config: 97 settings, 0 non-default`. The API key is shown as `<set>`. Every
 other startup line is unchanged at defaults, so scripts that match them keep working: the round
-config line, prefill first, kv reservation, prompt-end snapshots and the http line.
+config line, the prefill mode line, kv reservation, prompt-end snapshots and the http line. Since v1.1 the prefill
+mode line of a Qwen4 server reads `prefill interleaved, 65536 row-layers per round` at defaults (see `prefill_first`);
+Qwen3.8's still reads `prefill first (...)`.
+
+### Qwen4 reasoning effort names
+
+Qwen4's encoder has four effort levels: `off`, `low`, `high` and `xhigh`. On both routes (`reasoning_effort` on
+`/v1/chat/completions`, `output_config.effort` or `effort` on `/v1/messages`) a Qwen4 server also accepts the
+OpenAI names that agent clients send, and maps each to a level. No setting changes this table:
+
+| Requested | Level |
+|---|---|
+| `off`, `low`, `high`, `xhigh` | the same |
+| `none` | `off` |
+| `minimal` | `low` |
+| `medium` | `high` (Qwen4 has no medium; high is its default) |
+| `max` | `xhigh` |
+
+Any other value gets HTTP 400 naming this table. In v1.1 pre-release builds, the setting `qwen4_unknown_effort`
+(default `default`) ran an unknown value at `qwen4_default_effort` with a log warning, so `none` ran at high. At
+startup a Qwen4 server prints the table once: `dgx-serve-cuda: qwen4 effort names off, low, high, xhigh; mapped:
+none -> off, minimal -> low, medium -> high, max -> xhigh`. Qwen3.8 keeps its own names (`none`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, `max`, mapped onto its chat template's levels); any other value is HTTP 400 there too,
+as in v1.
+
+### Thinking before a forced tool call, and thinking budgets
+
+These rules have no setting. They apply to both models.
+
+- **Forced tool calls.** A request that forces a tool call with thinking on can think before the call:
+  `tool_choice` names a function or is `required` (on `/v1/messages`, `tool` or `any`). The tool grammar
+  applies from `</think>`, or from a `<tool_call>` that ends thinking. Thinking stops (only `</think>` is
+  allowed) when fewer than 512 tokens of `max_tokens` are left, so the call can complete. With thinking off,
+  the grammar applies from the first token, as in v1.
+- **`thinking.budget_tokens` on `/v1/messages`.**
+  - It must be an integer of at least 1 and below `max_tokens`. Any other value gets HTTP 400: "set
+    budget_tokens below max_tokens, or leave it out".
+  - There is no floor of 1024, unlike Anthropic's hosted API. Every request the hosted API accepts passes here.
+  - With thinking disabled, the field is ignored, as on the hosted API.
+- **How a budget is enforced.**
+  - A request with a budget is a masked lane when `max_tokens` − `budget_tokens` is more than 256: once the
+    budget is spent, only `</think>` is allowed.
+  - A masked lane runs without speculative decoding for the whole request. So such a request decodes slower
+    than one without a budget.
+  - When `max_tokens` − `budget_tokens` is 256 or less, `max_tokens` already ends thinking within 256 tokens of
+    the budget. That request is not masked and keeps speculative decoding.
+  - A forced tool call is a masked lane in any case. Its thinking stops at the smaller of the budget and the
+    512-token reserve rule above.
+
+### Stream budget
+
+`stream_budget_bytes` bounds what one streaming response may hold between the server and a slow client. Without
+it, a client that stays connected but stops reading made the server queue every later event in memory (a token
+with top-20 logprobs is about 1.6 KB of SSE), up to the whole completion.
+
+- **What is counted.** The serialized size of each queued event, plus its event name and 16 bytes of framing. The
+  count goes down as the client takes events. TCP and HTTP buffers hold more beyond it, uncounted.
+- **Why 16 MiB.** The largest healthy event rate is a stream with top-20 logprobs at full decode speed, about
+  1.6 KB per token (1,655 bytes measured on the test event, framing included), at an assumed ceiling of 200 tokens
+  per second for one stream (an assumption, not a measurement), 0.33 MB/s. A client that reads normally holds a few
+  events at a time. 16 MiB is about 10,000 such tokens: a client has to stop reading for a long time
+  before it is cancelled, while a
+  plain-text stream (about 0.3 KB per token) takes 55,000 tokens. Eight streams at the limit are 128 MiB, small
+  beside the 100 GiB the engine holds.
+- **What the client sees.** One error event naming the budget, then the end of the stream. A client that has
+  not read the backlog sees the error after it, in order. The request stops as on a disconnect, and its lane
+  and pages are freed through the same path.
+- **Metrics.** `dgx_stream_outstanding_bytes_max` (the most any stream has had queued and unread),
+  `dgx_stream_budget_cancelled_total` and `dgx_stream_budget_bytes`.
+- **Streamed logprobs** are not kept for the end of the response: the final chunk carries only the logprobs of
+  tokens no chunk has carried.
 
 ## How values reach the engine
 
 Some settings are read by `dgx-serve-cuda` itself (column "used by": `binary`). The others are read deep in
 the engine from their `DGX_*` variable (`env`). For those, the server writes a value from the config file or
 the command line into the variable at startup, before any thread exists, so the engine's readers need no other
-path. The server never rewrites a value that came from the environment, and never writes a default.
+path. The server never writes a default. It rewrites an environment value only for an *existing* boolean variable
+(see below).
 
-A variable marked *existing* in the table existed before the settings table. Its environment value reaches the engine's
-reader unchanged, and that reader checks it as it always has. The server checks the values of new variables,
-and every config file and command-line value, against the setting's type and range. A new variable set to an
-empty string counts as unset.
+The server checks every environment value, of an *existing* variable (one marked *existing* in the table, which
+existed before the settings table) and of a new one alike, and every config file and command-line value, against the
+setting's type and range. A malformed value stops the server at start, and the error names the variable and the
+values it accepts. A boolean takes `1`, `0`, `true` or `false`; any other word (`yes`, `off`, `on`) is refused. The
+old readers of some existing variables only tested whether the variable was set, or whether it was not `0`, so
+`DGX_MOE_RESIDUAL=0` or `DGX_TURN_CACHE=false` used to leave the feature on. The server now writes such a
+variable back as `1`, or `0`, or removes it, so that `0` and `false` mean off. A new variable set to an empty string
+counts as unset; an existing variable set to an empty string is refused, except `DGX_SNAP_RETENTION`,
+`DGX_MOE_W4A16` and `DGX_ROUND_SOFT_MS`, where empty means unset.
 
 Values written into the environment take these forms:
 
@@ -133,14 +212,19 @@ Columns:
 | `checkpoint` | `--checkpoint` | (unset) | binary | existing (`DGX_CHECKPOINT`) | Checkpoint directory (config.json, tokenizer). Unset: the Hugging Face cache snapshot of the built-in revision. | dgx-serve-cuda.rs:96; crates/model/src/lib.rs:55 |
 | `model` | `--model` | `qwen3.8-flash-next` | binary | new | Model name the API reports and accepts. | dgx-serve-cuda.rs:100 |
 | `packed` | `--packed` | (unset) | binary | new | Packed weight file (.dgxw). Unset: `$HOME/.cache/dgxer/qwen38-flash-next.dgxw`. | dgx-serve-cuda.rs:101 |
+| `chat_template` | `--chat-template` | (unset) | binary | new | Chat template file (Jinja). Unset: `chat_template.jinja` in the checkpoint directory. | dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files) |
+| `tokenizer` | `--tokenizer` | (unset) | binary | new | Tokenizer file (Hugging Face `tokenizer.json` format). Unset: `tokenizer.json` in the checkpoint directory. | dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files) |
+| `qwen4_default_effort` | `--qwen4-default-effort` | `high` | binary | new | Qwen4 only: the reasoning effort (`off`, `low`, `high` or `xhigh`) when a request sets neither `reasoning_effort` nor `enable_thinking`. Operator decision 12-15: high. It is the default on every route: chat completions, Responses and Anthropic messages (there, also when `thinking` is enabled with no effort, unless the default is `off`). A request's own `enable_thinking: false` (Anthropic: `thinking` disabled) still gives off, and a request's own effort always wins. Logged at boot on Qwen4 as `qwen4 default effort <v>`. | dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body) |
+| `qwen4_dense_precision` | `--qwen4-dense-precision` | `fp8` | binary | new | Qwen4 only: the precision of the checkpoint's BF16 weights outside the routed experts: the dense weights and the MTP experts (BF16 in nvidia/Qwen4-35B-NVFP4). `fp8`: both packed to FP8 128x128 blocks, our operator-approved 8-bit compression (today's behaviour). `bf16` (both kept BF16) arrives in v1.2. `bf16`: refused at startup with exit nonzero (`qwen4_dense_precision=bf16 needs native BF16 kernels, planned for v1.2; use fp8`). Any other value is refused naming it. A Qwen3.8 build accepts and ignores the setting, as it does the other `qwen4_` settings. | crates/serving/src/config.rs (check_qwen4_dense_precision); dgx-serve-cuda.rs (main) |
 | `max_model_len` | `--max-model-len`, `--max-ctx` | `262144` | binary | new | The server's max_model_len and the engine's context per lane. At most 262,144, a kernel ceiling fixed at build. | dgx-serve-cuda.rs:106 |
 | `api_key` | `--api-key` | (unset) | binary | new | API key that every route but /health requires. Unset: no key. Redacted in all output. Prefer `api_key_file`. An empty key that is given is refused, as before. | dgx-serve-cuda.rs:128 |
 | `api_key_file` | `--api-key-file` | (unset) | binary | new | File that holds the API key (trimmed). Wins over `api_key`. | dgx-serve-cuda.rs:129 |
 | `max_body_bytes` | `--max-body-bytes` | `67108864` | env | existing | Request body limit for every route, in bytes (64 MiB). | crates/server/src/api.rs:99 |
 | `retry_after_s` | `--retry-after-s` | `5` | env | new | Retry-After seconds on a 429 (queue full) or a 503 (queue timeout). | crates/server/src/api.rs:175 |
 | `sse_ping_s` | `--sse-ping-s` | `10` | env | new | Seconds between keep-alive events on a stream: Anthropic ping events and Responses SSE comments. | crates/server/src/api.rs:186 |
+| `stream_budget_bytes` | `--stream-budget-bytes` | `16777216` | env | new | Per-stream budget of streamed output the client has not read yet, in bytes (16 MiB). The server counts each queued SSE event's serialized bytes and subtracts them when the client takes them. A stream that would go over the budget is cancelled: the engine request stops as on a disconnect, the client gets one error event that names the budget (chat and completions: `{"error": {..., "type": "stream_budget_exceeded", "code": 408}}` then `[DONE]`; `/v1/messages`: an `error` event; `/v1/responses`: `response.failed`) and the stream ends. 0 turns the budget off. Applies to all four streaming routes. See "Stream budget" below. | crates/server/src/stream_budget.rs (stream_budget_bytes) |
 | `max_waiting` | `--max-waiting` | `256` | env | existing | Requests submitted and not yet admitted to a lane. Over it, routes answer 429. | crates/server/src/engine.rs:198 |
-| `queue_timeout_s` | `--queue-timeout-s` | `0` | env | existing | Seconds a request may wait for a lane before it ends with 503. 0: no timeout. | crates/server/src/engine.rs:202 |
+| `queue_timeout_s` | `--queue-timeout-s` | `0` | env | existing | Seconds a request may wait for a lane before it ends with 503. 0: no timeout. It also bounds the wait for a grammar compile slot (2 compile at a time), separately: up to this many seconds, or 30 s when it is 0, then 503; a request that compiles then waits for a lane as usual. | crates/server/src/engine.rs:202 |
 
 ### Image input
 
@@ -160,15 +244,20 @@ Columns:
 | `snapshots` | `--snapshots` | `16` | binary | new | Prefix-cache snapshot slots, about 59 MB each. | dgx-serve-cuda.rs:108 |
 | `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. | dgx-serve-cuda.rs:109 |
 | `pass_rows` | `--pass-rows` | `16384` | binary | new | Most prompt rows in one layer-major prefill pass. | dgx-serve-cuda.rs:115 |
-| `prefill_rows_per_round` | `--prefill-rows-per-round` | `8192` | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs:113 |
-| `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `true` | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. | dgx-serve-cuda.rs:114 |
+| `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs:113 |
+| `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs:114 |
 | `pack_admission` | `--pack-admission`, `--no-pack-admission` | `true` | binary | new | Prefill prompts that arrive together in one packed pass (speculative rounds only). | dgx-serve-cuda.rs:112 |
 | `admit_window_ms` | `--admit-window-ms` | `2` | binary | new | With `pack_admission`: milliseconds to wait after an idle wake for the rest of a burst. | dgx-serve-cuda.rs:116 |
+| `first_round_ahead` | `--first-round-ahead`, `--no-first-round-ahead` | `false` | binary | new | After a pass starts lanes, queue their first round before the next pass opens, and open no pass until that round is launched (speculative rounds only). Off by default for both models, because the late first round it fixes is rare. Leave it off unless you measure your own workload. | dgx-serve-cuda.rs:122 |
 | `reserve_max_new` | `--reserve-max-new` | `16384` | env | new | Most new tokens admission reserves KV pages for: min(max_tokens, this). Printed in the kv reservation line. | crates/sched/src/sched.rs:47 |
 | `round_tokens` | `--round-tokens` | `32` | env | new | Page margin ahead of a lane's known length, in tokens: two queued rounds of a draft. At least 32; the worker also asserts at least 2 x (draft depth + 1). | crates/sched/src/sched.rs:34 |
 | `default_lanes` | `--default-lanes` | `6` | env | new | Lanes of `LaneTable::new` and `Scheduler::new`. A library default only: the server passes `lanes`. | crates/sched/src/lane.rs:26 |
-| `turn_cache` | `--turn-cache`, `--no-turn-cache` | `true` | env | existing | Cache a finished turn's state as a completion, for the conversation's next request. | crates/serving/src/worker.rs:288 |
-| `prompt_snap` | `--prompt-snap`, `--no-prompt-snap` | `false` | env | existing | Cache each prompt's end state, and turn on keep-turns eviction. | crates/serving/src/worker.rs:231 |
+| `turn_cache` | `--turn-cache`, `--no-turn-cache` | `true` | env | existing | Cache a finished turn's state as a completion, for the conversation's next request. | crates/serving/src/worker.rs:495 |
+| `prompt_snap` | `--prompt-snap`, `--no-prompt-snap` | `false` | env | existing | Cache each prompt's end state, and turn on keep-turns eviction. | crates/serving/src/worker.rs:368 |
+| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on both models (Qwen4 builds and, since v1.1, Qwen3.8; `lru` before). `lru`: least recently used. `recent2`: each conversation keeps its newest completion and its newest prompt's deepest boundary. Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs:383 |
+| `decode_page_swap` | `--decode-page-swap`, `--no-decode-page-swap` | `true` | env | new | A prefill-written copy of a cached block replaces a page the decode kernels wrote (a prompt's last row, or a completion's rows), so a restore reads the KV a cold prefill writes. False keeps the first page, as before this setting. Logged at boot as `decode page swap on` or `off`. | crates/serving/src/worker.rs:404 |
+| `health_clean_rounds` | `--health-clean-rounds` | `100` | env | new | After a worker reset (a device error with no lane to blame), `/health` answers 200 with `degraded: worker reset at <time>, <reason>` until this many rounds have finished with no device error, 1 to 1,000,000,000. A malformed value stops the server at start. | crates/serving/src/worker.rs:419 |
+| `cache_insert_check` | `--cache-insert-check`, `--no-cache-insert-check` | `true` | env | new | Before the prefix cache takes a finished turn, one kernel scans its KV pages and snapshot for NaN or infinity, on the stream with no wait; the lane's pages stay held until the answer, and a follow-up of that conversation waits for it rather than prefill cold. A hit keeps the turn out of the cache (a log line and `dgx_nonfinite_cache_rejects_total`). False caches unchecked, as before this setting. Logged at boot as `cache insert check on` or `off`. With `prompt_snap`, the prompt-end snapshot goes through the same check (counted in `dgx_prompt_snap_skipped_total{reason}` when not cached), and the lane is freed only after that check answers. | crates/serving/src/worker.rs:342 |
 | `nonspec_max_rows` | `--nonspec-max-rows` | `8` | binary | new | Rows of a round without speculation (`spec` false). | dgx-serve-cuda.rs:156 |
 
 ### Speculative rounds
@@ -225,7 +314,7 @@ Columns:
 | `grid_stride` | `--grid-stride`, `--no-grid-stride` | `true` | env | existing | Grid-stride forward kernels. | crates/engine/src/lib.rs:252 |
 | `hc_fuse` | `--hc-fuse`, `--no-hc-fuse` | `true` | env | existing | Fused hyper-connection kernels in prefill. | crates/engine/src/prefill.rs:486 |
 | `pf_topk` | `--pf-topk` | `rc` | env | existing | Prefill top-512 selector: `rc`, `sb`, or `check` (a diagnostic that runs both and compares them). | crates/engine/src/prefill.rs:76 |
-| `moe_w4a16` | `--moe-w4a16` | (unset) | env | existing | W4A16 MoE prefill: unset off, `"1"` on, `"warp"` the warp variant. Presence-tested: any value turns it on. | crates/moe/src/prefill.rs:239 |
+| `moe_w4a16` | `--moe-w4a16` | (unset) | env | existing | W4A16 MoE prefill: unset or `""` is the model's default (on for Qwen4 builds since 2026-12-14, off for Qwen3.8); `0`/`off`/`false`/`no` off (W4A4, with option B where the pack has it); `1`/`on`/`true`/`yes` on; `warp` the warp variant. Any other value fails at load, naming the variable and value. Before 2026-12-14 the reader tested presence (any value, `0` included, was on); every recorded block set `1` or `warp`. | crates/moe/src/prefill.rs:308 |
 | `moe_w4a16_tiled_min` | `--moe-w4a16-tiled-min` | `0` | env | existing | W4A16 MoE prefill: rows from which the tiled kernel runs. | crates/moe/src/prefill.rs:241 |
 | `moe_residual` | `--moe-residual`, `--no-moe-residual` | `false` | env | existing | MoE prefill residual path. Presence-tested. | crates/moe/src/prefill.rs:236 |
 | `moe_static_scale` | `--moe-static-scale`, `--no-moe-static-scale` | `false` | env | existing | MoE prefill static activation scales instead of per-row scales. Presence-tested. | crates/moe/src/prefill.rs:235 |

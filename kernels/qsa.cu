@@ -28,6 +28,7 @@
 #include <cuda_fp8.h>
 
 #include "common.cuh"
+#include "shapes.cuh"
 
 namespace qsa {
 
@@ -75,7 +76,7 @@ __device__ __forceinline__ const int* gs_live(int nz, Live live, int& n_live) {
     return s_list;
 }
 
-constexpr int NQ = 24, NKV = 2, HD = 256, GROUP = NQ / NKV;
+constexpr int NQ = dgx_shape::NQ, NKV = dgx_shape::NKV, HD = dgx_shape::HEAD_DIM, GROUP = dgx_shape::GROUP;
 constexpr int K_OFF = NQ * 2 * HD;            // 12288
 constexpr int V_OFF = K_OFF + NKV * HD;       // 12800
 constexpr int IQ_OFF = V_OFF + NKV * HD;      // 13312
@@ -584,11 +585,14 @@ __device__ __forceinline__ int cta_scan(int v, int* s_warp, int* total) {
 // row's keys are in the cache before attention (qsa_prep), so a piece needs
 // nothing from the other.
 constexpr int ATT_ROWS = 9;                       // verify rows per sequence and piece (draft depth <= 8)
-constexpr int QROWS = ATT_ROWS * GROUP;           // 108 query rows per kv head
-constexpr int MT = (QROWS + 15) / 16;             // 7 m-tiles
+constexpr int QROWS = ATT_ROWS * GROUP;           // query rows per kv head: Qwen3.8 9 * 12 = 108, Qwen4 9 * 8 = 72
+constexpr int MT = (QROWS + 15) / 16;             // m-tiles: Qwen3.8 (108 + 15) / 16 = 7, Qwen4 (72 + 15) / 16 = 5 (80 >= 72)
 constexpr int MG = 1;                             // CTA groups per (sequence, kv head); group g takes m-tiles g, g+MG, ...
-constexpr int LMT = (MT + MG - 1) / MG;           // m-tiles per CTA
-constexpr int MAP_WORDS = 65536 / 32;             // block bitmap: 262144 tokens of context
+constexpr int LMT = (MT + MG - 1) / MG;           // m-tiles per CTA: 7 / 5
+// One warp per m-tile in the QK stage (warp < lmt), so a CTA's tiles fit its 8 warps (256 threads).
+static_assert(LMT <= 8, "qsa_attend: one warp per m-tile of 16 query rows");
+static_assert(dgx_shape::MAX_CTX / CR <= 65536, "selected blocks are u16 ids");
+constexpr int MAP_WORDS = dgx_shape::MAX_CTX / CR / 32;  // block bitmap: MAX_CTX (262144) tokens of context
 constexpr int P_STRIDE = CHUNK + 8;               // 16-bit P row, padded against bank conflicts
 constexpr int PART_ROW = HD / 2 + 2;              // floats per query row: O / l as 256 f16, then m, l
 
@@ -838,7 +842,10 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
                 for (int j = 0; j < VPT; ++j) {
                     const int v = tid + j * HD, t = v / VEC_PER_TOK, cv = v % VEC_PER_TOK;
                     const int slot = chunk * CHUNK + t;
-                    const bool ok = slot < n_tok;
+                    // A token no row uses (s_tmask 0: the open block's slots past every row's tail) is zero-filled,
+                    // not loaded. Its P is 0, but P x V is an mma, and 0 x a stale NaN/Inf in a reused page is NaN
+                    // (the stale-tail case).
+                    const bool ok = slot < n_tok && s_tmask[slot] != 0;
                     cp_async16(st + t * L::ROWB + cv * 16, reinterpret_cast<const uint4*>(kv + (ok ? s_off[slot] : 0)) + cv, ok);
                 }
             }
@@ -1147,7 +1154,7 @@ __device__ __forceinline__ int block_scan(int v, int* s_warp, int* total) {
 // Rows with fewer than TK_SMALL visible blocks run on CTA 0 alone.
 constexpr int TK_PARTS = 8;
 constexpr int TK_THREADS = 256;
-constexpr int TK_RUN = 65536 / TK_PARTS / TK_THREADS;  // 32 scores per thread at 262144 tokens
+constexpr int TK_RUN = dgx_shape::MAX_CTX / qsa::CR / TK_PARTS / TK_THREADS;  // 32 scores per thread at MAX_CTX (262144) tokens
 constexpr int TK_CAND = 8192;                           // boundary-bin candidates kept per row
 constexpr int TK_SMALL = TK_THREADS * TK_RUN;           // up to 8192 visible blocks: one CTA
 // Per-row scratch: histograms (2048 + 1024 + 1024), per-CTA counts, candidate count, candidates.
@@ -1390,8 +1397,27 @@ qsa_attend_merge_gs(const float* part, const __nv_bfloat16* proj, int stride, co
 }
 static_assert(qsa::ScoreSmem<__nv_fp8_e4m3>::BYTES == 62464, "keep QSA_SELECT_SCORE_IX8_SMEM in crates/kernels/src/lib.rs in sync");
 static_assert(qsa::ScoreSmem<__nv_bfloat16>::BYTES == 95232, "keep QSA_SELECT_SCORE_IX16_SMEM in crates/kernels/src/lib.rs in sync");
-static_assert(qsa::AttendSmem<__nv_fp8_e4m3>::BYTES == 90140, "keep QSA_ATTEND_KV8_SMEM in crates/kernels/src/lib.rs in sync");
-static_assert(qsa::AttendSmem<__nv_bfloat16>::BYTES == 99820, "keep QSA_ATTEND_KV16_SMEM in crates/kernels/src/lib.rs in sync");
+// AttendSmem depends on the model only through LMT (the P and ALPHA tables: LMT * 16 * (P_STRIDE 40 * 2 + 4) = LMT * 1344
+// bytes), so Qwen4 (LMT 5) is 2 * 1344 = 2688 bytes below Qwen3.8 (LMT 7). MAP_WORDS is 262144 / 4 / 32 = 2048 for both.
+//   KV8 (BATCH 192, ROWB 528, STAGES 3, STAGE 32 * 528 = 16896): P = 50688, ALPHA = P + LMT * 1280,
+//     SEL = ALPHA + LMT * 64, MAP = SEL + 9216, UBLK = MAP + 8192, OFF = UBLK + 768, TMASK = OFF + 6144,
+//     TM = TMASK + 1536, KEY = TM + 1536, ORDER = KEY + 768, CMASK = ORDER + 768, PAGE_ = CMASK + 96,
+//     ROWS = PAGE_ + 768, WARP = ROWS + 108, BYTES = WARP + 144.
+//     Qwen3.8 (LMT 7): ALPHA 59648, SEL 60096, MAP 69312, UBLK 77504, OFF 78272, TMASK 84416, TM 85952, KEY 87488,
+//       ORDER 88256, CMASK 89024, PAGE_ 89120, ROWS 89888, WARP 89996, BYTES 90140.
+//     Qwen4 (LMT 5): ALPHA 57088, SEL 57408, MAP 66624, UBLK 74816, OFF 75584, TMASK 81728, TM 83264, KEY 84800,
+//       ORDER 85568, CMASK 86336, PAGE_ 86432, ROWS 87200, WARP 87308, BYTES 87452.
+//   KV16 (BATCH 96, ROWB 1040, STAGES 2, STAGE 32 * 1040 = 33280): P = 66560, ALPHA = P + LMT * 1280,
+//     SEL = ALPHA + LMT * 64, MAP = SEL + 9216, UBLK = MAP + 8192, OFF = UBLK + 384, TMASK = OFF + 3072,
+//     TM = TMASK + 768, KEY = TM + 768, ORDER = KEY + 384, CMASK = ORDER + 384, PAGE_ = CMASK + 48,
+//     ROWS = PAGE_ + 384, WARP = ROWS + 108, BYTES = WARP + 144.
+//     Qwen3.8 (LMT 7): ALPHA 75520, SEL 75968, MAP 85184, UBLK 93376, OFF 93760, TMASK 96832, TM 97600, KEY 98368,
+//       ORDER 98752, CMASK 99136, PAGE_ 99184, ROWS 99568, WARP 99676, BYTES 99820.
+//     Qwen4 (LMT 5): ALPHA 72960, SEL 73280, MAP 82496, UBLK 90688, OFF 91072, TMASK 94144, TM 94912, KEY 95680,
+//       ORDER 96064, CMASK 96448, PAGE_ 96496, ROWS 96880, WARP 96988, BYTES 97132.
+// The i64 OFF table needs 8-byte alignment: 78272, 75584, 93760, 91072 are all multiples of 8.
+static_assert(qsa::AttendSmem<__nv_fp8_e4m3>::BYTES == (DGX_MODEL == DGX_MODEL_QWEN38 ? 90140 : 87452), "keep QSA_ATTEND_KV8_SMEM in crates/kernels/src/lib.rs in sync");
+static_assert(qsa::AttendSmem<__nv_bfloat16>::BYTES == (DGX_MODEL == DGX_MODEL_QWEN38 ? 99820 : 97132), "keep QSA_ATTEND_KV16_SMEM in crates/kernels/src/lib.rs in sync");
 
 /*
  * NVIDIA CUDA Toolkit notice. This file includes the CUDA Toolkit 13.0 headers <cuda_bf16.h>, <cuda_fp8.h>.

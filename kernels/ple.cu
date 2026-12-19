@@ -1,7 +1,14 @@
 // The PLE n-gram memory layer (layer 1 of the target model), as five kernels:
 //
-//   ple_gather  16 FP8 rows per token, by row-cache slot  -> e8[R][2560]
+//   ple_gather  16 rows per token, by row-cache slot  -> e8[R][16 * PLE_ROW_BYTES]
 //   ple_kv      e = e8 * scale (BF16); key = e @ key_proj^T, value = e @ value_proj^T
+//
+// Row formats (kernels/shapes.cuh PLE_ROW_BYTES): Qwen3.8 rows are FP8 E4M3 (160 bytes, one BF16 table scale;
+// also NVFP4 rows from the repacked row file). Qwen4 rows are plain BF16 (128 values, 256 bytes, no scale): ple_kv
+// reads them as they are and its `scale` argument is unused. The NVFP4 kernels exist only in the Qwen3.8 build.
+// The Qwen4 build also has ple_gather_f8 / ple_kv_f8 for FP8 E4M3 rows (128 bytes, one F32 table scale that is exactly
+// BF16): value = bf16_rne(f32(e4m3) * scale), applied in registers; the rows are never widened to BF16 in memory.
+//
 //   ple_gate    per stream s: g_s = gate(RMS(key_s), RMS(X_s)); gated_s = g_s * value;
 //               normed_s = RMS(gated_s) (the conv input)
 //   ple_conv    X += gated + silu(depthwise dilated conv over [history, normed])
@@ -23,13 +30,27 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "shapes.cuh"
+
 namespace ple {
 
-constexpr int H = 2560;                  // hidden size = width of one stream
-constexpr int HC = 4;                    // hyper-connection streams
+constexpr int H = dgx_shape::HIDDEN;     // hidden size = width of one stream
+constexpr int HC = dgx_shape::HC;        // hyper-connection streams
 constexpr int C = H * HC;                // 10240 channels of the stream state X
-constexpr int HEADS = 16;                // n-gram heads = rows per token
-constexpr int ROW_U4 = 160 / 16;         // one 160-byte row = 10 uint4
+constexpr int HEADS = dgx_shape::NGRAM_HEADS;  // n-gram heads = rows per token
+// The e8 token is HEADS rows of PLE_ROW_BYTES and ple_kv reads K = H values from it, so the PLE path assumes
+// PLE_DIM == HIDDEN (true for both models).
+static_assert(dgx_shape::PLE_DIM == dgx_shape::HIDDEN, "ple_kv's K is the PLE embed dim and also the stream width");
+constexpr int ROW_U4 = dgx_shape::PLE_ROW_BYTES / 16;  // one row in uint4: qwen38 160 B = 10, qwen4 256 B = 16
+// Bytes of one e8 token: qwen38 16 * 160 = 2560 (FP8, one byte a value), qwen4 16 * 256 = 4096 (BF16, two bytes a value).
+constexpr int TOKEN_BYTES = HEADS * dgx_shape::PLE_ROW_BYTES;
+static_assert(TOKEN_BYTES == (dgx_shape::PLE_BF16 ? 2 : 1) * H, "an e8 token holds H values of 1 (FP8) or 2 (BF16) bytes");
+// FP8 rows at Qwen4 (the *_f8 kernels; the NVIDIA checkpoint's table): PLE_HEAD = 128 bytes a row, one byte a value, so
+// a row is 8 uint4 and an e8 token HEADS * PLE_HEAD = H = 2048 bytes. At Qwen3.8 these equal ROW_U4 and TOKEN_BYTES.
+constexpr int ROW_U4_F8 = dgx_shape::PLE_HEAD / 16;
+constexpr int TOKEN_BYTES_F8 = HEADS * dgx_shape::PLE_HEAD;
+static_assert(dgx_shape::PLE_HEAD % 16 == 0, "the FP8 PLE gather copies a row as whole uint4");
+static_assert(TOKEN_BYTES_F8 == H, "an FP8 e8 token holds H values of one byte");
 constexpr int CONV_K = 4;
 constexpr int DIL = 3;
 constexpr int HIST = (CONV_K - 1) * DIL; // 9 history positions
@@ -37,11 +58,16 @@ constexpr int HIST = (CONV_K - 1) * DIL; // 9 history positions
 // ple_kv tiling: one warp computes 16 output features over the full K = 2560
 // for up to 32 rows with mma.m16n8k16 (BF16 in, FP32 accumulate).
 constexpr int KV_TILES = (C + H) / 16;   // 800 tiles: 640 key + 160 value
-constexpr int KV_WARPS = 17;             // 48 blocks x 17 warps = 816 >= 800
+// Tuning (shapes.def T_PLE_KV_WARPS): 48 blocks x KV_WARPS warps must be >= KV_TILES, so KV_WARPS >= ceil(KV_TILES / 48).
+// Qwen3.8: 800 / 48 = 16.67, so 17 (816 >= 800). Qwen4: KV_TILES = (4 * 2048 + 2048) / 16 = 640 tiles
+// (512 key + 128 value), 640 / 48 = 13.33, so 14 warps (672 >= 640); 13 would give 624 < 640.
+constexpr int KV_WARPS = dgx_shape::T_PLE_KV_WARPS;
+static_assert(48 * KV_WARPS >= KV_TILES && KV_WARPS * 32 <= 1024, "ple_kv: 48 blocks of KV_WARPS warps must cover the output tiles");
 constexpr int KV_KB = H / 64;            // 40 k-blocks of 64
 constexpr int KV_STAGES = 3;             // k-blocks of weights in flight per lane
 // Shared-memory row stride for e8. 2624 bytes = 656 words = 16 (mod 32), so the
 // eight lanes of a quarter-warp read 32 distinct banks with their uint4 loads.
+// FP8 (qwen38) only: the BF16 ple_kv (qwen4) does not stage tokens in shared memory (see kv_body).
 constexpr int E8_STRIDE = H + 64;
 
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -61,7 +87,9 @@ __device__ __forceinline__ uint32_t fp8x2_dequant(uint32_t v16, float scale) {
 // 80 bytes of E2M1 codes (low nibble first), the 10 E4M3 scales of its
 // 16-value blocks, then 6 zero bytes. A value is
 // bf16(e2m1 * (e4m3 * weight_scale_2)) with both products in FP32 and one
-// rounding to BF16 at the end.
+// rounding to BF16 at the end. Qwen3.8 only: the NVFP4 kernels are compiled only for qwen38 and these
+// constants assume the 160-value row (dgx_shape::PLE_HEAD at qwen38). The constants and helpers are still
+// declared at qwen4, unused (the NV branches of kv_tile and pf_kv_body are not compiled there).
 constexpr int NV_ROW = 96;
 constexpr int NV_ROW_U4 = NV_ROW / 16;
 constexpr int NV_TOKEN = HEADS * NV_ROW;  // 1536 bytes per token
@@ -118,11 +146,13 @@ __device__ __forceinline__ uint32_t u4_word(const uint4& v, int i) {
 // NV: e8s holds NVFP4 tokens (NV_STRIDE apart) and scale is weight_scale_2.
 // Lane t's 16 values at k = kb*64 + 16t lie in one head and one scale block
 // (160 and 64 are multiples of 16): 8 code bytes and one scale byte.
-template <int NT, bool NV>
+// F8 (Qwen4 build only): e8s holds FP8 E4M3 tokens of ple_gather_f8 (TOKEN_BYTES_F8 apart), read from global memory like
+// the BF16 tokens; a value is bf16_rne(f32(e4m3) * scale) (fp8x2_dequant), `scale` the table scale (BF16-exact).
+template <int NT, bool NV, bool F8 = false>
 __device__ __forceinline__ void kv_tile(const uint8_t* __restrict__ e8s, float scale,
                                         const uint4* __restrict__ wl,
                                         uint4 (&a)[KV_STAGES][4], __nv_bfloat16* __restrict__ out,
-                                        int out_stride, int feat0, uint32_t rows, int g, int t) {
+                                        int out_stride, int feat0, uint32_t rows, int g, int t DGX_RS_PARAM) {
     float c[NT][4];
 #pragma unroll
     for (int n = 0; n < NT; ++n) c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.f;
@@ -132,6 +162,47 @@ __device__ __forceinline__ void kv_tile(const uint8_t* __restrict__ e8s, float s
         uint4(&w)[4] = a[kb % KV_STAGES];
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
+#if DGX_MODEL == DGX_MODEL_QWEN4
+            const uint32_t tok = n * 8 + g;
+            if constexpr (F8) {
+                // FP8 rows (Qwen4, NVIDIA checkpoint), read from global memory: TOKEN_BYTES_F8 (2048) a token. Lane t's
+                // 16 values at k = kb*64 + 16t are 16 contiguous bytes of token n*8 + g (one uint4; a head is 128
+                // values, so they lie in one head and the heads are contiguous). Values 4s .. 4s+3 are word s.
+                // Rows past `rows` are zero (a zero byte dequantises to +0).
+                uint4 q = make_uint4(0, 0, 0, 0);
+                if (tok < rows) q = *reinterpret_cast<const uint4*>(e8s + (size_t)tok * TOKEN_BYTES_F8 + kb * 64 + t * 16);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const uint32_t qb = u4_word(q, s);
+                    const uint32_t b0 = fp8x2_dequant(qb & 0xffff, scale);
+                    const uint32_t b1 = fp8x2_dequant(qb >> 16, scale);
+                    const int wi = s >> 1, wo = (s & 1) * 2;
+                    mma_bf16(c[n], u4_word(w[wi], wo), u4_word(w[2 + wi], wo), u4_word(w[wi], wo + 1),
+                             u4_word(w[2 + wi], wo + 1), b0, b1);
+                }
+            } else {
+            // BF16 rows (Qwen4), read from global memory: e8s is the gathered e8 buffer itself, TOKEN_BYTES
+            // (4096) a token. Lane t's 16 values at k = kb*64 + 16t are 32 contiguous bytes of token n*8 + g
+            // (a head is 128 values, so they lie in one head and the heads are contiguous), two uint4.
+            // Values 4s .. 4s+3 are words 2s and 2s+1 of those 32 bytes (q0: words 0-3, q1: words 4-7), already
+            // BF16 pairs with the lower value in the low half, which is the B fragment. Rows past `rows` are zero.
+            uint4 q0 = make_uint4(0, 0, 0, 0), q1 = make_uint4(0, 0, 0, 0);
+            if (tok < rows) {
+                const uint4* p = reinterpret_cast<const uint4*>(e8s + (size_t)tok * TOKEN_BYTES + (kb * 64 + t * 16) * 2);
+                q0 = p[0];
+                q1 = p[1];
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint32_t b0 = u4_word(s < 2 ? q0 : q1, (s & 1) * 2);
+                const uint32_t b1 = u4_word(s < 2 ? q0 : q1, (s & 1) * 2 + 1);
+                // w[0], w[1]: row g elements 0-7, 8-15; w[2], w[3]: row g+8.
+                const int wi = s >> 1, wo = (s & 1) * 2;
+                mma_bf16(c[n], u4_word(w[wi], wo), u4_word(w[2 + wi], wo), u4_word(w[wi], wo + 1),
+                         u4_word(w[2 + wi], wo + 1), b0, b1);
+            }
+            }
+#else
             uint4 q;
             float sc = scale;
             if constexpr (NV) {
@@ -161,6 +232,7 @@ __device__ __forceinline__ void kv_tile(const uint8_t* __restrict__ e8s, float s
                 mma_bf16(c[n], u4_word(w[wi], wo), u4_word(w[2 + wi], wo), u4_word(w[wi], wo + 1),
                          u4_word(w[2 + wi], wo + 1), b0, b1);
             }
+#endif
         }
         if (kb + KV_STAGES < KV_KB) {
             const uint4* p = wl + (kb + KV_STAGES) * 128;
@@ -176,7 +248,9 @@ __device__ __forceinline__ void kv_tile(const uint8_t* __restrict__ e8s, float s
         for (int i = 0; i < 4; ++i) {
             const uint32_t r = n * 8 + 2 * t + (i & 1);
             const int f = feat0 + g + (i >> 1) * 8;
-            if (r < rows) out[(size_t)r * out_stride + f] = __float2bfloat16_rn(c[n][i]);
+            // Per-channel FP8 row scales (Qwen4; `rowscale` already offset to this output's rows): the K-complete
+            // FP32 sum times rowscale[f], before the BF16 store.
+            if (r < rows) out[(size_t)r * out_stride + f] = __float2bfloat16_rn(DGX_RS_APPLY(c[n][i], f));
         }
     }
 }
@@ -185,10 +259,11 @@ __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-
 
 }  // namespace ple
 
-// e8[r][h*160 + i] = cache[slots[r*16 + h]][i]: the 16 rows of token r, raw
-// FP8, in head order. `cache` is the pinned row cache, 160 bytes per slot.
-// Grid: R blocks of 160 threads.
-extern "C" __global__ void __launch_bounds__(160)
+// e8[r][h*PLE_ROW_BYTES + i] = cache[slots[r*16 + h]][i]: the 16 rows of token r, raw
+// (FP8 at qwen38, BF16 at qwen4), in head order. `cache` is the pinned row cache, PLE_ROW_BYTES
+// (160 at qwen38, 256 at qwen4) per slot.
+// Grid: R blocks of HEADS * ROW_U4 threads (qwen38 160, qwen4 256).
+extern "C" __global__ void __launch_bounds__(ple::HEADS * ple::ROW_U4)  // one uint4 per thread
 ple_gather(const uint4* __restrict__ cache, const uint32_t* __restrict__ slots, uint4* __restrict__ e8) {
     pdl_wait();
     const int r = blockIdx.x, i = threadIdx.x;
@@ -197,9 +272,10 @@ ple_gather(const uint4* __restrict__ cache, const uint32_t* __restrict__ slots, 
     pdl_launch_dependents();
 }
 
+#if DGX_MODEL == DGX_MODEL_QWEN38
 // ple_gather for NVFP4 rows: e4[r][h*96 + i] = cache[slots[r*16 + h]][i], i < 96
 // (a slot keeps its 160 bytes; the row is the first 96). Grid: R blocks of 96 threads.
-extern "C" __global__ void __launch_bounds__(96)
+extern "C" __global__ void __launch_bounds__(ple::HEADS * ple::NV_ROW_U4)  // 96 threads, one uint4 each
 ple_gather_nvfp4(const uint4* __restrict__ cache, const uint32_t* __restrict__ slots, uint4* __restrict__ e4) {
     pdl_wait();
     const int r = blockIdx.x, i = threadIdx.x;
@@ -207,17 +283,25 @@ ple_gather_nvfp4(const uint4* __restrict__ cache, const uint32_t* __restrict__ s
     e4[r * (ple::HEADS * ple::NV_ROW_U4) + i] = cache[(size_t)slot * ple::ROW_U4 + i % ple::NV_ROW_U4];
     pdl_launch_dependents();
 }
+#endif
 
 // key[r] = e[r] @ key_proj^T (10240), value[r] = e[r] @ value_proj^T (2560),
 // with e = bf16(e8 * scale). w_tiled is [key_proj; value_proj] (BF16) in the
 // tiled layout above. Output BF16 (key and value as one merged projection). rows <= 32.
-// Grid: 48 blocks of 17 warps (544 threads); dynamic shared memory
-// ceil(rows/8) * 8 * 2624 bytes.
-template <bool NV>
+// Grid: 48 blocks of KV_WARPS warps (qwen38 17 = 544 threads; qwen4 14 = 448); qwen38 dynamic shared memory
+// ceil(rows/8) * 8 * 2624 bytes. Qwen4 uses none: its 32-row e8 would need 32 * 4112 = 131,584 bytes
+// (4096-byte BF16 tokens), above the 101,376-byte per-block limit (inferred from prefill.cu's largest 101,376-byte smem; the sm_121 opt-in limit is not queried here), so ple_kv reads the tokens from global memory.
+// At qwen4 e8 holds BF16 values and `scale` is unused.
+template <bool NV, bool F8 = false>
 __device__ __forceinline__ void kv_body(const uint8_t* __restrict__ e8, float scale, const uint4* __restrict__ w_tiled,
-                                        __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, uint32_t rows) {
+                                        __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, uint32_t rows
+                                        DGX_RS_PARAM) {
     using namespace ple;
+#if DGX_MODEL == DGX_MODEL_QWEN38
     extern __shared__ __align__(16) uint8_t e8s[];
+#else
+    const uint8_t* e8s = e8;  // kv_tile reads the BF16 tokens straight from the gathered buffer
+#endif
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int tile = blockIdx.x * KV_WARPS + (threadIdx.x >> 5);
     const bool active = tile < KV_TILES;
@@ -239,6 +323,7 @@ __device__ __forceinline__ void kv_body(const uint8_t* __restrict__ e8, float sc
     }
 
     pdl_wait();
+#if DGX_MODEL == DGX_MODEL_QWEN38
     // Stage e8 for rows [0, nt*8), zero-padded past `rows`.
     constexpr int TOK_U4 = NV ? NV_TOKEN / 16 : H / 16, STRIDE = NV ? NV_STRIDE : E8_STRIDE;
     for (int i = threadIdx.x; i < nt * 8 * TOK_U4; i += blockDim.x) {
@@ -247,26 +332,55 @@ __device__ __forceinline__ void kv_body(const uint8_t* __restrict__ e8, float sc
         if (r < (int)rows) v = reinterpret_cast<const uint4*>(e8)[r * TOK_U4 + k];
         *reinterpret_cast<uint4*>(e8s + r * STRIDE + k * 16) = v;
     }
+#endif
     __syncthreads();
     pdl_launch_dependents();
     if (!active) return;
 
     __nv_bfloat16* out = is_key ? key : value;
     const int stride = is_key ? C : H;
+    // Row scales [C key rows; H value rows] (Qwen4 per-channel FP8), offset to this output's rows; null = none.
+    DGX_RS_ONLY(const float* rs_o = rowscale ? rowscale + (is_key ? 0 : C) : nullptr;)
     switch (nt) {
-        case 1: kv_tile<1, NV>(e8s, scale, wl, a, out, stride, feat0, rows, g, t); break;
-        case 2: kv_tile<2, NV>(e8s, scale, wl, a, out, stride, feat0, rows, g, t); break;
-        case 3: kv_tile<3, NV>(e8s, scale, wl, a, out, stride, feat0, rows, g, t); break;
-        default: kv_tile<4, NV>(e8s, scale, wl, a, out, stride, feat0, rows, g, t); break;
+        case 1: kv_tile<1, NV, F8>(e8s, scale, wl, a, out, stride, feat0, rows, g, t DGX_RS_PASS(rs_o)); break;
+        case 2: kv_tile<2, NV, F8>(e8s, scale, wl, a, out, stride, feat0, rows, g, t DGX_RS_PASS(rs_o)); break;
+        case 3: kv_tile<3, NV, F8>(e8s, scale, wl, a, out, stride, feat0, rows, g, t DGX_RS_PASS(rs_o)); break;
+        default: kv_tile<4, NV, F8>(e8s, scale, wl, a, out, stride, feat0, rows, g, t DGX_RS_PASS(rs_o)); break;
     }
 }
 
 extern "C" __global__ void __launch_bounds__(ple::KV_WARPS * 32, 1)
 ple_kv(const uint8_t* __restrict__ e8, float scale, const uint4* __restrict__ w_tiled, __nv_bfloat16* __restrict__ key,
-       __nv_bfloat16* __restrict__ value, uint32_t rows) {
-    kv_body<false>(e8, scale, w_tiled, key, value, rows);
+       __nv_bfloat16* __restrict__ value, uint32_t rows DGX_RS_PARAM) {
+    kv_body<false>(e8, scale, w_tiled, key, value, rows DGX_RS_ARG);
 }
 
+#if DGX_MODEL == DGX_MODEL_QWEN4
+// FP8 E4M3 PLE rows at Qwen4 (the NVIDIA checkpoint; the engine picks these kernels when the table's shards are
+// F8_E4M3). The rows stay FP8 in the pinned cache and in e8; the dequant rule is applied in registers:
+//   value = bf16_rne(f32(e4m3) * scale), the FP32 product rounded once to BF16, `scale` the table scale (the host
+//   refuses a scale that is not exactly BF16).
+// Cache slots are PLE_HEAD (128) bytes: e8_f8[r][h*128 + i] = cache[slots[r*16 + h]][i]. Grid: R blocks of
+// HEADS * ROW_U4_F8 = 128 threads.
+extern "C" __global__ void __launch_bounds__(ple::HEADS * ple::ROW_U4_F8)  // one uint4 per thread
+ple_gather_f8(const uint4* __restrict__ cache, const uint32_t* __restrict__ slots, uint4* __restrict__ e8) {
+    pdl_wait();
+    const int r = blockIdx.x, i = threadIdx.x;
+    const uint32_t slot = slots[r * ple::HEADS + i / ple::ROW_U4_F8];
+    e8[r * (ple::HEADS * ple::ROW_U4_F8) + i] = cache[(size_t)slot * ple::ROW_U4_F8 + i % ple::ROW_U4_F8];
+    pdl_launch_dependents();
+}
+
+// ple_kv on FP8 tokens from ple_gather_f8 (2048 bytes a token); same arguments, grid and row scales as ple_kv, no
+// dynamic shared memory (the tokens are read from global memory), `scale` = the table scale.
+extern "C" __global__ void __launch_bounds__(ple::KV_WARPS * 32, 1)
+ple_kv_f8(const uint8_t* __restrict__ e8, float scale, const uint4* __restrict__ w_tiled, __nv_bfloat16* __restrict__ key,
+          __nv_bfloat16* __restrict__ value, uint32_t rows DGX_RS_PARAM) {
+    kv_body<false, true>(e8, scale, w_tiled, key, value, rows DGX_RS_ARG);
+}
+#endif
+
+#if DGX_MODEL == DGX_MODEL_QWEN38
 // ple_kv on NVFP4 tokens from ple_gather_nvfp4; scale = weight_scale_2.
 // Dynamic shared memory ceil(rows/8) * 8 * 1552 bytes.
 extern "C" __global__ void __launch_bounds__(ple::KV_WARPS * 32, 1)
@@ -274,12 +388,13 @@ ple_kv_nvfp4(const uint8_t* __restrict__ e4, float scale2, const uint4* __restri
              __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, uint32_t rows) {
     kv_body<true>(e4, scale2, w_tiled, key, value, rows);
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // ple_gate: per (row, stream) gate and RMS norm of the PLE layer.
 //
 // One block of 256 threads handles one (row, stream). Thread t owns elements
-// j = t + 256*i for i = 0..9, so every per-thread partial sum folds its terms in
+// j = t + 256*i for i = 0..kPerThread-1 (qwen38 9, qwen4 7), so every per-thread partial sum folds its terms in
 // ascending j, as the fixed reduction order requires. The arithmetic is written
 // with explicit rounding intrinsics so that the bits do not depend on what the
 // compiler chooses to contract.
@@ -289,7 +404,7 @@ namespace ple_gate_impl {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;            // 8 groups of 32 partials
-constexpr int kPerThread = ple::H / kThreads;    // 10 elements per thread and stream
+constexpr int kPerThread = ple::H / kThreads;    // elements per thread and stream: qwen38 2560 / 256 = 10, qwen4 2048 / 256 = 8
 static_assert(ple::H % kThreads == 0, "stream width must split evenly over the block");
 static_assert(kWarps == 8, "the reduction order assumes 8 warps");
 
@@ -324,11 +439,26 @@ __device__ __forceinline__ float fixed_order_sum(float part, float* slot) {
     return total;
 }
 
-// RSQ(RN(RN(sum_sq / 2560) + eps)). The division is the IEEE one (2560 is not a
-// power of two, so it must not become a multiply by a rounded reciprocal), the
-// add is kept separate from it, and rsqrtf is the hardware approximation.
+// RSQ(RN(RN(sum_sq / H) + eps)), H the stream width (qwen38 2560, qwen4 2048). The division is the IEEE
+// one (it must not become a multiply by a rounded reciprocal; 2560 is not a power of two, and 2048 is
+// kept on the same path), the add is kept separate from it, and rsqrtf is the hardware approximation.
+// The divisor and the score divisor below are literals per model, exact fp32 values, so the Qwen3.8
+// code is bit-identical to what it was.
+#if DGX_MODEL == DGX_MODEL_QWEN38
+constexpr float kStreamWidth = 2560.0f;
+constexpr float kScoreDivisor = 50.59644317626953125f;  // fp32(sqrt(2560))
+#else
+constexpr float kStreamWidth = 2048.0f;
+constexpr float kScoreDivisor = 45.254833221435546875f;  // fp32(sqrt(2048)) = 11,863,283 * 2^-18
+#endif
+static_assert(kStreamWidth == static_cast<float>(ple::H), "the RMS divisor is the stream width of this model");
+// kScoreDivisor is sqrt(PLE_DIM) rounded to fp32 (PLE_DIM == H): its square is within 1e-6 of PLE_DIM
+// (the fp32 rounding error is at most 3.8e-8 relative).
+static_assert(static_cast<double>(kScoreDivisor) * static_cast<double>(kScoreDivisor) > 0.999999 * dgx_shape::PLE_DIM &&
+                  static_cast<double>(kScoreDivisor) * static_cast<double>(kScoreDivisor) < 1.000001 * dgx_shape::PLE_DIM,
+              "the score divisor is sqrt(PLE_DIM)");
 __device__ __forceinline__ float recip_rms(float sum_sq, float eps) {
-    return rsqrtf(__fadd_rn(__fdiv_rn(sum_sq, 2560.0f), eps));
+    return rsqrtf(__fadd_rn(__fdiv_rn(sum_sq, kStreamWidth), eps));
 }
 
 }  // namespace ple_gate_impl
@@ -413,8 +543,8 @@ ple_gate(const __nv_bfloat16* __restrict__ key,         // [R][10240]
     }
     const float dot_sum = gi::fixed_order_sum(dot, red[2]);
 
-    // Score: round the sum to bf16 first, then IEEE-divide by fp32(sqrt(2560)).
-    const float delta = ple::bf(__fdiv_rn(ple::bf(dot_sum), 50.59644317626953125f));
+    // Score: round the sum to bf16 first, then IEEE-divide by fp32(sqrt(PLE_DIM)) (gi::kScoreDivisor).
+    const float delta = ple::bf(__fdiv_rn(ple::bf(dot_sum), gi::kScoreDivisor));
 
     // Gate. Ordered compares: +-0 and NaN fall through to a zero argument.
     // fmaxf returns the non-NaN operand, so a NaN |delta| clamps to 1e-6f.

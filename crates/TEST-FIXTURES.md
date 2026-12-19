@@ -30,8 +30,52 @@ fail as described above:
   `qsa_ref.bin`, `qsa_prefill_ref.bin`;
 - `crates/moe/tests/data/`: `moe_prefill_512.bin`, `moe_prefill_fp8_512e192.bin`, and the larger MoE prefill
   fixtures that some tests read from the directory named by `DGX_MOE_PREFILL_REF`;
-- `crates/ple/tests/data/`: `ple_ref.bin`, `ple_kernel_ref.bin`;
+- `crates/ple/tests/data/`: `ple_ref.bin`, `ple_kernel_ref.bin`, and the PLE table fixtures below;
 - `crates/spec/tests/data/`: `mtp_ref.bin`.
+
+## Qwen4 fixtures
+
+The engine is built per model (`DGX_MODEL=qwen38|qwen4`). Qwen3.8 fixtures stay where they are; Qwen4 fixtures live
+in a `qwen4/` subdirectory of each `tests/data/` (`dgx_shapes::FIXTURE_SUBDIR` is `""` or `"qwen4/"`, and the tests
+open `tests/data/{FIXTURE_SUBDIR}{name}`). `sample_ref.bin` is synthetic and shared.
+
+- **Checkpoint.** `RedHatAI/Qwen4-35B-A3B-NVFP4`, revision `151b6076f903ebae4044c9298e599ad7f8345619` (compressed-tensors).
+  The same generators read both checkpoint formats through `crates/reference_common/ckpt.py` and take every shape from
+  the checkpoint's `config.json` through `crates/reference_common/shapes.py`; a config that disagrees with the engine's
+  shape table (`kernels/shapes.def`) fails an assert.
+- **Generating.** `crates/reference_common/run_fixtures.sh` runs every generator for one model (`MODEL`, `CKPT`, `OUT`).
+  It does not start a container: run it with `bash` inside a CPU-only, network-less, memory-capped container (the
+  header of the script has the command). It writes to `OUT` only; copy the results to `crates/*/tests/data/qwen4/`.
+  For `MODEL=qwen38` with `REF` set it compares each output with the committed fixture.
+- **Not final until the engine's Qwen4 pack format is confirmed.** These parts follow PACK-PLAN and are marked
+  `QWEN4-PENDING` in the generators; the fixtures they produce are provisional:
+  - the dense FP8 weights' per-row scale (the strip layout stores one scale per 8-row strip and 128-K block);
+  - `moe_prefill_ref` uses a per-expert down-projection input scale at Qwen4;
+  - `moe_ref`'s forced distinct-expert counts at Qwen4 are an estimate (`QWEN4-ESTIMATE`);
+  - the PLE key/value tile source (FP8 x per-channel BF16 scale, rounded once to BF16);
+  - the MTP experts (FP8 with a per-channel scale rather than 128 x 128 blocks).
+- **Not ported.** `qsa_layer_ref.py` and the QSA tests assume BF16 attention weights and stop at Qwen4. Several
+  Qwen3.8 literals remain in the Rust tests.
+
+## PLE table fixtures (shipped checkpoints)
+
+`crates/ple/tests/rows_ref.rs` and `hash_ref.rs` check the PLE n-gram table on the checkpoints the server ships for,
+one per build. Point `DGX_CHECKPOINT` at the snapshot:
+
+| Build | Checkpoint | Fixtures |
+|---|---|---|
+| `DGX_MODEL=qwen38` | `nvidia/Qwen3.8-Flash-Next-FP4-Local` `b9ce18a6887e18c089fdea8509a33e63429a3300`, CSF-decoded (`tools/prepare-weights.sh`); the rows come from the repacked row file, at `DGX_PLE_ROWS` or `~/.cache/dgxer/ple-b9ce18a6-nvfp4.rows` | `ple_rows_ref.bin`, `ple_hash_ref.bin` |
+| `DGX_MODEL=qwen4` | `nvidia/Qwen4-35B-NVFP4` `8e5a3e908c39c939720386f56dccabdcc4da79d1` | `qwen4/ple_rows_ref.bin`, `qwen4/ple_hash_ref.bin` |
+
+- `ple_rows_ref.bin`: 2,256 table rows (each shard's first and last row, then pseudo-random rows), each with its
+  stored bytes and its BF16 values. The test reads the same rows through the engine's direct and buffered paths
+  and compares both, and the engine's dequantisation, with the fixture. The Qwen3.8 rows are NVFP4 (E2M1 values,
+  an E4M3 scale per 16 values, a global FP32 scale); the Qwen4 rows are FP8 E4M3 with one table scale.
+- `ple_hash_ref.bin`: token batches (single-token and short requests, mixed requests, end-of-sequence contexts, a
+  4,096-token prompt, edge cases) with each position's 16 n-gram row ids. The test checks the hash parameters the
+  engine reads from the checkpoint and every row id.
+
+The generators are written from the formats' public specifications and are not distributed with this release.
 
 **Prefill top-512 selector regression.** `qsa_pf_topk_exact_dxs_regression` replays attention-score rows that the
 engine dumped from a real prompt. Those rows are not distributed, and the test fails without them. Write your own

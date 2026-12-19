@@ -12,6 +12,8 @@
 //!   [`DEFINES`] are accepted. Unset, the nvcc command is the same as without it.
 //!   Every other kernel constant is fixed at build time; SETTINGS.md (repository root)
 //!   lists them with the reason.
+//! - `DGX_MODEL` (required, no default): `qwen38` or `qwen4`, the column of `kernels/shapes.def`
+//!   the kernels compile with, passed to nvcc as `-DDGX_MODEL=<n>`. One build serves one model.
 
 use std::env;
 use std::fs;
@@ -57,6 +59,9 @@ fn main() {
         println!("cargo:warning=DGX_KERNELS_DEFINES: nvcc {}", defines.join(" "));
     }
 
+    let model = model_define();
+    println!("cargo:rerun-if-env-changed=DGX_MODEL");
+    println!("cargo:rerun-if-changed={}", kernel_dir.join("shapes.def").display());
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=DGX_KERNELS_GENCODE");
     println!("cargo:rerun-if-env-changed=DGX_KERNELS_DEFINES");
@@ -88,6 +93,7 @@ fn main() {
         .arg("-fatbin")
         .arg(format!("-gencode={gencode}"))
         .args(["-O3", "-std=c++17", "-lineinfo", "-Xptxas=-warn-spills"])
+        .arg(&model)
         .args(&defines)
         .arg("-I")
         .arg(&kernel_dir)
@@ -96,6 +102,24 @@ fn main() {
         .arg(&unity));
 
     check_sass(&cuda_home.join("bin/cuobjdump"), &fatbin);
+}
+
+/// The nvcc `-DDGX_MODEL=<n>` option for `DGX_MODEL`, numbered as in `kernels/shapes.cuh`.
+///
+/// When `DGX_MODEL` is unset or names no known model, the build fails with one line on stderr (exit 1, no panic):
+/// a build never picks a model by default.
+fn model_define() -> String {
+    let v = env::var("DGX_MODEL").unwrap_or_default();
+    let n = match v.as_str() {
+        "qwen38" => 1,
+        "qwen4" => 2,
+        _ => {
+            let got = if v.is_empty() { "DGX_MODEL is not set".to_string() } else { format!("DGX_MODEL={v:?} is not a model dgxer builds") };
+            eprintln!("{got}: build with DGX_MODEL=qwen38 or DGX_MODEL=qwen4");
+            std::process::exit(1);
+        }
+    };
+    format!("-DDGX_MODEL={n}")
 }
 
 fn run(cmd: &mut Command) -> String {

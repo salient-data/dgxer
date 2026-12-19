@@ -329,6 +329,12 @@ impl StreamParser {
         }
     }
 
+    /// True while plain text is routed as reasoning: the next token is sampled at a reasoning position, so its
+    /// own text and its top alternatives are reasoning text.
+    pub fn in_reasoning(&self) -> bool {
+        self.mode == Mode::Thinking
+    }
+
     /// Adds one generated token. `text` is the detokenizer's output for it;
     /// it is ignored for marker and other special tokens, which act by id.
     pub fn push(&mut self, g: &Qwen3Grammar, tok: &Tokenizer, id: u32, text: &str) -> Delta {
@@ -942,9 +948,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // Stand-in marker ids, in `MARKER_TEXT` order. SPEC.md pins `</think>` =
+    // Stand-in marker ids, in `MARKER_TEXT` order. The parser specification pins `</think>` =
     // 248069 and `<|im_end|>` = 248046; the other three marker ids are the
-    // remaining ids SPEC.md lists, in an assumed order.
+    // remaining ids the parser specification lists, in an assumed order.
     const MARKER_IDS: [u32; 4] = [248068, 248069, 248058, 248059];
     const IM_END: u32 = 248046;
 
@@ -1052,7 +1058,7 @@ mod tests {
         }
     }
 
-    // Groups R, C and S of SPEC.md section 8: every per-step delta that the
+    // Groups R, C and S of the parser specification, section 8: every per-step delta that the
     // vector lists, the result, and the reassembly property of section 7.
     #[test]
     fn stream_vectors() {
@@ -1093,7 +1099,7 @@ mod tests {
         }
     }
 
-    // Group T of SPEC.md section 8.
+    // Group T of the parser specification, section 8.
     #[test]
     fn type_vectors() {
         for &(id, args, schema, name, want) in TYPE_VECTORS {
@@ -1106,7 +1112,7 @@ mod tests {
         }
     }
 
-    // Group A of SPEC.md section 8.
+    // Group A of the parser specification, section 8.
     #[test]
     fn converter_vectors() {
         for &(id, raw, want) in CONVERTER_VECTORS {
@@ -1114,7 +1120,7 @@ mod tests {
         }
     }
 
-    // Group P of SPEC.md section 8, with a stand-in byte-level vocabulary.
+    // Group P of the parser specification, section 8, with a stand-in byte-level vocabulary.
     // This checks how `parse` splits ids into runs and which decoder each run
     // gets; the real decoders are checked by the ignored test below.
     #[test]
@@ -1233,7 +1239,7 @@ mod tests {
         assert_eq!(sp.result().tool_calls.map(|c| c.len()), Some(1));
     }
 
-    // SPEC.md section 8 vectors, groups R, C, S, T and A.
+    // The parser specification, section 8 vectors, groups R, C, S, T and A.
 
     const STREAM_VECTORS: &[StreamVector] = &[
         StreamVector {

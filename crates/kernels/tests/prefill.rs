@@ -54,8 +54,8 @@ impl Array {
 }
 
 fn fixture() -> HashMap<String, Array> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/prefill_ref.bin");
-    let b = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
+    let path = format!("{}/tests/data/{}prefill_ref.bin", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
+    let b = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; see crates/TEST-FIXTURES.md"));
     assert_eq!(&b[..4], b"DGXF");
     let u32_at = |p: &mut usize| {
         let v = u32::from_le_bytes(b[*p..*p + 4].try_into().unwrap());
@@ -277,10 +277,10 @@ fn gemm_bf16_case(tag: &str, tensors: &[String], seed: u32) {
             (sx.device_ptr(), pf::ldsx(m) as i32, m as i32, k as i32, p.swt.device_ptr(), pf::ldsw(p.strips) as i32,
              p.strips as i32, out.device_ptr(), n as i32, pf::BAND);
         unsafe {
-            e.stream
-                .launch(&f, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(p.strips))),
-                        &mut args![amap, bmap, sp, lds, mm, kk, wt, ldw, ss, op, ldo, band])
-                .unwrap()
+            // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
+            dgx_gpu::launch_plus!(e.stream, &f, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(p.strips))), dgx_shapes::IS_QWEN4, 0u64;
+                amap, bmap, sp, lds, mm, kk, wt, ldw, ss, op, ldo, band)
+            .unwrap()
         };
         e.stream.synchronize().unwrap();
         let got = out.to_vec().unwrap();
@@ -314,7 +314,7 @@ fn gemm_bf16_case(tag: &str, tensors: &[String], seed: u32) {
             let (wp, sp2, st, xp, ldx, mm2, op2, ldo2) =
                 (p.w.device_ptr(), p.s.device_ptr(), p.strips as i32, xsd.device_ptr(), k as i32, c.len() as i32, od.device_ptr(), n as i32);
             let cfg = LaunchConfig { grid: (dense::GRID, 1, 1), block: (dense::IN_THREADS, 1, 1), shared_mem_bytes: 0, pdl: false };
-            unsafe { e.stream.launch(&fdec, &cfg, &mut args![wp, sp2, st, xp, ldx, mm2, op2, ldo2]).unwrap() };
+            unsafe { dgx_gpu::launch_plus!(e.stream, &fdec, &cfg, dgx_shapes::IS_QWEN4, 0u64; wp, sp2, st, xp, ldx, mm2, op2, ldo2).unwrap() };
             e.stream.synchronize().unwrap();
             let dec = od.to_vec().unwrap();
             for (i, &r) in c.iter().enumerate() {
@@ -378,10 +378,9 @@ fn pf_proj_out_matches_reference_and_decode() {
             (sx.device_ptr(), pf::ldsx(m) as i32, m as i32, k as i32, p.swt.device_ptr(), pf::ldsw(p.strips) as i32,
              p.strips as i32, res.device_ptr(), W as i32, injd.device_ptr(), 4i32, pf::BAND);
         unsafe {
-            e.stream
-                .launch(&f, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(p.strips))),
-                        &mut args![amap, bmap, sp, lds, mm, kk, wt, ldw, ss, rp, ldr, ip, ldi, band])
-                .unwrap()
+            dgx_gpu::launch_plus!(e.stream, &f, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(p.strips))), dgx_shapes::IS_QWEN4, 0u64;
+                amap, bmap, sp, lds, mm, kk, wt, ldw, ss, rp, ldr, ip, ldi, band)
+            .unwrap()
         };
         e.stream.synchronize().unwrap();
         let got = res.to_vec().unwrap();
@@ -412,8 +411,8 @@ fn pf_proj_out_matches_reference_and_decode() {
             let (wp, sp2, xp, ldx, mm2, rp2, ldr2, ip2, ldi2, pp, cp) =
                 (p.w.device_ptr(), p.s.device_ptr(), xsd.device_ptr(), k as i32, c.len() as i32, rsd.device_ptr(), W as i32,
                  isd.device_ptr(), 4i32, partial.device_ptr(), counters.device_ptr());
-            let cfg = LaunchConfig { grid: (dense::GRID, 1, 1), block: (dense::PROJ_OUT_THREADS, 1, 1), shared_mem_bytes: 0, pdl: false };
-            unsafe { e.stream.launch(&fdec, &cfg, &mut args![wp, sp2, xp, ldx, mm2, rp2, ldr2, ip2, ldi2, pp, cp]).unwrap() };
+            let cfg = LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), block: (dense::PROJ_OUT_THREADS, 1, 1), shared_mem_bytes: 0, pdl: false };
+            unsafe { dgx_gpu::launch_plus!(e.stream, &fdec, &cfg, dgx_shapes::IS_QWEN4, 0u64; wp, sp2, xp, ldx, mm2, rp2, ldr2, ip2, ldi2, pp, cp).unwrap() };
             e.stream.synchronize().unwrap();
             let dec = rsd.to_vec().unwrap();
             for (i, &r) in c.iter().enumerate() {
@@ -618,14 +617,14 @@ fn pf_shared_expert_matches_reference() {
             let amap = pf::act_map(q.device_ptr(), m, 2560).unwrap();
             let (sp, lds, mm, kk, wt, ldw, ss, hp, ldh, band) = (sx.device_ptr(), pf::ldsx(m) as i32, m as i32, 2560i32,
                 pgu.swt.device_ptr(), pf::ldsw(pgu.strips) as i32, pgu.strips as i32, h.device_ptr(), 640i32, pf::band_for(2560));
-            e.stream.launch(&fsw, &gemm_cfg(pf::swiglu_grid(m, pgu.strips)), &mut args![amap, gumap, sp, lds, mm, kk, wt, ldw, ss, hp, ldh, band]).unwrap();
+            dgx_gpu::launch_plus!(e.stream, &fsw, &gemm_cfg(pf::swiglu_grid(m, pgu.strips)), dgx_shapes::IS_QWEN4, 0u64; amap, gumap, sp, lds, mm, kk, wt, ldw, ss, hp, ldh, band).unwrap();
         }
         let (qh, sxh) = quantise(&e, &h, 640, m, 640);
         unsafe {
             let amap = pf::act_map(qh.device_ptr(), m, 640).unwrap();
             let (sp, lds, mm, kk, wt, ldw, ss, yp, ldy, band) = (sxh.device_ptr(), pf::ldsx(m) as i32, m as i32, 640i32,
                 pd.swt.device_ptr(), pf::ldsw(pd.strips) as i32, pd.strips as i32, y.device_ptr(), 2560i32, pf::band_for(640));
-            e.stream.launch(&fg, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(pd.strips))), &mut args![amap, dmap, sp, lds, mm, kk, wt, ldw, ss, yp, ldy, band]).unwrap();
+            dgx_gpu::launch_plus!(e.stream, &fg, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(pd.strips))), dgx_shapes::IS_QWEN4, 0u64; amap, dmap, sp, lds, mm, kk, wt, ldw, ss, yp, ldy, band).unwrap();
         }
         e.stream.synchronize().unwrap();
         let (gh, gy) = (h.to_vec().unwrap(), y.to_vec().unwrap());

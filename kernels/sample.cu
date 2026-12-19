@@ -209,6 +209,29 @@ sample_prep(const SampleSeq* __restrict__ seqs, const uint32_t* __restrict__ row
         cid_s[j] = ok ? id : -1;
         cl_s[j] = cand_logit[(size_t)row * nc + j] / temp;
     }
+    // Non-finite containment: a NaN or +Inf logit among the row's candidates means the row's hidden state is
+    // not finite (a NaN anywhere in it reaches every logit through lm_head, and lm_head's top-k ranks every NaN, of
+    // either sign, above +Inf, so it is among the candidates). -Inf is a legitimate padding value for some candidates,
+    // but a row whose candidates are all -Inf (or NaN) has no finite logit at all and is flagged too: a server run
+    // saw a NaN-poisoned Qwen4 lane emit token 0 on every step with no NaN among its candidates. The row
+    // reports STATUS_NONFINITE: sample_accept emits nothing for the sequence and puts the status in its ring entry,
+    // where the host fails that request alone. argmax 0 keeps the draft pick (mtp_draft_pick reads argmax, not status)
+    // on a valid token id.
+    const float cv = j < nc ? cand_logit[(size_t)row * nc + j] : -INFINITY;
+    const bool nonfinite = j < nc && (isnan(cv) || cv == INFINITY);
+    const bool any_nonfinite = __syncthreads_or(nonfinite);
+    const bool any_live = __syncthreads_or(cv > -INFINITY);  // false for NaN
+    if (any_nonfinite || (nc > 0 && !any_live)) {
+        if (threadIdx.x == 0) {
+            d.mode = MODE_GREEDY;
+            d.status = STATUS_NONFINITE;
+            d.argmax = 0;
+            d.n = 0;
+            d.temp = temp;
+        }
+        pdl_launch_dependents();
+        return;
+    }
     const int n_allowed = __syncthreads_count(ok);
     if (ok) {
         const float l = cl_s[j];
@@ -299,9 +322,27 @@ sample_prep(const SampleSeq* __restrict__ seqs, const uint32_t* __restrict__ row
     // Full path. l(x) = logit / T over allowed tokens; disallowed are absent.
     const float* lg = full_logits + (size_t)row * vocab;
     Best b{-INFINITY, -1};
+    bool nf = false, live = false;
     for_each_logit<NT>(lg, vocab, [&](int x, float logit) {
+        nf |= isnan(logit) || logit == INFINITY;
+        live |= logit > -INFINITY;
         if (allowed(mask, words, row, x)) b = better(b, Best{logit / temp, x});
     });
+    // Non-finite containment on the full path too (no candidates given): as above, including a row with no logit
+    // above -Inf.
+    const bool any_nf = __syncthreads_or(nf);
+    const bool any_live_full = __syncthreads_or(live);
+    if (any_nf || !any_live_full) {
+        if (threadIdx.x == 0) {
+            d.mode = MODE_GREEDY;
+            d.status = STATUS_NONFINITE;
+            d.argmax = 0;
+            d.n = 0;
+            d.temp = temp;
+        }
+        pdl_launch_dependents();
+        return;
+    }
     b = block_best<NT>(b, sm_best);
     if (b.id < 0 || greedy) {
         if (threadIdx.x == 0) {
@@ -487,7 +528,9 @@ sample_accept(const SampleSeq* __restrict__ seqs, const SampleRow* __restrict__ 
     if (threadIdx.x != 0) return;
 
     n_emitted[s] = n_out;
-    last_token[s] = n_out > 0 ? tokens_s[n_out - 1] : -1;
+    // A non-finite row leaves last_token as it was (a valid id): the round's draft step embeds it before the host
+    // stops the lane, and -1 would index outside the embedding table.
+    if (status != STATUS_NONFINITE) last_token[s] = n_out > 0 ? tokens_s[n_out - 1] : -1;
     const uint32_t tag = *(volatile const uint32_t*)tag_ptr;
     SampleOut* o = ring + (size_t)(tag % ring_depth) * gridDim.x + s;
     for (int j = 0; j < n_out; ++j) o->tokens[j] = tokens_s[j];

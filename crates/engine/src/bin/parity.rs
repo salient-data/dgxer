@@ -7,7 +7,7 @@
 //! and the logits' top-1.
 //!
 //! ```text
-//! parity [--dgxw FILE] [--prompts N] [--rows R] [--kv16] [--ix8] [--out FILE.json]
+//! parity [--dgxw FILE] [--ckpt SNAP] [--ref DIR] [--prompts N] [--rows R] [--kv16] [--ix8] [--per-layer] [--out FILE.json]
 //! ```
 //! Needs the whole model (about 80 GB): run under the GPU lock.
 
@@ -95,8 +95,13 @@ fn main() -> Result<()> {
         ..Options::default()
     };
     eprintln!("{opts:?}");
-    let mut eng = load::engine_from_dgxw(&dgxw, opts)?;
-    let refdir = PathBuf::from("results/ref-activations");
+    // --ckpt SNAP: the checkpoint snapshot (default: the Qwen3.8 default directory); --ref DIR: the reference
+    // activations (default results/ref-activations, the Qwen3.8 reference taps); both can be pointed at Qwen4.
+    let mut eng = match args.iter().position(|a| a == "--ckpt").and_then(|i| args.get(i + 1)) {
+        Some(c) => load::engine_from_dgxw_in(&PathBuf::from(c), &dgxw, opts)?,
+        None => load::engine_from_dgxw(&dgxw, opts)?,
+    };
+    let refdir: PathBuf = arg(&args, "--ref", PathBuf::from("results/ref-activations"));
     let index = Index::open(&refdir)?;
     // Per tensor kind ("attn_hc.state", ...): stats over all layers and prompts; per (kind, layer) min.
     let mut kinds: BTreeMap<String, Stat> = BTreeMap::new();
@@ -262,6 +267,8 @@ fn main() -> Result<()> {
         let j = serde_json::json!({
             "kinds_without_position0": kinds_p1.iter().map(|(k, s)| (k.clone(), serde_json::json!({"min": s.min, "mean": s.sum / s.n as f64, "rows": s.n, "below_0999": s.below}))).collect::<BTreeMap<_, _>>(),
             "per_layer": inject,
+            // Per tensor (layers.L.kind), in first-tap order: the per-layer attribution.
+            "by_name": by_name.iter().map(|(n, s)| serde_json::json!({"name": n, "min": s.min, "mean": s.sum / s.n as f64, "rows": s.n})).collect::<Vec<_>>(),
             "kinds": kinds.iter().map(|(k, s)| (k.clone(), serde_json::json!({"min": s.min, "mean": s.sum / s.n as f64, "rows": s.n, "below_0999": s.below}))).collect::<BTreeMap<_, _>>(),
             "below_0999": worst.len(),
             "gated": GATED,

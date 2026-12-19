@@ -32,11 +32,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
+#include "shapes.cuh"
 
 namespace mtp {
 
-constexpr int H = 2560;
-constexpr int HC = 4;
+constexpr int H = dgx_shape::HIDDEN;
+constexpr int HC = dgx_shape::HC;
 constexpr int DRAFT_BASE = 65536;   // draft rows [0, 65536) are token ids [0, 65536)
 constexpr int SPECIAL0 = 248044;    // first added token
 constexpr int N_SPECIAL = 33;       // 248044 .. 248076
@@ -139,8 +140,8 @@ namespace mtp {
 // MOE_SH_GU_U4 + MOE_SH_DN_U4 uint4 of T8 at dst. Each T8 word takes the
 // checkpoint's FP8 bytes as they are and each block scale its BF16 value as
 // FP32 (exact). Work items i in [0, EXPERT_T8_U4), grid-strided by the caller.
-constexpr int EI = 640;
-constexpr int GU_TILES = 40 * (H / 64), DN_TILES = 80 * (EI / 64);
+constexpr int EI = dgx_shape::INTER;
+constexpr int GU_TILES = (EI / 16) * (H / 64), DN_TILES = (H / 32) * (EI / 64);  // slices x K tiles
 constexpr size_t EXPERT_T8_U4 = (size_t)(GU_TILES + DN_TILES) * MOE_T8_U4;
 
 __device__ __forceinline__ uint4 pack_expert_u4(size_t r, const uint8_t* gate, const uint8_t* up, const uint8_t* down,
@@ -209,7 +210,7 @@ extern "C" __global__ void mtp_pack_experts(uint4* __restrict__ dst, const uint8
         const int e = (int)(i / EXPERT_T8_U4);
         const uint8_t* base = src + (size_t)e * stride;
         const uint16_t* sc = reinterpret_cast<const uint16_t*>(base + 2 * W_GU + W_DN);
-        dst[i] = pack_expert_u4(i % EXPERT_T8_U4, base, base + W_GU, base + 2 * W_GU, sc, sc + 5 * 20, sc + 2 * 5 * 20);
+        dst[i] = pack_expert_u4(i % EXPERT_T8_U4, base, base + W_GU, base + 2 * W_GU, sc, sc + (EI / 128) * (H / 128), sc + 2 * (EI / 128) * (H / 128));
     }
 }
 

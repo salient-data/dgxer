@@ -16,7 +16,9 @@ struct Batch {
 struct Row {
     row: u64,
     raw: [u8; ROW_BYTES],
-    bf16: [u16; ROW_BYTES],
+    /// The dequantised row: PLE_HEAD values (160 at Qwen3.8, 128 at Qwen4). ROW_BYTES is the stored
+    /// size (160 FP8 bytes, 256 BF16 bytes), so the two differ at Qwen4.
+    bf16: [u16; dgx_shapes::PLE_HEAD],
 }
 
 struct Fixture {
@@ -52,7 +54,7 @@ impl Reader<'_> {
 /// as crates/TEST-FIXTURES.md describes. A missing fixture skips the test, unless
 /// `DGX_REQUIRE_FIXTURES=1`, which makes it fail.
 fn local_fixture(name: &str) -> Option<Vec<u8>> {
-    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/tests/data/{}{name}", env!("CARGO_MANIFEST_DIR"), dgx_shapes::FIXTURE_SUBDIR);
     match std::fs::read(&path) {
         Ok(b) => Some(b),
         Err(e) if std::env::var_os("DGX_REQUIRE_FIXTURES").is_none() => {
@@ -99,7 +101,7 @@ fn fixture() -> Option<Fixture> {
 }
 
 #[test]
-fn row_ids_equal_vllm_reference() {
+fn row_ids_equal_reference() {
     let Some(f) = fixture() else { return };
     let eos = f.hasher.eos;
     let (mut positions, mut starts, mut after_eos, mut eos_two_back) = (0, 0, 0, 0);
@@ -161,7 +163,13 @@ fn checkpoint_hash_buffers_equal_fixture() {
     let Some((idx, t)) = table() else { return };
     let Some(f) = fixture() else { return };
     assert_eq!(NgramHasher::from_checkpoint(&idx, f.hasher.eos as u32).unwrap(), f.hasher);
-    assert_eq!(t.format, RowFormat::Fp8 { scale_bf16: f.scale_bf16 });
+    // The row format follows the checkpoint's dtype, not the build: nvidia/Qwen4-35B-NVFP4 stores FP8 rows and
+    // RedHatAI's Qwen4 checkpoint BF16 rows, both under DGX_MODEL=qwen4. rows_ref.rs checks the format, scale and
+    // rows of the shipped checkpoints against an independent reference; this fixture's scale applies to its own
+    // FP8 checkpoint only.
+    if let RowFormat::Fp8 { scale_bf16 } = t.format {
+        assert_eq!(scale_bf16, f.scale_bf16);
+    }
     assert!(f.hasher.num_rows() as u64 <= t.num_rows());
 }
 

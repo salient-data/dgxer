@@ -41,12 +41,13 @@
 
 #include "common.cuh"
 #include "stream.cuh"
+#include "shapes.cuh"
 
 namespace qsa_pf {
 using stream::ld_act_u32;
 using stream::ld_act_u4;
 
-constexpr int NQ = 24, NKV = 2, HD = 256, GROUP = NQ / NKV;
+constexpr int NQ = dgx_shape::NQ, NKV = dgx_shape::NKV, HD = dgx_shape::HEAD_DIM, GROUP = dgx_shape::GROUP;
 constexpr int IH = 4, ID = 128, CR = 4, PAGE = 64, CK_PER_PAGE = PAGE / CR;
 constexpr int TOPK = 512;
 
@@ -194,12 +195,19 @@ __device__ __forceinline__ int cta_exclusive_scan(int v, int* s_warp) {
 
 // ---------------------------------------------------------------- attention
 
+// Tuning (shapes.def T_QSA_PF_ROWS_KV8, T_QSA_PF_ROWS_KV16; the same for both models): ROWS is the query rows one
+// CTA handles. Constraints, asserted after the kernel: ROWS <= 8 (one selection warp per row, and the s_bm[8]
+// per-row bitmaps), ROWS * GROUP a multiple of 16, and ROWS * GROUP / 16 (CWARPS, the computing warps) at most 8.
+// CWARPS = ROWS * GROUP / 16: KV8 (ROWS 8) Qwen3.8 8 * 12 / 16 = 6, Qwen4 8 * 8 / 16 = 4;
+// KV16 (ROWS 4) Qwen3.8 4 * 12 / 16 = 3, Qwen4 4 * 8 / 16 = 2. Qwen4 leaves 4 and 6 of the 8 warps idle in the
+// attention (a larger ROWS would use them, but ROWS is capped at 8 by s_bm; unmeasured). The shared-memory size
+// (Q_BYTES) follows ROWS * GROUP.
 template <typename KV> struct AttCfg;
 template <> struct AttCfg<__nv_fp8_e4m3> {
-    static constexpr int ROWS = 8, ESZ = 1;
+    static constexpr int ROWS = dgx_shape::T_QSA_PF_ROWS_KV8, ESZ = 1;
 };
 template <> struct AttCfg<__nv_bfloat16> {
-    static constexpr int ROWS = 4, ESZ = 2;
+    static constexpr int ROWS = dgx_shape::T_QSA_PF_ROWS_KV16, ESZ = 2;
 };
 
 constexpr int LDQ = HD + 8;  // f16 row stride of the query tile
@@ -379,7 +387,8 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
         *reinterpret_cast<uint4*>(Qs + (rr * GROUP + hh) * LDQ + c) = o;
     }
     const int n_rows = min(ROWS, T - R0);
-    const int n_blk = (pos0 + R0 + n_rows - 1) / CR + 1;  // blocks up to the last row's (open) block
+    const int pmax = pos0 + R0 + n_rows - 1;               // the CTA's last query position
+    const int n_blk = pmax / CR + 1;                       // blocks up to the last row's (open) block
     const float sl2 = k_scale * rsqrtf((float)HD) * 1.4426950408889634f;  // logits in log2 units
     float o[32][4];
 #pragma unroll
@@ -459,7 +468,13 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
                 for (int k = 0; k < PER; ++k) {
                     const int e = tid + k * 256;
                     kv4[k] = ld_act_u4(token_src(e / PIECES) + (e % PIECES) * 16);
-                    vv4[k] = ld_act_u4(token_src(e % PAGE) + HD * L::ESZ + (e / PAGE) * 16);
+                    // V of a token past the CTA's last query position (the open block's unwritten slots, and the
+                    // padding past the union) is zero, not loaded: its P is 0, but P x V is an mma, and 0 x a stale
+                    // NaN/Inf in a reused page is NaN (#736). K needs no guard: its score is
+                    // selected to -INF.
+                    const int vt = e % PAGE, vj = g0 + vt / CR;
+                    const bool vok = vj < nu && s_list[vj] * CR + vt % CR <= pmax;
+                    vv4[k] = vok ? ld_act_u4(token_src(vt) + HD * L::ESZ + (e / PAGE) * 16) : make_uint4(0, 0, 0, 0);
                 }
 #pragma unroll
                 for (int k = 0; k < PER; ++k) {
@@ -510,8 +525,21 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
 }
 
 static_assert(SC_SMEM == 52224, "QSA_PF_SCORE_SMEM in crates/kernels/src/lib.rs");
-static_assert(AttLayout<__nv_fp8_e4m3>::SMEM == 92672, "QSA_PF_ATTEND_KV8_SMEM in crates/kernels/src/lib.rs");
-static_assert(AttLayout<__nv_bfloat16>::SMEM == 100096, "QSA_PF_ATTEND_KV16_SMEM in crates/kernels/src/lib.rs");
+// The attend sizes depend on the model only through Q_BYTES = ROWS * GROUP * LDQ * 2 (LDQ = HD + 8 = 264):
+//   SMEM = Q_BYTES + K_BYTES + V_BYTES + 4096, K_BYTES = PAGE * LDK, V_BYTES = HD * LDV.
+//   KV8  (ROWS 8, ESZ 1): LDK = 256 + 16 = 272, K = 64 * 272 = 17408; LDV = 64 + 16 = 80, V = 256 * 80 = 20480.
+//     Qwen3.8: Q = 8 * 12 * 264 * 2 = 50688; 50688 + 17408 + 20480 + 4096 = 92672.
+//     Qwen4:   Q = 8 * 8 * 264 * 2 = 33792;  33792 + 17408 + 20480 + 4096 = 75776.
+//   KV16 (ROWS 4, ESZ 2): LDK = 512 + 16 = 528, K = 64 * 528 = 33792; LDV = 128 + 16 = 144, V = 256 * 144 = 36864.
+//     Qwen3.8: Q = 4 * 12 * 264 * 2 = 25344; 25344 + 33792 + 36864 + 4096 = 100096.
+//     Qwen4:   Q = 4 * 8 * 264 * 2 = 16896;  16896 + 33792 + 36864 + 4096 = 91648.
+static_assert(AttLayout<__nv_fp8_e4m3>::SMEM == (DGX_MODEL == DGX_MODEL_QWEN38 ? 92672 : 75776), "QSA_PF_ATTEND_KV8_SMEM in crates/kernels/src/lib.rs");
+static_assert(AttLayout<__nv_bfloat16>::SMEM == (DGX_MODEL == DGX_MODEL_QWEN38 ? 100096 : 91648), "QSA_PF_ATTEND_KV16_SMEM in crates/kernels/src/lib.rs");
+// CWARPS (computing warps) = ROWS * GROUP / 16: 6 and 3 for Qwen3.8, 4 and 2 for Qwen4; ROWS <= 8 (selection warps, s_bm[8]).
+static_assert(AttCfg<__nv_fp8_e4m3>::ROWS <= 8 && AttCfg<__nv_fp8_e4m3>::ROWS * GROUP % 16 == 0 && AttCfg<__nv_fp8_e4m3>::ROWS * GROUP / 16 <= 8,
+              "qsa_pf_attend (fp8 KV): ROWS * GROUP must be a multiple of 16 with at most 8 computing warps");
+static_assert(AttCfg<__nv_bfloat16>::ROWS <= 8 && AttCfg<__nv_bfloat16>::ROWS * GROUP % 16 == 0 && AttCfg<__nv_bfloat16>::ROWS * GROUP / 16 <= 8,
+              "qsa_pf_attend (bf16 KV): ROWS * GROUP must be a multiple of 16 with at most 8 computing warps");
 
 }  // namespace qsa_pf
 
@@ -607,13 +635,16 @@ __device__ void topk_radix_row(const float* sr, int vis, uint32_t* mr, int mask_
 
 constexpr int SB_TILE = 2 * 4 * PF_TK_THREADS;   // blocks per iteration: two 16-byte loads a thread
 constexpr int SB_CAP = 2816;                     // candidate slots (u64)
-constexpr int SB_WORDS = 2048;                   // shared mask words: 65,536 blocks, 262,144 tokens
+static_assert(dgx_shape::MAX_CTX / CR <= 65536, "selected blocks are u16 ids");
+constexpr int SB_WORDS = dgx_shape::MAX_CTX / CR / 32;  // shared mask words: 65,536 blocks, MAX_CTX (262,144) tokens
 constexpr int SB_PER = (SB_CAP + PF_TK_THREADS - 1) / PF_TK_THREADS;
 static_assert(SB_CAP >= TOPK + SB_TILE, "a compacted buffer must take one more tile");
 // Shared layout: buf u64[SB_CAP] | smask u32[SB_WORDS] | hist i32[260] (257 used) | s_warp i32[8] |
 // s_cut u64[6]: [0] cut value, [1] and, [2] or, [3] cut mask, [4..5] pick (3 ints); s_n in the last int.
 constexpr int SB_SMEM = SB_CAP * 8 + SB_WORDS * 4 + 260 * 4 + 8 * 4 + 64;  // 31,856 bytes
-static_assert(SB_SMEM == 31856, "QSA_PF_TOPK_SB_SMEM in crates/kernels/src/lib.rs");
+// SB_SMEM scales with SB_WORDS (MAX_CTX), not with the model: 22528 + SB_WORDS * 4 + 1040 + 32 + 64 = 23664 + 4 * SB_WORDS,
+// and SB_WORDS = 262144 / 4 / 32 = 2048 for both models (8192 bytes), so 31,856. It differs only if MAX_CTX changes.
+static_assert(dgx_shape::MAX_CTX != 262144 || SB_SMEM == 31856, "QSA_PF_TOPK_SB_SMEM in crates/kernels/src/lib.rs");
 // The radix fallback borrows the buffer for its 2,048-bin histogram.
 static_assert(SB_CAP * 8 >= PF_TK_BINS * 4, "fallback histogram fits in the buffer");
 

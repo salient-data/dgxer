@@ -333,35 +333,57 @@ fn webp_size(b: &[u8]) -> Result<(u32, u32), String> {
 
 // ── resize and tokens ────────────────────────────────────────────────────────
 
-/// Qwen2-VL's `smart_resize` (transformers `image_processing_qwen2_vl.py`):
-/// (height, width) rounded to the nearest multiple of `factor` (Python's
-/// round, ties to even); if that is above `max_pixels`, both sides are scaled
-/// down by sqrt(pixels / max_pixels) and floored to the factor (at least one
-/// factor); if below `min_pixels`, scaled up by sqrt(min_pixels / pixels) and
-/// ceiled. The floating-point operations follow the reference's order, so
-/// the results match it exactly.
-pub fn smart_resize(height: u32, width: u32, factor: u32, min_pixels: u64, max_pixels: u64) -> Result<(u32, u32), String> {
+/// Picks the resized `(height, width)` for an image before it reaches the vision tower.
+///
+/// Both sides become multiples of `factor`. The pixel count is kept between `min_pixels`
+/// and `max_pixels`, and the aspect ratio must not exceed `max_aspect_ratio()`. Each side is
+/// first rounded to the nearest multiple of `factor` (ties to even). If that area is too large,
+/// the sides shrink by a common scale and round down. If it is too small, they grow by a common
+/// scale and round up. All arithmetic is `f64`, in a fixed order, so the result matches the
+/// reference preprocessor exactly.
+///
+/// Returns an error string for a zero side or an aspect ratio above the limit.
+///
+/// The rule and its worked examples are in `crates/server/docs/vision-image-resize.md`.
+pub fn smart_resize(height: u32, width: u32, factor: u32, min_pixels: u64, max_pixels: u64)
+    -> Result<(u32, u32), String>
+{
     if height == 0 || width == 0 {
-        return Err(format!("the image has a zero side ({width}x{height})"));
+        return Err(format!("the image has a zero side ({}x{})", width, height));
     }
-    let (h, w, f) = (f64::from(height), f64::from(width), f64::from(factor));
+
+    let h = f64::from(height);
+    let w = f64::from(width);
+    let f = f64::from(factor);
+    let pmin = min_pixels as f64;
+    let pmax = max_pixels as f64;
+
+    let limit = max_aspect_ratio();
     let ratio = h.max(w) / h.min(w);
-    let max_aspect = max_aspect_ratio();
-    if ratio > max_aspect {
-        return Err(format!("the image's aspect ratio must be at most {max_aspect}:1, got {ratio:.1}:1 ({width}x{height})"));
+    if ratio > limit {
+        return Err(format!(
+            "the image's aspect ratio must be at most {}:1, got {:.1}:1 ({}x{})",
+            limit, ratio, width, height
+        ));
     }
-    let mut h_bar = (h / f).round_ties_even() * f;
-    let mut w_bar = (w / f).round_ties_even() * f;
-    if h_bar * w_bar > max_pixels as f64 {
-        let beta = ((h * w) / max_pixels as f64).sqrt();
-        h_bar = f.max((h / beta / f).floor() * f);
-        w_bar = f.max((w / beta / f).floor() * f);
-    } else if h_bar * w_bar < min_pixels as f64 {
-        let beta = (min_pixels as f64 / (h * w)).sqrt();
-        h_bar = (h * beta / f).ceil() * f;
-        w_bar = (w * beta / f).ceil() * f;
-    }
-    Ok((h_bar as u32, w_bar as u32))
+
+    let near_h = (h / f).round_ties_even() * f;
+    let near_w = (w / f).round_ties_even() * f;
+    let area = near_h * near_w;
+
+    let (out_h, out_w) = if area > pmax {
+        let k = ((h * w) / pmax).sqrt();
+        let shrink = |s: f64| f.max(((s / k) / f).floor() * f);
+        (shrink(h), shrink(w))
+    } else if area < pmin {
+        let k = (pmin / (h * w)).sqrt();
+        let grow = |s: f64| ((s * k) / f).ceil() * f;
+        (grow(h), grow(w))
+    } else {
+        (near_h, near_w)
+    };
+
+    Ok((out_h as u32, out_w as u32))
 }
 
 /// LLM tokens of a resized image: one per [`FACTOR`] x [`FACTOR`] pixels.
@@ -889,5 +911,51 @@ mod tests {
         let out = v.template.render(&msgs, None, &serde_json::Map::new()).unwrap();
         assert_eq!(out, format!("a {IMAGE_PLACEHOLDER} b {}", v.sentinel));
         assert!(VisionTemplate::from_source("{{ 'no images' }}").is_err());
+    }
+}
+
+/// The worked examples of `crates/server/docs/vision-image-resize.md`, one test per row.
+#[cfg(test)]
+mod resize_spec_tests {
+    use super::*;
+
+    const F: u32 = 32;
+    const PMIN: u64 = 65_536;
+    const PMAX: u64 = 4_194_304;
+
+    #[test]
+    fn square_1000_rounds_to_992() {
+        assert_eq!(smart_resize(1000, 1000, F, PMIN, PMAX), Ok((992, 992)));
+    }
+
+    #[test]
+    fn small_100_grows_to_256() {
+        assert_eq!(smart_resize(100, 100, F, PMIN, PMAX), Ok((256, 256)));
+    }
+
+    #[test]
+    fn small_48_by_80_ties_to_even_then_grows() {
+        assert_eq!(smart_resize(48, 80, F, PMIN, PMAX), Ok((224, 352)));
+    }
+
+    #[test]
+    fn large_4000_by_3000_shrinks() {
+        assert_eq!(smart_resize(4000, 3000, F, PMIN, PMAX), Ok((2336, 1760)));
+    }
+
+    #[test]
+    fn zero_side_is_an_error() {
+        assert_eq!(
+            smart_resize(0, 5, F, PMIN, PMAX),
+            Err("the image has a zero side (5x0)".to_string())
+        );
+    }
+
+    #[test]
+    fn aspect_ratio_over_limit_is_an_error() {
+        assert_eq!(
+            smart_resize(10, 2001, F, PMIN, PMAX),
+            Err("the image's aspect ratio must be at most 200:1, got 200.1:1 (2001x10)".to_string())
+        );
     }
 }

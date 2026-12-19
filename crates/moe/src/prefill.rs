@@ -14,11 +14,14 @@ use crate::{HIDDEN, INTER, MoeLayerRef, NUM_EXPERTS, ROUTER_OUT, Result, SHARED_
 /// Most rows one prefill pass takes.
 pub const MAX_PREFILL_ROWS: usize = 16384;
 const ROWS_PER_BLOCK: usize = 256;
-const NEXP: usize = 512;
+const NEXP: usize = NUM_EXPERTS;
 /// MoePfPlan in int32 words.
 const PLAN_WORDS: usize = 4 + 4 * NEXP + NEXP + 1;
-const LOGIT_STRIDE: usize = 520;
-/// moe_pf_router column tiles: 192 router outputs each, 513 outputs.
+/// A logits row (MOE_LOGIT_STRIDE in moe.cu; 520 for Qwen3.8).
+const LOGIT_STRIDE: usize = crate::LOGIT_STRIDE;
+/// moe_pf_router column tiles: 192 router outputs each (MOE_PF_RT_N), NUM_EXPERTS + 1 outputs.
+// 192 is fixed by the warp layout (4 warps x 48 outputs); the kernel predicates every output on
+// `n < MOE_NLOGIT`. Qwen3.8: ceil(513 / 192) = 3 tiles. Qwen4: ceil(257 / 192) = 2 tiles (384 >= 257).
 const ROUTER_TILES: u32 = (NUM_EXPERTS as u32 + 1).div_ceil(192);
 /// moe_pf_router dynamic shared memory: 4 stages x (128 + 192) rows x 64 bytes.
 const ROUTER_SMEM: u32 = 4 * (128 + 192) * 64;
@@ -47,6 +50,9 @@ pub struct PrefillKernels {
     dn16t: Function,
     gu: Function,
     dn: Function,
+    /// Option B: gu / dn with one down scale per expert (MoeLayerRef::input_scale_dn_e).
+    gu_e: Function,
+    dn_e: Function,
     finalize: Function,
     router: Function,
     topk: Function,
@@ -64,6 +70,10 @@ impl PrefillKernels {
         let dn = f(c"moe_pf_dn")?;
         gu.set_max_dynamic_shared_mem(GEMM_SMEM)?;
         dn.set_max_dynamic_shared_mem(GEMM_SMEM)?;
+        let gu_e = f(c"moe_pf_gu_e")?;
+        let dn_e = f(c"moe_pf_dn_e")?;
+        gu_e.set_max_dynamic_shared_mem(GEMM_SMEM)?;
+        dn_e.set_max_dynamic_shared_mem(GEMM_SMEM)?;
         let router = f(c"moe_pf_router")?;
         router.set_max_dynamic_shared_mem(ROUTER_SMEM)?;
         let gu16t = f(c"moe_pf16t_gu")?;
@@ -87,6 +97,8 @@ impl PrefillKernels {
             dn16t,
             gu,
             dn,
+            gu_e,
+            dn_e,
             finalize: f(c"moe_pf_finalize")?,
             router,
             topk: f(c"moe_pf_topk")?,
@@ -106,6 +118,9 @@ pub struct Fp8LayerRef {
     pub router: CUdeviceptr,
     /// 512 experts, T8 (`mtp.L0.moe.experts`).
     pub experts: CUdeviceptr,
+    /// Per-channel FP8 row scales, [`crate::T8_RS_FLOATS`] f32 per expert (`mtp.L0.moe.experts_rowscales`, Qwen4
+    /// builds), or 0 for none. Must be 0 in Qwen3.8 builds.
+    pub rowscales: CUdeviceptr,
 }
 
 /// The MTP layer's router and the routed experts `experts` (checkpoint ids),
@@ -125,7 +140,8 @@ pub fn mtp_experts_from_checkpoint(
     router.copy_from_host(&rw)?;
     let pack = module.function(c"mtp_pack_expert")?;
     let packed = DeviceBuffer::<u8>::alloc(ctx, experts.len().max(1) * SHARED_BYTES)?;
-    let (w_gu, w_dn, s_gu, s_dn) = (INTER * HIDDEN, HIDDEN * INTER, 5 * 20 * 2, 20 * 5 * 2);
+    // Block scales: INTER / 128 x HIDDEN / 128 (and its transpose for down), 2 bytes each (200 for Qwen3.8).
+    let (w_gu, w_dn, s_gu, s_dn) = (INTER * HIDDEN, HIDDEN * INTER, GROUPS_H * GROUPS_X * 2, GROUPS_X * GROUPS_H * 2);
     let mut stage: Vec<DeviceBuffer<u8>> =
         [w_gu, w_gu, w_dn, s_gu, s_gu, s_dn].iter().map(|&n| DeviceBuffer::<u8>::alloc(ctx, n)).collect::<std::result::Result<_, _>>()?;
     for (slot, &e) in experts.iter().enumerate() {
@@ -179,7 +195,7 @@ pub struct Prefill {
     pub residual: bool,
     xq2: DeviceBuffer<u8>,
     xs2: DeviceBuffer<u8>,
-    /// W4A16 routed experts (DGX_MOE_W4A16 set): BF16 activations against the
+    /// W4A16 routed experts ([`w4a16_setting`]): BF16 activations against the
     /// NVFP4 weights, the decode path's arithmetic, in the tiled GEMMs
     /// moe_pf16t_gu / moe_pf16t_dn.
     pub w4a16: bool,
@@ -192,6 +208,75 @@ pub struct Prefill {
     pub w4a16_tiled_min: usize,
     /// moe_pf16_gu's SwiGLU output, [members][640] BF16.
     h16: DeviceBuffer<u16>,
+}
+
+/// The W4A16 MoE prefill default when `DGX_MOE_W4A16` is unset or empty: on for
+/// Qwen4 builds (operator decision 2026-12-14: time to first token and
+/// output quality), off for Qwen3.8 (unchanged).
+pub const W4A16_DEFAULT: bool = dgx_shapes::IS_QWEN4;
+
+/// The W4A16 MoE prefill setting (`moe_w4a16`, `DGX_MOE_W4A16`), as (on, warp
+/// kernels): unset or "" is the model's default ([`W4A16_DEFAULT`]); 0, off,
+/// false or no is off (W4A4 activations, with option B's per-expert down scales
+/// where the pack has them); 1, on, true or yes is on; warp is on with the warp
+/// kernels. Any other value is an error ([`w4a16_from`]), never silently on.
+pub fn w4a16_setting() -> Result<(bool, bool)> {
+    w4a16_from(std::env::var("DGX_MOE_W4A16").ok().as_deref(), W4A16_DEFAULT).map_err(crate::Error::Setting)
+}
+
+/// The load-time log line naming the routed-expert prefill arithmetic, for Qwen4 builds; None for Qwen3.8
+/// (whose log is unchanged). An invalid `DGX_MOE_W4A16` is an error on both.
+pub fn w4a16_line() -> Result<Option<String>> {
+    let (on, warp) = w4a16_setting()?;
+    if !dgx_shapes::IS_QWEN4 {
+        return Ok(None);
+    }
+    let v = std::env::var("DGX_MOE_W4A16").ok().filter(|v| !v.is_empty());
+    let mode = if !on { "W4A4" } else if warp { "W4A16 (warp kernels)" } else { "W4A16" };
+    let src = v.map_or_else(|| "DGX_MOE_W4A16 unset: the Qwen4 default".to_string(), |v| format!("DGX_MOE_W4A16={v}"));
+    Ok(Some(format!("prefill MoE: routed experts {mode} ({src})")))
+}
+
+/// [`w4a16_setting`] for the value `v` (None: unset) and the model default `default`. The accepted values are
+/// exactly: unset or "" (the default), 0/off/false/no, 1/on/true/yes, warp; anything else is an Err naming the
+/// variable and the value.
+pub fn w4a16_from(v: Option<&str>, default: bool) -> std::result::Result<(bool, bool), String> {
+    match v.filter(|v| !v.is_empty()) {
+        None => Ok((default, false)),
+        Some("0" | "off" | "false" | "no") => Ok((false, false)),
+        Some("1" | "on" | "true" | "yes") => Ok((true, false)),
+        Some("warp") => Ok((true, true)),
+        Some(v) => Err(format!(
+            "DGX_MOE_W4A16={v:?} is not a valid value: expected unset or \"\" (the model default), 0/off/false/no \
+             (W4A4), 1/on/true/yes (W4A16) or warp"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod w4a16_tests {
+    use super::w4a16_from;
+
+    /// Unset or "" follows the model default; 0/off/false/no off; 1/on/true/yes on; warp on with warp kernels;
+    /// anything else (a typo, another case, padding, another number) is refused.
+    #[test]
+    fn w4a16_setting_values() {
+        for d in [false, true] {
+            assert_eq!(w4a16_from(None, d), Ok((d, false)));
+            assert_eq!(w4a16_from(Some(""), d), Ok((d, false)));
+            for v in ["0", "off", "false", "no"] {
+                assert_eq!(w4a16_from(Some(v), d), Ok((false, false)), "{v}");
+            }
+            for v in ["1", "on", "true", "yes"] {
+                assert_eq!(w4a16_from(Some(v), d), Ok((true, false)), "{v}");
+            }
+            assert_eq!(w4a16_from(Some("warp"), d), Ok((true, true)));
+            for v in ["2", "OFF", "On", " 1", "1 ", "w4a16", "maybe"] {
+                let e = w4a16_from(Some(v), d).unwrap_err();
+                assert!(e.contains("DGX_MOE_W4A16") && e.contains(&format!("{v:?}")), "{v}: {e}");
+            }
+        }
+    }
 }
 
 impl Prefill {
@@ -212,6 +297,7 @@ impl Prefill {
         // Activation bytes per row: NVFP4 codes + E4M3 scales, or FP8 + float2 {scale, 1/scale} per 128.
         let (xq_b, xs_b, hq_b, hs_b) =
             if fp8 { (HIDDEN, GROUPS_X * 8, INTER, GROUPS_H * 8) } else { (HIDDEN / 2, HIDDEN / 16, INTER / 2, INTER / 16) };
+        let (w4a16, w4a16_warp) = w4a16_setting()?;
         Ok(Self {
             max_rows,
             fp8,
@@ -236,8 +322,8 @@ impl Prefill {
             residual: !fp8 && std::env::var_os("DGX_MOE_RESIDUAL").is_some(),
             xq2: DeviceBuffer::alloc(ctx, if fp8 { 1 } else { max_rows * xq_b })?,
             xs2: DeviceBuffer::alloc(ctx, if fp8 { 1 } else { max_rows * xs_b })?,
-            w4a16: !fp8 && std::env::var_os("DGX_MOE_W4A16").is_some(),
-            w4a16_warp: std::env::var_os("DGX_MOE_W4A16").is_some_and(|v| v == "warp"),
+            w4a16: !fp8 && w4a16,
+            w4a16_warp,
             w4a16_tiled_min: std::env::var("DGX_MOE_W4A16_TILED_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(W4A16_TILED_MIN),
             h16: DeviceBuffer::alloc(ctx, if fp8 { 1 } else { members * INTER })?,
         })
@@ -428,10 +514,12 @@ impl Prefill {
         let (xq, xs, hq, hs, y, we) = (self.xq.device_ptr(), self.xs.device_ptr(), self.hq.device_ptr(), self.hs.device_ptr(), self.y.device_ptr(), layer.experts);
         let gemm = LaunchConfig { shared_mem_bytes: GEMM8_SMEM, ..LaunchConfig::linear(k.gemm_blocks, 512) }.with_pdl(true);
         let wide = LaunchConfig::linear(((rows * HIDDEN / 8).div_ceil(256) as u32).min(48 * 16), 256).with_pdl(true);
+        let (q4, rs) = (dgx_shapes::IS_QWEN4, layer.rowscales);
+        assert!(q4 || rs == 0, "row scales need a Qwen4 build");
         unsafe {
             self.plan(stream, k, ids, rows, true)?;
-            stream.launch(&k.gu8, &gemm, &mut args![xq, xs, pp, mr, we, hq, hs])?;
-            stream.launch(&k.dn8, &gemm, &mut args![hq, hs, pp, we, y])?;
+            dgx_gpu::launch_plus!(stream, &k.gu8, &gemm, q4, rs; xq, xs, pp, mr, we, hq, hs)?;
+            dgx_gpu::launch_plus!(stream, &k.dn8, &gemm, q4, rs; hq, hs, pp, we, y)?;
             stream.launch(&k.finalize, &wide, &mut args![y, po, w, rows_i, sy, ld_sy, swp, out, ld_o])?;
         }
         Ok(())
@@ -453,12 +541,41 @@ impl Prefill {
         let gemm = LaunchConfig { shared_mem_bytes: GEMM8_SMEM, ..LaunchConfig::linear(k.gemm_blocks, 512) }.with_pdl(true);
         let wide = LaunchConfig::linear(((rows * HIDDEN / 8).div_ceil(256) as u32).min(48 * 16), 256).with_pdl(true);
         let quant = LaunchConfig::linear((rows * GROUPS_X).div_ceil(8) as u32, 256).with_pdl(true);
+        let (q4, rs) = (dgx_shapes::IS_QWEN4, layer.rowscales);
+        assert!(q4 || rs == 0, "row scales need a Qwen4 build");
         unsafe {
             self.plan(stream, k, ids, rows, false)?;
             stream.launch(&k.quant_x8, &quant, &mut args![x, rows_i, xq, xs])?;
-            stream.launch(&k.gu8, &gemm, &mut args![xq, xs, pp, mr, we, hq, hs])?;
-            stream.launch(&k.dn8, &gemm, &mut args![hq, hs, pp, we, y])?;
+            dgx_gpu::launch_plus!(stream, &k.gu8, &gemm, q4, rs; xq, xs, pp, mr, we, hq, hs)?;
+            dgx_gpu::launch_plus!(stream, &k.dn8, &gemm, q4, rs; hq, hs, pp, we, y)?;
             stream.launch(&k.finalize, &wide, &mut args![y, po, w, rows_i, null, zero, swp, out, ld_o])?;
+        }
+        Ok(())
+    }
+
+    /// For tests (the G0 row-scale tests): the FP8 path's h codes ([members][INTER], T8 byte order), h scales
+    /// ([members][INTER / 128] float2 {scale, 1 / scale}), expert outputs y ([members][HIDDEN] BF16) and pos_of
+    /// ([rows][TOP_K]: the member index of each row's rank), as device pointers.
+    pub fn fp8_h_buffers(&self) -> (CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr) {
+        assert!(self.fp8);
+        (self.hq.device_ptr(), self.hs.device_ptr(), self.y.device_ptr(), self.pos_of.device_ptr())
+    }
+
+    /// For tests: the plan for the top-k lists `ids` ([rows][TOP_K] slots of `layer.experts`), then moe_pf8_dn
+    /// alone over the h codes and scales already in [`fp8_h_buffers`](Self::fp8_h_buffers), into y. Call it once
+    /// with the same `ids` first and read pos_of to know the member order, then write h and call it again.
+    ///
+    /// # Safety
+    /// `ids` must hold `rows` rows; h must hold every member's codes and scales for the second call.
+    pub unsafe fn plan_and_dn8(&self, stream: &Stream, k: &PrefillKernels, layer: &Fp8LayerRef, ids: CUdeviceptr, rows: usize) -> Result<()> {
+        assert!(rows >= 1 && rows <= self.max_rows && self.fp8);
+        let (pp, hq, hs, y, we) = (self.plan.device_ptr(), self.hq.device_ptr(), self.hs.device_ptr(), self.y.device_ptr(), layer.experts);
+        let gemm = LaunchConfig { shared_mem_bytes: GEMM8_SMEM, ..LaunchConfig::linear(k.gemm_blocks, 512) }.with_pdl(true);
+        let (q4, rs) = (dgx_shapes::IS_QWEN4, layer.rowscales);
+        assert!(q4 || rs == 0, "row scales need a Qwen4 build");
+        unsafe {
+            self.plan(stream, k, ids, rows, false)?;
+            dgx_gpu::launch_plus!(stream, &k.dn8, &gemm, q4, rs; hq, hs, pp, we, y)?;
         }
         Ok(())
     }
@@ -492,7 +609,9 @@ impl Prefill {
         let (mr, mk, po) = (self.member_row.device_ptr(), self.member_rank.device_ptr(), self.pos_of.device_ptr());
         unsafe {
             stream.launch(&k.count, &LaunchConfig::linear(nblk, 256).with_pdl(pdl), &mut args![ids, rows_i, bc])?;
-            stream.launch(&k.scan, &LaunchConfig::linear(1, 512).with_pdl(true), &mut args![bc, nblk_i, pp, bb])?;
+            // moe_pf_scan: one thread per expert, so NEXP threads (512 for Qwen3.8, 256 for Qwen4; its
+            // __launch_bounds__ is MOE_NEXP).
+            stream.launch(&k.scan, &LaunchConfig::linear(1, NEXP as u32).with_pdl(true), &mut args![bc, nblk_i, pp, bb])?;
             stream.launch(&k.place, &LaunchConfig::linear(nblk, 256).with_pdl(true), &mut args![ids, rows_i, bb, mr, mk, po])?;
         }
         Ok(())
@@ -539,8 +658,13 @@ impl Prefill {
                 }
             }
             let (xq2, xs2) = if self.residual { (self.xq2.device_ptr(), self.xs2.device_ptr()) } else { (0, 0) };
-            stream.launch(&k.gu, &gemm, &mut args![xq, xs, pp, mr, we, s2, in_gu, in_dn, hq, hs, ri, xq2, xs2])?;
-            stream.launch(&k.dn, &gemm, &mut args![hq, hs, pp, we, s2, in_dn, y])?;
+            if let Some(dn_e) = layer.input_scale_dn_e {
+                stream.launch(&k.gu_e, &gemm, &mut args![xq, xs, pp, mr, we, s2, in_gu, dn_e, hq, hs, ri, xq2, xs2])?;
+                stream.launch(&k.dn_e, &gemm, &mut args![hq, hs, pp, we, s2, dn_e, y])?;
+            } else {
+                stream.launch(&k.gu, &gemm, &mut args![xq, xs, pp, mr, we, s2, in_gu, in_dn, hq, hs, ri, xq2, xs2])?;
+                stream.launch(&k.dn, &gemm, &mut args![hq, hs, pp, we, s2, in_dn, y])?;
+            }
             if out != 0 {
                 stream.launch(&k.finalize, &wide(rows * HIDDEN / 8), &mut args![y, po, w, rows_i, sy, ld_sy, swp, out, ld_o])?;
             }

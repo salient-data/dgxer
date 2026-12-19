@@ -94,30 +94,42 @@
 #include <cuda_fp8.h>
 #include <stddef.h>
 
-#define MOE_HID 2560
-#define MOE_INTER 640
-#define MOE_NEXP 512
-#define MOE_TOPK 10
-#define MOE_RANKS 11
-#define MOE_NLOGIT 513
-#define MOE_LOGIT_STRIDE 520
+#include "shapes.cuh"
+
+// The shared expert is laid out and run like a routed one (same slices, same hbuf stride).
+static_assert(dgx_shape::SHARED_INTER == dgx_shape::INTER, "the shared expert shares MOE_INTER's slice counts");
+
+#define MOE_HID (dgx_shape::HIDDEN)
+#define MOE_INTER (dgx_shape::INTER)
+#define MOE_NEXP (dgx_shape::NEXP)
+#define MOE_TOPK (dgx_shape::TOPK)
+#define MOE_RANKS (dgx_shape::TOPK + 1)  // routed ranks, then the shared expert
+#define MOE_NLOGIT (dgx_shape::NEXP + 1)  // experts, then the shared-expert gate
+#define MOE_LOGIT_STRIDE ((MOE_NLOGIT + 7) / 8 * 8)  // a logits row, rounded up to 8 floats (520)
 // Rows per moe_experts / moe_experts_t8 launch. The *_w64 instances take
 // up to MOE_MAX_ROWS_WIDE rows (the host uses them only above MOE_MAX_ROWS).
 #define MOE_MAX_ROWS 32
 #define MOE_MAX_ROWS_WIDE 64
 #define MOE_ROUTE_MAX_ROWS 2048
-#define MOE_MAX_ITEMS 513
+#define MOE_MAX_ITEMS (MOE_NEXP + 1)  // the shared expert and every routed expert
 #define MOE_MAX_MEMBERS (MOE_ROUTE_MAX_ROWS * MOE_RANKS)
 #define MOE_SHARED MOE_NEXP
-#define MOE_A_UNITS 40
-#define MOE_B_UNITS 80
+#define MOE_A_UNITS (MOE_INTER / 16)  // gate-up slices: 16 intermediate values each (40)
+#define MOE_B_UNITS (MOE_HID / 32)    // down slices: 32 output rows each (80)
 #define MOE_T4_U4 144
 #define MOE_T8_U4 129
-#define MOE_EXP_GU_U4 (40 * 20 * MOE_T4_U4)
-#define MOE_EXP_DN_U4 (80 * 5 * MOE_T4_U4)
+// K tiles of a gate-up slice (input HID) and of a down slice (input INTER): 128 K per T4 tile, 64 per T8 tile.
+#define MOE_KT4_GU (MOE_HID / 128)    // 20
+#define MOE_KT4_DN (MOE_INTER / 128)  // 5
+#define MOE_KT8_GU (MOE_HID / 64)     // 40
+#define MOE_KT8_DN (MOE_INTER / 64)   // 10
+// The shared expert's gate-up runs as 4 K quarters of MOE_KT8_GU / 4 tiles; its prefetch treats them like a down slice's tiles.
+static_assert(MOE_KT8_GU / 4 == MOE_KT8_DN, "a shared gate-up K quarter and a shared down slice have the same tile count");
+#define MOE_EXP_GU_U4 (MOE_A_UNITS * MOE_KT4_GU * MOE_T4_U4)
+#define MOE_EXP_DN_U4 (MOE_B_UNITS * MOE_KT4_DN * MOE_T4_U4)
 #define MOE_EXP_U4 (MOE_EXP_GU_U4 + MOE_EXP_DN_U4)
-#define MOE_SH_GU_U4 (40 * 40 * MOE_T8_U4)
-#define MOE_SH_DN_U4 (80 * 10 * MOE_T8_U4)
+#define MOE_SH_GU_U4 (MOE_A_UNITS * MOE_KT8_GU * MOE_T8_U4)
+#define MOE_SH_DN_U4 (MOE_B_UNITS * MOE_KT8_DN * MOE_T8_U4)
 #define MOE_ROUTE_THREADS 128
 #define MOE_HO_BLOCKS 48  // moe_experts grid size
 // Not-yet-written marker for logits and hand-off words (a NaN no
@@ -126,10 +138,22 @@
 __device__ __forceinline__ unsigned long long moe_tag(unsigned v, int seq) {
     return ((unsigned long long)(unsigned)seq << 32) | v;
 }
-#define MOE_ROUTE_NB 11      // router outputs per block (48 blocks)
-#define MOE_ROUTE_SROW 2592  // shared-memory row stride in BF16: 2560 + 64 B pad (conflict-free)
+// Tuning (shapes.def T_MOE_ROUTE_NB): MOE_ROUTE_NB * 48 blocks >= MOE_NLOGIT, and MOE_ROUTE_NB <= 16
+// (the router rows are the 16-row mma A operand). The smallest value that holds is chosen, to keep the
+// router's shared memory (and so the SM's room beside moe_experts) small.
+// Qwen3.8: ceil(513 / 48) = ceil(10.69) = 11. Qwen4: ceil(257 / 48) = ceil(5.35) = 6 (6 * 48 = 288 >= 257).
+#define MOE_ROUTE_NB (dgx_shape::T_MOE_ROUTE_NB)  // router outputs per block (48 blocks)
+#define MOE_ROUTE_SROW (MOE_HID + 32)  // shared-memory row stride in BF16: HID + 64 B pad (conflict-free)
 #define MOE_ROUTE_XR 4        // activation rows staged per chunk
+// Qwen3.8: (11 + 4) * 2592 * 2 = 77760. Qwen4: (6 + 4) * 2080 * 2 = 41600.
 #define MOE_ROUTE_SMEM ((MOE_ROUTE_NB + MOE_ROUTE_XR) * MOE_ROUTE_SROW * 2)
+static_assert(MOE_ROUTE_NB * 48 >= MOE_NLOGIT, "moe_route: 48 blocks of MOE_ROUTE_NB outputs must cover the router outputs");
+static_assert(MOE_ROUTE_NB <= 16, "moe_route: the router rows are the 16-row mma A operand");
+// A router row is read with 16-byte loads by 8 lanes (g) a row apart: the row stride must be 16 words
+// (mod 32), which holds when HID / 2 is a multiple of 32 words (HID % 64 == 0) and the pad is 16 words.
+// Qwen3.8: 2592 * 2 / 4 = 1296 = 16 (mod 32). Qwen4: 2080 * 2 / 4 = 1040 = 16 (mod 32).
+static_assert(MOE_ROUTE_SROW * 2 / 4 % 32 == 16, "moe_route: the router row stride is conflict-free only at 16 words (mod 32)");
+static_assert(MOE_HID / (MOE_ROUTE_THREADS / 32) % 32 == 0, "moe_route: each warp's K range is a whole number of 32-wide mma steps");
 #ifndef MOE_EXPERT_STAGES
 #define MOE_EXPERT_STAGES 3
 #endif
@@ -189,7 +213,7 @@ struct MoeSync {
     int ready[MOE_MAX_ITEMS + 3];
     int pad3[32];
     int sh_done[MOE_A_UNITS];  // K quarters done per shared gate-up slice
-    int pad4[24];
+    int pad4[64 - MOE_A_UNITS];  // sh_done + pad4 = 64 ints, so slice_done starts on a 128-byte line (24)
     int slice_done[MOE_B_UNITS];
     // One copy of plan.topk_* (rows < 32) per moe_experts block (blocks b
     // and b + 48 share copy b when the grid has 96 blocks), each word
@@ -322,28 +346,39 @@ __device__ __forceinline__ void prefetch_l2(const void* p) {
 // l[j] (clobbered), z the shared-expert gate logit. Softmax in FP32 over the
 // 512 experts, top-10 with ties to the lower id, renormalised. Lane k < 10
 // gets rank k's expert and weight; sw = sigmoid(z) everywhere.
-__device__ __forceinline__ void topk_warp(float (&l)[16], float z, int lane, int& ik, float& wk, float& sw) {
+__device__ __forceinline__ void topk_warp(float (&l)[dgx_shape::EXP_PER_LANE], float z, int lane, int& ik, float& wk, float& sw) {
     float m = l[0];
 #pragma unroll
-    for (int i = 1; i < 16; ++i) m = fmaxf(m, l[i]);
+    for (int i = 1; i < dgx_shape::EXP_PER_LANE; ++i) m = fmaxf(m, l[i]);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     float sum = 0.f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i) {
         l[i] = expf(l[i] - m);
         sum += l[i];
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    // H3: a NaN or +Inf router logit makes sum non-finite (the same value in every lane after the xor
+    // reduction, so the whole warp leaves together). The selection below would then pick expert 0 ten times (no
+    // probability exceeds -1), leaving nine plan slots unwritten. Route the row to the distinct experts 0..9 at equal
+    // weight instead: the plan stays complete and the row's output stays non-finite (its input is), so the sampler
+    // fails that request alone (sample_prep STATUS_NONFINITE). Used by moe_route and moe_pf_topk alike.
+    if (!isfinite(sum)) {
+        ik = lane < MOE_TOPK ? lane : 0;
+        wk = 1.f / MOE_TOPK;
+        sw = 1.f / (1.f + expf(-z));
+        return;
+    }
 #pragma unroll
-    for (int i = 0; i < 16; ++i) l[i] = l[i] / sum;
+    for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i) l[i] = l[i] / sum;
     // Top-10, ties to the lower expert id. Each lane keeps its own best
     // and rescans only after it wins a round.
     float bv = -1.f;
     int bi = 0;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i)
         if (l[i] > bv) bv = l[i], bi = lane + 32 * i;
     float pk = 0.f, tot = 0.f;
     ik = 0;
@@ -359,7 +394,7 @@ __device__ __forceinline__ void topk_warp(float (&l)[16], float z, int lane, int
         if (wi == bi) {
             bv = -1.f;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i) {
                 if (lane + 32 * i == wi) l[i] = -2.f;
                 if (l[i] > bv) bv = l[i], bi = lane + 32 * i;
             }
@@ -554,7 +589,18 @@ struct BlockPlan {
 // moe_route (73 KB of dynamic shared memory at 4+ rows) must fit beside a
 // moe_experts block in the SM's 100 KB, with 1 KB reserved per block. The
 // 32-row plan is unchanged at 15.5 KB.
-static_assert(sizeof(BlockPlan<MOE_MAX_ROWS>) == 15516, "the 32-row BlockPlan layout is unchanged");
+// The 32-row size depends on NEXP and TOPK (all fields 4 bytes, so no padding):
+//   ITEMS = min(32 * TOPK, NEXP) + 1; bytes = 16 (state, rows, n_items, seq) + 3 * ITEMS * 4 (item_*)
+//   + 2 * 32 * (TOPK + 1) * 4 (member_row, member_rank) + 32 * TOPK * 4 (topk_w) + 32 * 4 (shared_w)
+//   + 32 * TOPK * 4 (ids) + 3 * NEXP * 4 (cnt, base, mask).
+// Qwen3.8 (TOPK 10, NEXP 512): ITEMS = min(320, 512) + 1 = 321; 16 + 3852 + 2816 + 1280 + 128 + 1280 + 6144 = 15516.
+// Qwen4   (TOPK 8,  NEXP 256): ITEMS = min(256, 256) + 1 = 257; 16 + 3084 + 2304 + 1024 + 128 + 1024 + 3072 = 10652
+//   (16 + 3084 = 3100; + 2304 = 5404; + 1024 = 6428; + 128 = 6556; + 1024 = 7580; + 3072 = 10652).
+static_assert(sizeof(BlockPlan<MOE_MAX_ROWS>) == (DGX_MODEL == DGX_MODEL_QWEN38 ? 15516 : 10652), "the 32-row BlockPlan layout");
+// The 64-row plan (short items, byte members, a 64-bit mask; 8-aligned):
+// Qwen3.8: ITEMS = min(640, 512) + 1 = 513: 16 + 3078 + 1408 = 4502, topk_w at 4504, + 2560 + 256 + 2560 + 2048 + 2048 = 13976,
+//   mask (8-aligned at 13976) + 4096 = 18072. Qwen4: ITEMS = min(512, 256) + 1 = 257: 16 + 1542 + 1152 = 2710, topk_w at
+//   2712, + 2048 + 256 + 2048 + 1024 + 1024 = 9112, mask (8-aligned at 9112) + 2048 = 11160.
 static_assert(sizeof(BlockPlan<MOE_MAX_ROWS_WIDE>) <= 20 * 1024, "64-row BlockPlan must leave room for moe_route");
 
 template <int MAXR_>
@@ -571,7 +617,12 @@ struct ExpertArgs {
     float* shp;  // this instance's region, laid out as MOE_SHP_TOTAL_R(MAXR) describes
     float* out;
     BlockPlan<MAXR>* bp;
+    // Per-channel FP8 row scales (Qwen4 builds; shapes.cuh DGX_RS_*), each [2 * MOE_INTER + MOE_HID] f32 (gate rows,
+    // up rows, down rows) or null: rs_sh for the shared expert, rs_exp for T8 routed expert e at e * that stride.
+    DGX_RS_ONLY(const float* rs_sh; const float* rs_exp;)
 };
+// Row scales per T8 expert: gate rows, up rows, down rows.
+constexpr int MOE_RS_STRIDE = 2 * MOE_INTER + MOE_HID;
 
 // Member m of an item: its row and rank. The shared expert (item 0) has
 // member r = row r, rank 10, known before the plan exists.
@@ -598,7 +649,7 @@ __device__ __forceinline__ int member_rank(const A& a, bool shared, int ms, int 
 // SwiGLU of one slice's gate and up sums -> hbuf (BF16).
 template <int RT, class A>
 __device__ __forceinline__ void swiglu_store(const A& a, const float (&acc)[RT][4][4], float sg, float su,
-                                             int ms, int mc, int s, int lane) {
+                                             int ms, int mc, int s, int lane DGX_RS_PARAM) {
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int r = 0; r < RT; ++r)
@@ -611,7 +662,10 @@ __device__ __forceinline__ void swiglu_store(const A& a, const float (&acc)[RT][
                 float hv[2];
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    const float gv = acc[r][j][2 * h + i] * sg, uv = acc[r][j + 2][2 * h + i] * su;
+                    // Row scales (Qwen4, per-channel FP8): gate row c and up row MOE_INTER + c of this slice's
+                    // K-complete sums, before SwiGLU and the BF16 store.
+                    const float gv = DGX_RS_APPLY(acc[r][j][2 * h + i] * sg, 16 * s + 8 * j + 2 * t + i),
+                                uv = DGX_RS_APPLY(acc[r][j + 2][2 * h + i] * su, MOE_INTER + 16 * s + 8 * j + 2 * t + i);
                     hv[i] = gv / (1.f + expf(-gv)) * uv;
                 }
                 const __nv_bfloat162 b = __floats2bfloat162_rn(hv[0], hv[1]);
@@ -623,7 +677,7 @@ __device__ __forceinline__ void swiglu_store(const A& a, const float (&acc)[RT][
 // Gate-up + SwiGLU for one slice of one routed item.
 template <class F, int RT, class A>
 __device__ __forceinline__ void unit_a(const A& a, const uint4* tiles, int nk, float sg, float su,
-                                       int ms, int mc, int s, int lane) {
+                                       int ms, int mc, int s, int lane DGX_RS_PARAM) {
     const int g = lane >> 2;
     const uint16_t* xp[RT][2];
 #pragma unroll
@@ -635,7 +689,7 @@ __device__ __forceinline__ void unit_a(const A& a, const uint4* tiles, int nk, f
         }
     float acc[RT][4][4];
     run<F, RT, false, MOE_EXPERT_STAGES>(acc, tiles, nk, xp, nullptr, lane);
-    swiglu_store<RT>(a, acc, sg, su, ms, mc, s, lane);
+    swiglu_store<RT>(a, acc, sg, su, ms, mc, s, lane DGX_RS_ARG);
 }
 
 // Gate-up K half h of slice s of one routed NVFP4 item. A per-slice counter
@@ -646,7 +700,7 @@ __device__ __forceinline__ void unit_a(const A& a, const uint4* tiles, int nk, f
 template <int RT, class A>
 __device__ __forceinline__ bool unit_a_part(const A& a, const uint4* tiles, float sg, float su, int item,
                                             int ms, int mc, int s, int h, int lane) {
-    constexpr int NK = 20 / MOE_A_SPLIT;
+    constexpr int NK = MOE_KT4_GU / MOE_A_SPLIT;  // K tiles per part
     const int g = lane >> 2, t = lane & 3;
     const uint16_t* xp[RT][2];
 #pragma unroll
@@ -711,7 +765,7 @@ __device__ __forceinline__ bool unit_a_part(const A& a, const uint4* tiles, floa
                 acc[r][j][2 * hh + 1] += v.y;
             }
         }
-    swiglu_store<RT>(a, acc, sg, su, ms, mc, s, lane);
+    swiglu_store<RT>(a, acc, sg, su, ms, mc, s, lane DGX_RS_NULL);  // NVFP4 routed: no row scales
     return true;
 }
 
@@ -728,7 +782,7 @@ __device__ __forceinline__ float* apart_at(const A& a, int ms, int m, int s, int
 template <int RT, class A>
 __device__ __forceinline__ void a_part_store(const A& a, const uint4* tiles, int ms, int m0, int n, int s, int h,
                                              int lane) {
-    constexpr int NK = 20 / MOE_A_SPLIT;
+    constexpr int NK = MOE_KT4_GU / MOE_A_SPLIT;  // K tiles per part
     const int g = lane >> 2, t = lane & 3;
     const uint16_t* xp[RT][2];
 #pragma unroll
@@ -778,7 +832,7 @@ __device__ __forceinline__ void a_part_finish(const A& a, float sg, float su, in
                 acc[r][j][2 * hh + 1] = v.y;
             }
         }
-    swiglu_store<RT>(a, acc, sg, su, ms + m0, n, s, lane);
+    swiglu_store<RT>(a, acc, sg, su, ms + m0, n, s, lane DGX_RS_NULL);  // NVFP4 routed: no row scales
 }
 
 // unit_a_part for an item with more than 32 members (64-row instances only).
@@ -812,7 +866,7 @@ __device__ bool unit_a_part_wide(const A& a, const uint4* tiles, float sg, float
 template <int RT, class A>
 __device__ __forceinline__ void unit_shared_a(const A& a, int q, int s, int rows, int lane) {
     const int g = lane >> 2, t = lane & 3;
-    const uint4* tiles = a.wsh + (size_t)s * 40 * MOE_T8_U4 + (size_t)q * 10 * MOE_T8_U4;
+    const uint4* tiles = a.wsh + (size_t)s * MOE_KT8_GU * MOE_T8_U4 + (size_t)q * (MOE_KT8_GU / 4) * MOE_T8_U4;
     const uint16_t* xp[RT][2];
 #pragma unroll
     for (int r = 0; r < RT; ++r)
@@ -822,7 +876,7 @@ __device__ __forceinline__ void unit_shared_a(const A& a, int q, int s, int rows
             xp[r][h] = m < rows ? a.x + (size_t)m * MOE_HID + q * (MOE_HID / 4) : nullptr;
         }
     float acc[RT][4][4];
-    run<Fp8, RT, false, MOE_EXPERT_STAGES>(acc, tiles, 10, xp, nullptr, lane);
+    run<Fp8, RT, false, MOE_EXPERT_STAGES>(acc, tiles, MOE_KT8_GU / 4, xp, nullptr, lane);
     auto at = [&](int qq, int m, int j) { return a.shp + ((size_t)(qq * MOE_A_UNITS + s) * A::MAXR + m) * 32 + 8 * j + 2 * t; };
 #pragma unroll
     for (int r = 0; r < RT; ++r)
@@ -855,7 +909,7 @@ __device__ __forceinline__ void unit_shared_a(const A& a, int q, int s, int rows
                 acc[r][j][2 * h + 1] = v.y;
             }
         }
-    swiglu_store<RT>(a, acc, 1.f, 1.f, 0, rows, s, lane);
+    swiglu_store<RT>(a, acc, 1.f, 1.f, 0, rows, s, lane DGX_RS_PASS(a.rs_sh));
     warp_signal(&a.sync->ready[0], lane);
 }
 
@@ -868,7 +922,7 @@ template <class A>
 __device__ __forceinline__ void unit_shared_a_wide(const A& a, int q, int s, int rows, int lane) {
     constexpr int RT = 2;
     const int g = lane >> 2, t = lane & 3;
-    const uint4* tiles = a.wsh + (size_t)s * 40 * MOE_T8_U4 + (size_t)q * 10 * MOE_T8_U4;
+    const uint4* tiles = a.wsh + (size_t)s * MOE_KT8_GU * MOE_T8_U4 + (size_t)q * (MOE_KT8_GU / 4) * MOE_T8_U4;
     auto at = [&](int qq, int m, int j) { return a.shp + ((size_t)(qq * MOE_A_UNITS + s) * A::MAXR + m) * 32 + 8 * j + 2 * t; };
     for (int m0 = 0; m0 < rows; m0 += 32) {
         const uint16_t* xp[RT][2];
@@ -880,7 +934,7 @@ __device__ __forceinline__ void unit_shared_a_wide(const A& a, int q, int s, int
                 xp[r][h] = m < rows ? a.x + (size_t)m * MOE_HID + q * (MOE_HID / 4) : nullptr;
             }
         float acc[RT][4][4];
-        run<Fp8, RT, false, MOE_EXPERT_STAGES>(acc, tiles, 10, xp, nullptr, lane);
+        run<Fp8, RT, false, MOE_EXPERT_STAGES>(acc, tiles, MOE_KT8_GU / 4, xp, nullptr, lane);
 #pragma unroll
         for (int r = 0; r < RT; ++r)
 #pragma unroll
@@ -915,7 +969,7 @@ __device__ __forceinline__ void unit_shared_a_wide(const A& a, int q, int s, int
                     acc[r][j][2 * h + 1] = v.y;
                 }
             }
-        swiglu_store<RT>(a, acc, 1.f, 1.f, m0, min(32, rows - m0), s, lane);
+        swiglu_store<RT>(a, acc, 1.f, 1.f, m0, min(32, rows - m0), s, lane DGX_RS_PASS(a.rs_sh));
     }
     warp_signal(&a.sync->ready[0], lane);
 }
@@ -924,7 +978,7 @@ __device__ __forceinline__ void unit_shared_a_wide(const A& a, int q, int s, int
 // ms .. ms+mc-1 (mc <= 32; the shared expert's member m is row m).
 template <class F, int RT, class A>
 __device__ __forceinline__ void unit_b(const A& a, const uint4* tiles, int nk, float sd, int item, bool shared,
-                                       int ms, int mc, int s, int lane) {
+                                       int ms, int mc, int s, int lane DGX_RS_PARAM) {
     const int g = lane >> 2, t = lane & 3;
     const uint16_t* xp[RT][2];
 #pragma unroll
@@ -946,8 +1000,10 @@ __device__ __forceinline__ void unit_b(const A& a, const uint4* tiles, int nk, f
             float* dst = a.part + ((size_t)row * MOE_RANKS + rank) * MOE_HID + 32 * s + 2 * t;
 #pragma unroll
             for (int j = 0; j < 4; ++j)
+                // Row scales (Qwen4, per-channel FP8; rowscale = the item's down rows): output row 32s + 8j + 2t.
                 __stcg(reinterpret_cast<float2*>(dst + 8 * j),
-                       make_float2(acc[r][j][2 * h] * sd, acc[r][j][2 * h + 1] * sd));
+                       make_float2(DGX_RS_APPLY(acc[r][j][2 * h] * sd, 32 * s + 8 * j + 2 * t),
+                                   DGX_RS_APPLY(acc[r][j][2 * h + 1] * sd, 32 * s + 8 * j + 2 * t + 1)));
         }
 }
 
@@ -1007,14 +1063,14 @@ __device__ void build_block_plan(BlockPlan<MAXR>& bp, const MoePlan* P, MoeSync*
     __syncwarp();
     // Lane l scans experts 16l .. 16l+15: member base and item index.
     int c = 0, z = 0;
-    for (int e = 16 * lane; e < 16 * lane + 16; ++e) c += bp.cnt[e], z += bp.cnt[e] > 0;
+    for (int e = dgx_shape::EXP_PER_LANE * lane; e < dgx_shape::EXP_PER_LANE * lane + dgx_shape::EXP_PER_LANE; ++e) c += bp.cnt[e], z += bp.cnt[e] > 0;
     int ci = c, zi = z;
     for (int o = 1; o < 32; o <<= 1) {
         const int cu = __shfl_up_sync(0xffffffffu, ci, o), zu = __shfl_up_sync(0xffffffffu, zi, o);
         if (lane >= o) ci += cu, zi += zu;
     }
     int cb = rows + ci - c, zb = 1 + zi - z;
-    for (int e = 16 * lane; e < 16 * lane + 16; ++e) {
+    for (int e = dgx_shape::EXP_PER_LANE * lane; e < dgx_shape::EXP_PER_LANE * lane + dgx_shape::EXP_PER_LANE; ++e) {
         bp.base[e] = cb;
         if (bp.cnt[e] > 0) {
             bp.item_expert[zb] = e;
@@ -1100,10 +1156,11 @@ __device__ void expert_unit(const A& a, int u, int lane) {
     }
     if (u < MOE_SH_UNITS) {
         const int s = u - 4 * MOE_A_UNITS;
-        const uint4* tiles = a.wsh + MOE_SH_GU_U4 + (size_t)s * 10 * MOE_T8_U4;
-        if (MAXR > 32 && bp.rows > 32) MOE_CHUNKS(bp.rows) unit_b<Fp8, 2>(a, tiles, 10, 1.f, 0, true, m0, n, s, lane);
-        else if (bp.rows > 16) unit_b<Fp8, 2>(a, tiles, 10, 1.f, 0, true, 0, bp.rows, s, lane);
-        else unit_b<Fp8, 1>(a, tiles, 10, 1.f, 0, true, 0, bp.rows, s, lane);
+        const uint4* tiles = a.wsh + MOE_SH_GU_U4 + (size_t)s * MOE_KT8_DN * MOE_T8_U4;
+        DGX_RS_ONLY(const float* rs_shd = a.rs_sh ? a.rs_sh + 2 * MOE_INTER : nullptr;)  // the down rows
+        if (MAXR > 32 && bp.rows > 32) MOE_CHUNKS(bp.rows) unit_b<Fp8, 2>(a, tiles, MOE_KT8_DN, 1.f, 0, true, m0, n, s, lane DGX_RS_PASS(rs_shd));
+        else if (bp.rows > 16) unit_b<Fp8, 2>(a, tiles, MOE_KT8_DN, 1.f, 0, true, 0, bp.rows, s, lane DGX_RS_PASS(rs_shd));
+        else unit_b<Fp8, 1>(a, tiles, MOE_KT8_DN, 1.f, 0, true, 0, bp.rows, s, lane DGX_RS_PASS(rs_shd));
         const int old = warp_signal(&a.sync->slice_done[s], lane);
         get_plan(bp, a.plan, a.sync, lane);
         if (old == bp.n_items - 1) finish_slice(a, bp.rows, s, lane);
@@ -1117,16 +1174,17 @@ __device__ void expert_unit(const A& a, int u, int lane) {
         const int e = bp.item_expert[item], ms = bp.item_start[item], mc = bp.item_count[item];
         const float sg = a.s2 ? a.s2[e * 3] : 1.f, su = a.s2 ? a.s2[e * 3 + 1] : 1.f;
         if constexpr (T8) {
-            const uint4* tiles = a.wexp + (size_t)e * (MOE_SH_GU_U4 + MOE_SH_DN_U4) + (size_t)s * 40 * MOE_T8_U4;
-            if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_a<Fp8, 2>(a, tiles, 40, sg, su, ms + m0, n, s, lane);
-            else if (mc > 16) unit_a<Fp8, 2>(a, tiles, 40, sg, su, ms, mc, s, lane);
-            else unit_a<Fp8, 1>(a, tiles, 40, sg, su, ms, mc, s, lane);
+            const uint4* tiles = a.wexp + (size_t)e * (MOE_SH_GU_U4 + MOE_SH_DN_U4) + (size_t)s * MOE_KT8_GU * MOE_T8_U4;
+            DGX_RS_ONLY(const float* rs_e = a.rs_exp ? a.rs_exp + (size_t)e * MOE_RS_STRIDE : nullptr;)
+            if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_a<Fp8, 2>(a, tiles, MOE_KT8_GU, sg, su, ms + m0, n, s, lane DGX_RS_PASS(rs_e));
+            else if (mc > 16) unit_a<Fp8, 2>(a, tiles, MOE_KT8_GU, sg, su, ms, mc, s, lane DGX_RS_PASS(rs_e));
+            else unit_a<Fp8, 1>(a, tiles, MOE_KT8_GU, sg, su, ms, mc, s, lane DGX_RS_PASS(rs_e));
         } else {
-            const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + (size_t)s * 20 * MOE_T4_U4;
+            const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + (size_t)s * MOE_KT4_GU * MOE_T4_U4;
             if constexpr (MOE_A_SPLIT == 1) {
-                if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_a<Fp4, 2>(a, tiles, 20, sg, su, ms + m0, n, s, lane);
-                else if (mc > 16) unit_a<Fp4, 2>(a, tiles, 20, sg, su, ms, mc, s, lane);
-                else unit_a<Fp4, 1>(a, tiles, 20, sg, su, ms, mc, s, lane);
+                if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_a<Fp4, 2>(a, tiles, MOE_KT4_GU, sg, su, ms + m0, n, s, lane DGX_RS_NULL);
+                else if (mc > 16) unit_a<Fp4, 2>(a, tiles, MOE_KT4_GU, sg, su, ms, mc, s, lane DGX_RS_NULL);
+                else unit_a<Fp4, 1>(a, tiles, MOE_KT4_GU, sg, su, ms, mc, s, lane DGX_RS_NULL);
             } else {
                 bool last;
                 if constexpr (MAXR > 32) {
@@ -1149,15 +1207,16 @@ __device__ void expert_unit(const A& a, int u, int lane) {
     const float sd = a.s2 ? a.s2[e * 3 + 2] : 1.f;
     if constexpr (T8) {
         const uint4* tiles =
-            a.wexp + (size_t)e * (MOE_SH_GU_U4 + MOE_SH_DN_U4) + MOE_SH_GU_U4 + (size_t)s * 10 * MOE_T8_U4;
-        if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp8, 2>(a, tiles, 10, sd, item, false, ms + m0, n, s, lane);
-        else if (mc > 16) unit_b<Fp8, 2>(a, tiles, 10, sd, item, false, ms, mc, s, lane);
-        else unit_b<Fp8, 1>(a, tiles, 10, sd, item, false, ms, mc, s, lane);
+            a.wexp + (size_t)e * (MOE_SH_GU_U4 + MOE_SH_DN_U4) + MOE_SH_GU_U4 + (size_t)s * MOE_KT8_DN * MOE_T8_U4;
+        DGX_RS_ONLY(const float* rs_ed = a.rs_exp ? a.rs_exp + (size_t)e * MOE_RS_STRIDE + 2 * MOE_INTER : nullptr;)
+        if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp8, 2>(a, tiles, MOE_KT8_DN, sd, item, false, ms + m0, n, s, lane DGX_RS_PASS(rs_ed));
+        else if (mc > 16) unit_b<Fp8, 2>(a, tiles, MOE_KT8_DN, sd, item, false, ms, mc, s, lane DGX_RS_PASS(rs_ed));
+        else unit_b<Fp8, 1>(a, tiles, MOE_KT8_DN, sd, item, false, ms, mc, s, lane DGX_RS_PASS(rs_ed));
     } else {
-        const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + MOE_EXP_GU_U4 + (size_t)s * 5 * MOE_T4_U4;
-        if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp4, 2>(a, tiles, 5, sd, item, false, ms + m0, n, s, lane);
-        else if (mc > 16) unit_b<Fp4, 2>(a, tiles, 5, sd, item, false, ms, mc, s, lane);
-        else unit_b<Fp4, 1>(a, tiles, 5, sd, item, false, ms, mc, s, lane);
+        const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + MOE_EXP_GU_U4 + (size_t)s * MOE_KT4_DN * MOE_T4_U4;
+        if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp4, 2>(a, tiles, MOE_KT4_DN, sd, item, false, ms + m0, n, s, lane DGX_RS_NULL);
+        else if (mc > 16) unit_b<Fp4, 2>(a, tiles, MOE_KT4_DN, sd, item, false, ms, mc, s, lane DGX_RS_NULL);
+        else unit_b<Fp4, 1>(a, tiles, MOE_KT4_DN, sd, item, false, ms, mc, s, lane DGX_RS_NULL);
     }
     if (warp_signal(&a.sync->slice_done[s], lane) == bp.n_items - 1) finish_slice(a, bp.rows, s, lane);
 }
@@ -1205,14 +1264,14 @@ __device__ void build_plan(MoePlan* P, MoeSync* S, int rows, int* sm) {
     if (tid < 32) {
         // Lane l scans experts 16l .. 16l+15.
         int c = 0, z = 0;
-        for (int e = 16 * tid; e < 16 * tid + 16; ++e) c += cnt[e], z += cnt[e] > 0;
+        for (int e = dgx_shape::EXP_PER_LANE * tid; e < dgx_shape::EXP_PER_LANE * tid + dgx_shape::EXP_PER_LANE; ++e) c += cnt[e], z += cnt[e] > 0;
         int ci = c, zi = z;
         for (int o = 1; o < 32; o <<= 1) {
             const int cu = __shfl_up_sync(0xffffffffu, ci, o), zu = __shfl_up_sync(0xffffffffu, zi, o);
             if (tid >= o) ci += cu, zi += zu;
         }
         int cb = rows + ci - c, zb = 1 + zi - z;
-        for (int e = 16 * tid; e < 16 * tid + 16; ++e) {
+        for (int e = dgx_shape::EXP_PER_LANE * tid; e < dgx_shape::EXP_PER_LANE * tid + dgx_shape::EXP_PER_LANE; ++e) {
             base[e] = cb;
             item_of[e] = zb;
             cb += cnt[e];
@@ -1369,14 +1428,14 @@ moe_route(const uint16_t* __restrict__ x, int rows, const uint16_t* __restrict__
     const int nwarps = gridDim.x * (MOE_ROUTE_THREADS / 32);
     for (int r = gw; r < rows; r += nwarps) {
         float* lr = logits + (size_t)r * MOE_LOGIT_STRIDE;
-        float l[16], z;
+        float l[dgx_shape::EXP_PER_LANE], z;
         int tag;
         {
             GUARD_INIT
             for (;;) {
                 bool ok = true;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
+                for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i) {
                     l[i] = __uint_as_float(moe::ld_flag(reinterpret_cast<const int*>(lr + lane + 32 * i)));
                     ok &= __float_as_uint(l[i]) != MOE_EMPTY;
                 }
@@ -1389,7 +1448,7 @@ moe_route(const uint16_t* __restrict__ x, int rows, const uint16_t* __restrict__
                 __nanosleep(32);
             }
 #pragma unroll
-            for (int i = 0; i < 16; ++i) __stcg(lr + lane + 32 * i, __uint_as_float(MOE_EMPTY));
+            for (int i = 0; i < dgx_shape::EXP_PER_LANE; ++i) __stcg(lr + lane + 32 * i, __uint_as_float(MOE_EMPTY));
             if (lane == 0) __stcg(lr + MOE_NEXP, __uint_as_float(MOE_EMPTY));
             if (lane == 1) __stcg(lr + MOE_NLOGIT, __uint_as_float(MOE_EMPTY));
         }
@@ -1483,14 +1542,14 @@ template <bool T8, int MAXR>
 __device__ __forceinline__ void experts_body(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
             const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
             uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
-            int rows) {
+            int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
     const int lane = threadIdx.x & 31;
     const int nw = gridDim.x * (blockDim.x / 32);
     // Warp numbering interleaves blocks, so the first units (the shared
-    // expert's 40 gate-up slices, the only work before the plan exists) land
-    // on 40 different SMs.
+    // expert's MOE_A_UNITS gate-up slices, the only work before the plan exists) land
+    // on MOE_A_UNITS different SMs (40 for Qwen3.8, 32 for Qwen4).
     const int gw = (threadIdx.x >> 5) * gridDim.x + blockIdx.x;
-    // Warps gw < 240 start with a shared-expert unit (unit gw). With one row,
+    // Warps gw < MOE_SH_UNITS (240 for Qwen3.8, 4 * 32 + 64 = 192 for Qwen4) start with a shared-expert unit (unit gw). With one row,
     // request all of its tiles towards L2 now: the block starts while the
     // previous layer's last blocks finish, so the shared expert streams in
     // that tail and while moe_route plans, instead of after it. With more
@@ -1498,10 +1557,10 @@ __device__ __forceinline__ void experts_body(const uint16_t* __restrict__ x, con
     // better with more).
     {
         const uint4* t = nullptr;
-        if (gw < 4 * MOE_A_UNITS) t = wsh + ((size_t)(gw % MOE_A_UNITS) * 40 + (gw / MOE_A_UNITS) * 10) * MOE_T8_U4;
-        else if (rows == 1 && gw < MOE_SH_UNITS) t = wsh + MOE_SH_GU_U4 + (size_t)(gw - 4 * MOE_A_UNITS) * 10 * MOE_T8_U4;
+        if (gw < 4 * MOE_A_UNITS) t = wsh + ((size_t)(gw % MOE_A_UNITS) * MOE_KT8_GU + (gw / MOE_A_UNITS) * (MOE_KT8_GU / 4)) * MOE_T8_U4;
+        else if (rows == 1 && gw < MOE_SH_UNITS) t = wsh + MOE_SH_GU_U4 + (size_t)(gw - 4 * MOE_A_UNITS) * MOE_KT8_DN * MOE_T8_U4;
         if (t)
-            for (int i = lane; i < (rows == 1 ? 10 : 4) * MOE_T8_U4 * 16 / 128; i += 32) prefetch_l2(reinterpret_cast<const char*>(t) + i * 128);
+            for (int i = lane; i < (rows == 1 ? MOE_KT8_DN : 4) * MOE_T8_U4 * 16 / 128; i += 32) prefetch_l2(reinterpret_cast<const char*>(t) + i * 128);
     }
     // No griddepcontrol.wait here: moe_route (or moe_plan_from_topk) raises
     // S->x_ready once x is complete and our counters are zeroed, and the
@@ -1527,7 +1586,7 @@ __device__ __forceinline__ void experts_body(const uint16_t* __restrict__ x, con
         if (threadIdx.x == 0) bp.seq = seq;
     }
     __syncwarp();
-    const ExpertArgs<MAXR> a{x, P, S, wexp, s2, wsh, hbuf, part, shp, out, &bp};
+    const ExpertArgs<MAXR> a{x, P, S, wexp, s2, wsh, hbuf, part, shp, out, &bp DGX_RS_ONLY(, rs_sh, rs_exp)};
     // The next kernel (normally the next layer's moe_route) may start its
     // prologue now: its router copy then overlaps this kernel's stream. Every
     // warp of the block has passed its x_ready wait (moe_route lowers it in
@@ -1556,8 +1615,8 @@ extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
 moe_experts(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
             const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
             uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
-            int rows) {
-    moe::experts_body<false, MOE_MAX_ROWS>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows);
+            int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body<false, MOE_MAX_ROWS>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
 }
 
 // moe_experts_t8: as moe_experts, with T8 (FP8, 128x128 block-scaled) routed
@@ -1567,8 +1626,8 @@ extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
 moe_experts_t8(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
             const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
             uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
-            int rows) {
-    moe::experts_body<true, MOE_MAX_ROWS>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows);
+            int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body<true, MOE_MAX_ROWS>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
 }
 
 // moe_experts_w64 / moe_experts_t8_w64: moe_experts / moe_experts_t8 for up
@@ -1583,16 +1642,16 @@ extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
 moe_experts_w64(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
                 const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
                 uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
-                int rows) {
-    moe::experts_body<false, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows);
+                int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body<false, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
 }
 
 extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
 moe_experts_t8_w64(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
                    const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
                    uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp,
-                   float* __restrict__ out, int rows) {
-    moe::experts_body<true, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows);
+                   float* __restrict__ out, int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body<true, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
 }
 
 // ---------------------------------------------------------------------------

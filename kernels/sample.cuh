@@ -16,7 +16,8 @@ enum : int32_t {
     MODE_LIST = 1,        // p given as a list of (id, prob)
     MODE_FULL = 2,        // p(x) = kept(x) ? exp(l(x)/T - m) * inv_z : 0
 };
-enum : int32_t { STATUS_OK = 0, STATUS_NEED_FULL = 1, STATUS_NO_TOKEN = 2, STATUS_LANE_OFF = 3 };
+// STATUS_NONFINITE: the row's logits hold a NaN or +Inf (sample_prep; non-finite containment).
+enum : int32_t { STATUS_OK = 0, STATUS_NEED_FULL = 1, STATUS_NO_TOKEN = 2, STATUS_LANE_OFF = 3, STATUS_NONFINITE = 4 };
 // SampleSeq::n_draft of a lane that is off: sample_accept emits
 // nothing for it, leaves its last_token, and reports STATUS_LANE_OFF.
 constexpr uint32_t SEQ_OFF = 0xFFFFFFFFu;

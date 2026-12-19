@@ -80,8 +80,12 @@ fn check_depth(eng: &Engine, max_depth: u32) {
 /// graph may have. 32 for every graph of up to 32 rows;
 /// a graph with padded tiers covers its max_rows, or rows past 32 would keep stale X.
 fn catchup_x_grid(max_rows: usize) -> LaunchConfig {
-    LaunchConfig { grid: (max_rows.max(32) as u32, 40, 1), ..LaunchConfig::linear(1, 256) }.with_pdl(true)
+    LaunchConfig { grid: (max_rows.max(32) as u32, X_ROW_BLOCKS, 1), ..LaunchConfig::linear(1, 256) }.with_pdl(true)
 }
+
+/// Grid y of the round kernels that copy an X row (round.cu round_gather_x, round_catchup_*): 256 channels a
+/// block, so XW / 256 (40 for Qwen3.8).
+const X_ROW_BLOCKS: u32 = (XW / 256) as u32;
 
 /// The debug padding (DGX_ROUND_PAD_MIN) needs the engine's batched QSA: in
 /// row-identity mode (`debug_qsa_row_launches`) the per-row attention launches
@@ -173,7 +177,7 @@ impl SpecRound {
             }
             let (tl, ti) = (head.top_logit.device_ptr(), head.top_id.device_ptr());
             unsafe { head.enqueue_rows(&eng.stream, r, 1, tl, ti).map_err(|e| Error::Other(e.to_string()))? };
-            eng.stream.synchronize()?;
+            eng.sync()?;
             p += r;
         }
 
@@ -196,7 +200,7 @@ impl SpecRound {
         }
         eng.spec = false;
         eng.prefill_mtp_kv(&head.mtp_kv(), prompt[n - 1])?;
-        eng.stream.synchronize()?;
+        eng.sync()?;
         Self::capture(eng, head, prompt, params, max_depth, stop)
     }
 
@@ -222,7 +226,7 @@ impl SpecRound {
             }
             let (tl, ti) = (head.top_logit.device_ptr(), head.top_id.device_ptr());
             unsafe { head.enqueue_rows(&eng.stream, r, 1, tl, ti).map_err(|e| Error::Other(e.to_string()))? };
-            eng.stream.synchronize()?;
+            eng.sync()?;
             p += r;
         }
         Self::capture(eng, head, prompt, params, max_depth, stop)
@@ -286,7 +290,7 @@ impl SpecRound {
         let (hx, ht, hq, tl, ti, xt) = (head.x.device_ptr(), head.tokens.device_ptr(), head.qsa_seqs.device_ptr(), head.top_logit.device_ptr(), head.top_id.device_ptr(), xtmp.device_ptr());
         let (dl, di) = (bufs.dcand.0.device_ptr(), bufs.dcand.1.device_ptr());
         let one = LaunchConfig::linear(1, dgx_spec::round::MAX_SEQ as u32).with_pdl(true);
-        let wide = LaunchConfig { grid: (1, 40, 1), ..LaunchConfig::linear(1, 256) }.with_pdl(true);
+        let wide = LaunchConfig { grid: (1, X_ROW_BLOCKS, 1), ..LaunchConfig::linear(1, 256) }.with_pdl(true);
         let max_rows = (max_depth + 1) as usize;
 
         let graph = {
@@ -471,7 +475,7 @@ impl Engine {
         };
         self.spec = false;
         res?;
-        self.stream.synchronize()?;
+        self.sync()?;
         self.pos += r;
         self.read_out(r)
     }
@@ -503,7 +507,7 @@ pub unsafe fn mtp_rows(eng: &Engine, head: &DraftHead, next: &[i32], p: usize, r
     }
     let (tl, ti) = (head.top_logit.device_ptr(), head.top_id.device_ptr());
     unsafe { head.enqueue_rows(&eng.stream, r, 1, tl, ti).map_err(|e| Error::Other(e.to_string()))? };
-    eng.stream.synchronize()?;
+    eng.sync()?;
     Ok(())
 }
 
@@ -536,7 +540,7 @@ pub unsafe fn mtp_step_from_row(eng: &Engine, head: &DraftHead, row: usize, toke
     up(head.qsa_seqs.device_ptr(), &seqs)?;
     let (tl, ti) = (head.top_logit.device_ptr(), head.top_id.device_ptr());
     unsafe { head.enqueue_rows(&eng.stream, 1, 1, tl, ti).map_err(|e| Error::Other(e.to_string()))? };
-    eng.stream.synchronize()?;
+    eng.sync()?;
     Ok(())
 }
 
@@ -602,6 +606,10 @@ pub struct LaneEvents {
     /// Device error bits (dgx_spec::round::ERR_*). Nonzero means a round ran
     /// without its forward or catch-up: its tokens are wrong. Stop serving.
     pub error: u32,
+    /// Per-lane device error bits (`dgx_spec::round::LERR_*`): (lane index, bits), one entry per
+    /// lane with a bit set; empty when no lane failed. The host fails that lane's request and
+    /// keeps the others ([`error`](Self::error) is for errors with no lane).
+    pub lane_error: Vec<(usize, u32)>,
 }
 
 /// Every lane of the engine (`Options::lanes`) decoded in shared speculative
@@ -628,6 +636,8 @@ pub struct MultiRound {
     launched: u32,
     /// Ops the device has applied, as last published.
     pub applied: u32,
+    /// The device error bits `poll` last logged (0 after [`reset_round_errors`](Self::reset_round_errors)).
+    error_logged: u32,
     /// Per lane: started and not stopped (host view).
     running: Vec<bool>,
     /// Per lane: the next start is grammar-constrained.
@@ -637,9 +647,160 @@ pub struct MultiRound {
     /// round waits for PLE rows the host submits only when it polls.
     pub queue: u32,
     _scratch: (DeviceBuffer<u16>, DeviceBuffer<u32>),
+    /// Census (debug-poison builds only): armed by the worker's poison hook.
+    #[cfg(feature = "debug-poison")]
+    pub census: Option<Census>,
+}
+
+/// Census (feature `debug-poison`): what the round graph computed for one lane, with no host sync. After each
+/// round's graph launch, [`MultiRound::pump_max`] enqueues stream-ordered copies of the round's row count and row ->
+/// sequence map (RoundState), `sample_prep`'s rows (SampleRow), lm_head's top-64 (top_logit, top_idx) and the lm_head
+/// input rows (block_in), and the lane's layer-0 GDN state, into pinned host memory, one slot per round (SLOTS deep).
+/// Opt-in: the worker arms it only with DGX_DEBUG_POISON_CENSUS=1; a census error is logged and disarms it, never
+/// failing a round or a lane. Rows are capped at min(max_rows, MAX_ROWS). Round t's copies are ordered before
+/// round t + 1's graph, so [`MultiRound::poll`] reads round t's slot once round t + 1 has finished: nothing waits. Each
+/// finished round also gets a ring line for the lane (its ring status and tokens, read where the driver reads them, and
+/// the driver's non-finite list before the host takes it). Prints at most ROUNDS recorded rounds, then disarms.
+#[cfg(feature = "debug-poison")]
+pub struct Census {
+    pub lane: usize,
+    left: u32,
+    rows: usize,
+    hid: usize,
+    slot_round: [u32; Census::SLOTS],
+    hdr: dgx_gpu::HostBuffer<u32>,
+    srow: dgx_gpu::HostBuffer<dgx_spec::sample::SampleRow>,
+    top: dgx_gpu::HostBuffer<f32>,
+    tidx: dgx_gpu::HostBuffer<u32>,
+    lmin: dgx_gpu::HostBuffer<u16>,
+    /// The lane's layer-0 GDN state (BF16, GDN_STATE per slot): the poison hook's target.
+    gdn: dgx_gpu::HostBuffer<u16>,
+}
+
+#[cfg(feature = "debug-poison")]
+impl Census {
+    const SLOTS: usize = 8;
+    const ROUNDS: u32 = 12;
+
+    fn new(eng: &Engine, lane: usize) -> Result<Self> {
+        // Rows: no more than RoundState::row_seq and sample_prep's rows hold (MAX_ROWS), nor than the engine's
+        // top_logit / top_idx / block_in hold (max_rows).
+        let (r, hid) = (eng.opts.max_rows.min(dgx_spec::round::MAX_ROWS), crate::HID);
+        Ok(Self {
+            lane,
+            left: Self::ROUNDS,
+            rows: r,
+            hid,
+            slot_round: [0; Self::SLOTS],
+            hdr: dgx_gpu::HostBuffer::alloc_zeroed(&eng.ctx, Self::SLOTS * (1 + r))?,
+            srow: dgx_gpu::HostBuffer::alloc_zeroed(&eng.ctx, Self::SLOTS * r)?,
+            top: dgx_gpu::HostBuffer::alloc_zeroed(&eng.ctx, Self::SLOTS * r * crate::LM_TOPK)?,
+            tidx: dgx_gpu::HostBuffer::alloc_zeroed(&eng.ctx, Self::SLOTS * r * crate::LM_TOPK)?,
+            lmin: dgx_gpu::HostBuffer::alloc_zeroed(&eng.ctx, Self::SLOTS * r * hid)?,
+            gdn: dgx_gpu::HostBuffer::alloc_zeroed(&eng.ctx, Self::SLOTS * crate::GDN_STATE)?,
+        })
+    }
+
+    /// Enqueues round `t`'s copies on the engine stream, right after its graph launch.
+    fn record(&mut self, eng: &Engine, bufs: &RoundBufs, t: u32) -> Result<()> {
+        use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemcpyDtoDAsync_v2};
+        use dgx_spec::round::RoundState;
+        let (r, s) = (self.rows, (t as usize) % Self::SLOTS);
+        self.slot_round[s] = t;
+        let tk = crate::LM_TOPK;
+        let srow_b = std::mem::size_of::<dgx_spec::sample::SampleRow>();
+        let hdr = self.hdr.device_ptr() + (s * (1 + r) * 4) as u64;
+        let g = crate::GDN_STATE;
+        let copies: [(u64, u64, usize); 7] = [
+            (self.gdn.device_ptr() + (s * g * 2) as u64, eng.st.gdn_state.device_ptr() + (self.lane * g * 2) as u64, g * 2),
+            (hdr, bufs.at(std::mem::offset_of!(RoundState, rows) as u64), 4),
+            (hdr + 4, bufs.at(std::mem::offset_of!(RoundState, row_seq) as u64), r * 4),
+            (self.srow.device_ptr() + (s * r * srow_b) as u64, bufs.rows_ptr(), r * srow_b),
+            (self.top.device_ptr() + (s * r * tk * 4) as u64, eng.b.top_logit.device_ptr(), r * tk * 4),
+            (self.tidx.device_ptr() + (s * r * tk * 4) as u64, eng.b.top_idx.device_ptr(), r * tk * 4),
+            (self.lmin.device_ptr() + (s * r * self.hid * 2) as u64, eng.b.block_in.device_ptr(), r * self.hid * 2),
+        ];
+        for (dst, src, n) in copies {
+            // SAFETY: mapped pinned host memory and live device buffers of at least `n` bytes, stream-ordered.
+            let rc = unsafe { cuMemcpyDtoDAsync_v2(dst, src, n, eng.stream.raw()) };
+            if rc != CUDA_SUCCESS {
+                return Err(Error::Other(format!("census copy: {rc:?}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// NaN, -Inf, +Inf, finite, finite distinct, finite min and max.
+    fn spread(v: impl Iterator<Item = f32>) -> String {
+        let (mut nan, mut ninf, mut pinf, mut fin) = (0usize, 0usize, 0usize, Vec::new());
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for x in v {
+            if x.is_nan() {
+                nan += 1;
+            } else if x == f32::NEG_INFINITY {
+                ninf += 1;
+            } else if x == f32::INFINITY {
+                pinf += 1;
+            } else {
+                fin.push(x.to_bits());
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        let n = fin.len();
+        fin.sort_unstable();
+        fin.dedup();
+        format!("NaN {nan}, -Inf {ninf}, +Inf {pinf}, finite {n}, finite distinct {}, finite min {lo:e}, finite max {hi:e}", fin.len())
+    }
+
+    /// Prints round `t`'s slot (its copies are complete: a later round has finished).
+    fn report(&mut self, t: u32) {
+        let (r, s) = (self.rows, (t as usize) % Self::SLOTS);
+        if self.slot_round[s] != t || self.left == 0 {
+            return;
+        }
+        self.left -= 1;
+        let hdr = &self.hdr.as_slice()[s * (1 + r)..(s + 1) * (1 + r)];
+        let n = (hdr[0] as usize).min(r);
+        let mine: Vec<usize> = (0..n).filter(|&i| hdr[1 + i] as i32 == self.lane as i32).collect();
+        let g = crate::GDN_STATE;
+        let gnan = self.gdn.as_slice()[s * g..(s + 1) * g].iter().filter(|&&b| b & 0x7f80 == 0x7f80 && b & 0x007f != 0).count();
+        eprintln!("debug-poison census: round {t} lane {}: {n} rows in the round; lane rows {mine:?}; layer-0 GDN state NaN {gnan} of {g}", self.lane);
+        let tk = crate::LM_TOPK;
+        for &i in &mine {
+            let d = &self.srow.as_slice()[s * r + i];
+            let top = &self.top.as_slice()[(s * r + i) * tk..(s * r + i + 1) * tk];
+            let ids = &self.tidx.as_slice()[(s * r + i) * tk..(s * r + i + 1) * tk];
+            let x = &self.lmin.as_slice()[(s * r + i) * self.hid..(s * r + i + 1) * self.hid];
+            eprintln!(
+                "debug-poison census: round {t} lane {} row {i}: mode {} status {} argmax {}; top0 {} {:e}; top-64 {}; lm_in {}",
+                self.lane,
+                d.mode,
+                d.status,
+                d.argmax,
+                ids[0],
+                top[0],
+                Self::spread(top.iter().copied()),
+                Self::spread(x.iter().map(|&b| f32::from_bits((b as u32) << 16)))
+            );
+        }
+    }
 }
 
 impl MultiRound {
+    /// Census (debug-poison builds): arms the census for `lane` (the worker's poison hook calls it). Never fails
+    /// the caller: a diagnostic must not change the outcome, so an allocation error is logged and the census stays off.
+    #[cfg(feature = "debug-poison")]
+    pub fn census_arm(&mut self, eng: &Engine, lane: usize) {
+        match Census::new(eng, lane) {
+            Ok(c) => {
+                eprintln!("debug-poison census: armed for lane {lane} ({} rounds, {} slots, rows {})", Census::ROUNDS, Census::SLOTS, c.rows);
+                self.census = Some(c);
+            }
+            Err(e) => eprintln!("debug-poison census: NOT armed for lane {lane}: {e}"),
+        }
+    }
+
     /// Captures the round graph for all lanes, every lane off. The engine must
     /// have the MTP pool and `max_rows >= lanes x (max_depth + 1)`.
     pub fn new(eng: &mut Engine, head: DraftHead, max_depth: u32, stop: f32) -> Result<Self> {
@@ -741,7 +902,7 @@ impl MultiRound {
         let (dl, di) = (bufs.dcand.0.device_ptr(), bufs.dcand.1.device_ptr());
         // One thread per lane (kernels/round.cu: "Grid 1 x RND_MAX_SEQ").
         let one = LaunchConfig::linear(1, dgx_spec::round::MAX_SEQ as u32).with_pdl(true);
-        let per_lane = LaunchConfig { grid: (lanes as u32, 40, 1), ..LaunchConfig::linear(1, 256) }.with_pdl(true);
+        let per_lane = LaunchConfig { grid: (lanes as u32, X_ROW_BLOCKS, 1), ..LaunchConfig::linear(1, 256) }.with_pdl(true);
 
         let graph = {
             let eng_ref: &Engine = eng;
@@ -814,7 +975,10 @@ impl MultiRound {
         driver.adapt = !(stop > 0.0);
         let batch_word = dgx_spec::round::cap_word(max_depth.min(batch_depth), batch.conf_stop);
         driver.caps_by_lanes = Some((0..=lanes).map(|on| if on <= 1 { if stop > 0.0 { max_depth } else { 0 } } else { batch_word }).collect());
-        Ok(Self { bufs, head, driver, copy, exec, _streams: streams, lanes, in_flight: 0, launched: 0, applied: 0, running: vec![false; lanes], constrained: vec![false; lanes], queue: rounds_queued(), _scratch: (xtmp, commit_in) })
+        Ok(Self { bufs, head, driver, copy, exec, _streams: streams, lanes, in_flight: 0, launched: 0, applied: 0, error_logged: 0, running: vec![false; lanes], constrained: vec![false; lanes], queue: rounds_queued(), _scratch: (xtmp, commit_in),
+            #[cfg(feature = "debug-poison")]
+            census: None,
+        })
     }
 
     pub fn lanes(&self) -> usize {
@@ -977,18 +1141,38 @@ impl MultiRound {
             // the graph ends, and the graph waits for those rows.
             self.driver.launched(self.launched + 1);
             self.driver.flush(eng.ple.reader());
+            if let Some(why) = &self.driver.reader_error {
+                // A graph launched now would wait for rows no reader will publish.
+                return Err(Error::Other(format!("PLE reader: {why}")));
+            }
             self.exec.launch(&eng.stream)?;
             self.launched += 1;
             self.in_flight += 1;
+            #[cfg(feature = "debug-poison")]
+            if let Some(c) = self.census.as_mut()
+                && c.left > 0
+            {
+                if let Err(e) = c.record(eng, &self.bufs, self.launched) {
+                    // Never fail the round for the diagnostic: log once and disarm.
+                    eprintln!("debug-poison census: disarmed at round {}: {e}", self.launched);
+                    self.census = None;
+                }
+            }
         }
         self.driver.flush(eng.ple.reader());
-        Ok(())
+        match &self.driver.reader_error {
+            Some(why) => Err(Error::Other(format!("PLE reader: {why}"))),
+            None => Ok(()),
+        }
     }
 
     /// Polls until no round is in flight (e.g. before a host-synchronising
     /// call on the engine stream); returns what the rounds emitted.
     pub fn drain(&mut self, eng: &mut Engine) -> Result<LaneEvents> {
-        let mut ev = LaneEvents { tokens: vec![Vec::new(); self.lanes], ..Default::default() };
+        // `applied` starts at the ops applied so far (as `poll` reports it), not 0: with no round in flight the device
+        // applied nothing new, and a caller waiting for an op seq must still see the ops earlier rounds applied
+        // (the worker reset's STOPs are applied by the rounds its first drain finishes).
+        let mut ev = LaneEvents { tokens: vec![Vec::new(); self.lanes], applied: self.applied, ..Default::default() };
         let t0 = std::time::Instant::now();
         let limit = round_watchdog_long();
         while self.in_flight > 0 {
@@ -1005,6 +1189,7 @@ impl MultiRound {
             ev.rounds.extend(e.rounds);
             ev.applied = e.applied;
             ev.error |= e.error;
+            ev.lane_error.extend(e.lane_error);
             if t0.elapsed() > limit {
                 return Err(Error::Other(format!("MultiRound::drain: {} rounds still in flight after {} s", self.in_flight, limit.as_secs())));
             }
@@ -1017,6 +1202,29 @@ impl MultiRound {
     pub fn poll(&mut self, eng: &mut Engine) -> LaneEvents {
         let done = self.driver.poll(&mut self.bufs, Some(eng.ple.reader()));
         self.in_flight -= done.len() as u32;
+        #[cfg(feature = "debug-poison")]
+        if let Some(c) = self.census.as_mut() {
+            for &t in &done {
+                // The ring line: what the driver read for the lane in round t (host memory only).
+                if c.left > 0 {
+                    let l = c.lane;
+                    eprintln!(
+                        "debug-poison ring: round {t} lane {l}: status {:?}; tokens {:?}; driver nonfinite {:?}; on {}",
+                        self.bufs.status(t, l),
+                        self.bufs.emitted(t, l),
+                        self.driver.nonfinite,
+                        self.driver.on.get(l).copied().unwrap_or(false)
+                    );
+                }
+                // Round t finished, so round t - 1's copies (ordered before round t's graph) are complete.
+                if t > 1 {
+                    c.report(t - 1);
+                }
+            }
+            if c.left == 0 {
+                self.census = None;
+            }
+        }
         if let Some(&t) = done.last()
             && let Some(nr) = self.bufs.next_round(t)
         {
@@ -1028,15 +1236,67 @@ impl MultiRound {
         let tokens = self.driver.fresh.iter_mut().map(|f| f.drain(..).map(|t| t as u32).collect()).collect();
         let logprobs = self.driver.fresh_lp.iter_mut().map(|f| f.drain(..).map(|(l, top)| (l, top.into_iter().map(|(i, p)| (i as u32, p)).collect())).collect()).collect();
         let error = self.driver.error;
-        if error != 0 {
+        // Once per error value: the word is sticky until reset_round_errors, and a drain polls in a tight loop.
+        if error != 0 && error != self.error_logged {
+            self.error_logged = error;
             eprintln!("MultiRound: device error bits {error:#x} (round rows outside the captured graph); the rounds' output is invalid");
         }
-        LaneEvents { tokens, applied: self.applied, rounds: done, logprobs, error }
+        // Lanes whose sampled row was not finite (the sampler's STATUS_NONFINITE, which the driver collects once per
+        // lane); there is no per-lane catch-up word on the device, so a catch-up overflow is always a global error.
+        let lane_error = std::mem::take(&mut self.driver.nonfinite).into_iter().map(|s| (s, dgx_spec::round::LERR_NONFINITE)).collect();
+        LaneEvents { tokens, applied: self.applied, rounds: done, logprobs, error, lane_error }
+    }
+
+    /// Host hook: the worker calls this after it has failed every request and drained
+    /// the rounds following an error with no lane attribution. It re-zeroes the round state's
+    /// sticky error word (RoundState::error, RND_ERR_*), stream-ordered after the drained rounds,
+    /// and forgets any non-finite lanes not yet taken. The host's copy (`driver.error`) is the
+    /// caller's to clear. An `Err` is a CUDA API error: the process exits (no in-process re-init).
+    pub fn reset_round_errors(&mut self, eng: &mut Engine) -> Result<()> {
+        use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemsetD32Async};
+        let p = self.bufs.at(std::mem::offset_of!(dgx_spec::round::RoundState, error) as u64);
+        // SAFETY: a u32 field of the live round state buffer.
+        let rc = unsafe { cuMemsetD32Async(p, 0, 1, eng.stream.raw()) };
+        if rc != CUDA_SUCCESS {
+            return Err(Error::Other(format!("reset_round_errors: cuMemsetD32Async {rc:?}")));
+        }
+        // Bounded: a hung stream ends in the worker's reset-failed exit, never a hang.
+        eng.sync_bounded(std::time::Duration::from_secs(30))?;
+        self.driver.nonfinite.clear();
+        self.driver.error = 0;
+        self.error_logged = 0;
+        Ok(())
+    }
+
+    /// Host hook: the worker calls this once it has stopped `lane`'s request for the
+    /// error `bits` (`dgx_spec::round::LERR_*`). Nothing to clear on the device today: a
+    /// non-finite lane has no device word (the sampler's status is per round and the driver
+    /// reports a lane once), and a catch-up overflow has no per-lane word (it is global and
+    /// resets the worker instead).
+    pub fn clear_lane_error(&mut self, _lane: usize, _bits: u32) {}
+
+    /// Test builds only (feature `debug-poison`; worker-reset test): sets the round state's sticky error word
+    /// to RND_ERR_ROWS, stream-ordered, so the next round publishes a device error with no lane, as a round past the
+    /// captured graph's rows would.
+    #[cfg(feature = "debug-poison")]
+    pub fn debug_raise_round_error(&mut self, eng: &mut Engine) -> Result<()> {
+        use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemsetD32Async};
+        let p = self.bufs.at(std::mem::offset_of!(dgx_spec::round::RoundState, error) as u64);
+        let rc = unsafe { cuMemsetD32Async(p, dgx_spec::round::ERR_ROWS, 1, eng.stream.raw()) };
+        if rc != CUDA_SUCCESS {
+            return Err(Error::Other(format!("debug_raise_round_error: {rc:?}")));
+        }
+        Ok(())
     }
 
     /// Rounds launched and not yet polled.
     pub fn in_flight(&self) -> u32 {
         self.in_flight
+    }
+
+    /// Rounds launched since construction.
+    pub fn rounds_launched(&self) -> u32 {
+        self.launched
     }
 
     /// Call with `true` before a lane's prefill pass (and its MTP pass) and with

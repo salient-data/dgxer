@@ -60,6 +60,7 @@
 #include "common.cuh"
 #include "copy.cuh"
 #include "sample.cuh"
+#include "shapes.cuh"
 
 #define RND_MAX_SEQ 64   // lanes a round takes (rc48-l64 test branch: 64 = 64 lanes x 1 row at depth 0)
 // Copy statistics (RoundState::cstat, published in NextRound for DGX_SERVE_ROUND_TRACE): cumulative counts of
@@ -334,6 +335,9 @@ extern "C" __global__ void round_prep(RoundState* st, const SampleSeq* __restric
             }
         }
         start[n] = r;
+        // Unreachable: the previous round's round_lanes trimmed the running lanes' 1 + n_drafts to fit
+        // rnd_cap, and MultiRound asserts lanes <= max_rows. The host treats this bit as a worker reset with a
+        // debug_assert (crates/serving/src/worker.rs reset_worker). Keep round_lanes' trim and this count in step.
         if (r > rnd_cap(st)) st->error |= RND_ERR_ROWS;
         st->rows = r;
         st->round += 1;
@@ -765,7 +769,7 @@ extern "C" __global__ void round_gather_x(const RoundState* st, const uint16_t* 
     pdl_wait();
     const int s = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x;
     const int row = st->seqs[s].row_start + max((int)st->n_emitted[s], 1) - 1;
-    x_dst[(size_t)s * 10240 + c] = *(volatile const uint16_t*)(x_src + (size_t)row * ld_src + c);
+    x_dst[(size_t)s * dgx_shape::XW + c] = *(volatile const uint16_t*)(x_src + (size_t)row * ld_src + c);
     pdl_launch_dependents();
 }
 
@@ -790,6 +794,10 @@ extern "C" __global__ void round_catchup_inputs(RoundState* st, int32_t* tokens,
             if (st->run[i]) r += max(st->n_emitted[i], 1u);
         }
         start[n] = r;
+        // Unreachable: over the same run[] as round_prep's count, sample_accept emits at most n_draft + 1
+        // tokens per lane and round_commit's device stop only cuts, so max(n_emitted, 1) <= 1 + n_drafts and these rows
+        // are at most round_prep's verified rows (<= rnd_cap). The catch-up SWITCH has a branch per row count up to
+        // max_rows. The host treats this bit as a worker reset with a debug_assert (worker.rs reset_worker).
         if (r > rnd_cap(st)) st->error |= RND_ERR_CATCHUP;
         st->catch_n = r;
         cudaGraphSetConditional(sw, r);
@@ -816,7 +824,7 @@ extern "C" __global__ void round_catchup_x(const RoundState* st, const uint16_t*
     pdl_wait();
     const int i = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x;
     if (i < (int)st->catch_n)
-        x_dst[(size_t)i * 10240 + c] = *(volatile const uint16_t*)(x_src + (size_t)st->catch_row[i] * ld_src + c);
+        x_dst[(size_t)i * dgx_shape::XW + c] = *(volatile const uint16_t*)(x_src + (size_t)st->catch_row[i] * ld_src + c);
     pdl_launch_dependents();
 }
 
@@ -828,7 +836,7 @@ extern "C" __global__ void round_catchup_out(const RoundState* st, const float* 
     pdl_wait();
     const int s = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x;
     const int i = st->catch_last[s];
-    x_tmp[(size_t)s * 10240 + c] = *(volatile const uint16_t*)(x + (size_t)i * 10240 + c);
+    x_tmp[(size_t)s * dgx_shape::XW + c] = *(volatile const uint16_t*)(x + (size_t)i * dgx_shape::XW + c);
     if (blockIdx.y == 0 && threadIdx.x < 64) {
         dcand_l[s * 64 + threadIdx.x] = *(volatile const float*)(top_logit + i * 64 + threadIdx.x);
         dcand_i[s * 64 + threadIdx.x] = *(volatile const int32_t*)(top_id + i * 64 + threadIdx.x);
@@ -839,7 +847,7 @@ extern "C" __global__ void round_catchup_out(const RoundState* st, const float* 
 // x[s] = x_tmp[s]. Grid (S, 40) x 256.
 extern "C" __global__ void round_catchup_x_back(const uint16_t* x_tmp, uint16_t* x) {
     pdl_wait();
-    const size_t o = (size_t)blockIdx.x * 10240 + blockIdx.y * 256 + threadIdx.x;
+    const size_t o = (size_t)blockIdx.x * dgx_shape::XW + blockIdx.y * 256 + threadIdx.x;
     x[o] = *(volatile const uint16_t*)(x_tmp + o);
     pdl_launch_dependents();
 }
@@ -897,7 +905,7 @@ struct SampleLogprobs {
     uint32_t tag;
     uint32_t n;
     uint32_t pad[2];
-    float logprob[samp::MAX_OUT];             // NaN if the token is not among the row's top 64
+    float logprob[samp::MAX_OUT];             // raw target log-probability: logit - lse (finite for a real token)
     int32_t top_id[samp::MAX_OUT][RND_TOP_LP];
     float top_lp[samp::MAX_OUT][RND_TOP_LP];
 };
@@ -905,10 +913,11 @@ struct SampleLogprobs {
 // After sample_accept: sequence s's emitted tokens are its accepted drafts
 // (verify rows row_start + 1 ..) and last_token; emitted token i comes from
 // row row_start + i. cand_* are the forward's top 64 per row (most likely
-// first), lse its log-sum-exp per row. Writes ring[(tag % depth) * n + s],
-// tag last. Grid n x 32.
+// first), lse its log-sum-exp per row, full the forward's logits [row][vocab] (FP32). A token's logprob is its
+// logit minus the row's lse: read from the candidates when it is among them, else from `full` (a token outside the
+// top 64 has a logprob like any other; it is never NaN). Writes ring[(tag % depth) * n + s], tag last. Grid n x 32.
 extern "C" __global__ void round_logprobs(const RoundState* st, const float* cand_l, const int32_t* cand_i, const float* lse,
-                                          SampleLogprobs* ring, uint32_t depth) {
+                                          const float* full, int32_t vocab, SampleLogprobs* ring, uint32_t depth) {
     pdl_wait();
     const int s = blockIdx.x, t = threadIdx.x, n_seq = (int)st->n_seqs;
     SampleLogprobs* o = ring + (size_t)(st->round % depth) * n_seq + s;
@@ -930,6 +939,10 @@ extern "C" __global__ void round_logprobs(const RoundState* st, const float* can
             const float other = __shfl_xor_sync(0xffffffffu, found, off);
             if (isnan(found)) found = other;
         }
+        // Top-64 miss: the token's logit from the full row. sample_accept's token write is visible here (same stream,
+        // PDL wait above); `full` is the row's logits as sample_accept read them.
+        if (t == 0 && isnan(found) && full != nullptr && tok >= 0 && tok < vocab)
+            found = *(volatile const float*)(full + (size_t)row * vocab + tok) - l;
         if (t == 0) o->logprob[i] = found;
     }
     __threadfence_system();
@@ -1018,7 +1031,7 @@ extern "C" __global__ void round_catchup_out_rows(const RoundState* st, const fl
     const int s = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x;
     const int i = st->catch_last[s];
     if (st->run[s])
-        x_tmp[(size_t)round_draft_row(st, s) * 10240 + c] = *(volatile const uint16_t*)(x + (size_t)i * 10240 + c);
+        x_tmp[(size_t)round_draft_row(st, s) * dgx_shape::XW + c] = *(volatile const uint16_t*)(x + (size_t)i * dgx_shape::XW + c);
     if (blockIdx.y == 0 && threadIdx.x < 64) {
         dcand_l[s * 64 + threadIdx.x] = *(volatile const float*)(top_logit + i * 64 + threadIdx.x);
         dcand_i[s * 64 + threadIdx.x] = *(volatile const int32_t*)(top_id + i * 64 + threadIdx.x);
@@ -1193,6 +1206,9 @@ extern "C" __global__ void round_lanes(RoundState* st, const Mailbox* mb, Sample
                 r -= 1;
             }
         }
+        // This loop is what keeps round_prep's RND_ERR_ROWS and round_catchup_inputs' RND_ERR_CATCHUP unreachable
+        // because it ends with r <= cap_eff <= cap_rows, or with no drafts left (r = running lanes <= lanes <= max_rows,
+        // asserted by MultiRound). Every other n_drafts write of the next round comes before this kernel.
         while (r > cap_eff) {
             // Default: the lane with the most drafts loses one. RND_FLAG_COPY_FIRST:
             // MTP lanes' drafts go first (the deepest MTP draft lands least often), copied drafts

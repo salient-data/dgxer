@@ -694,7 +694,15 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         return Ok(Json(response_obj(&base, status, output, u, incomplete, Value::Null)).into_response());
     }
 
-    let (tx, rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
+    // The channel counts the bytes the client has not read; over the budget a send fails like a disconnect, after
+    // one `response.failed` event (crate::stream_budget).
+    let failed_base = base.clone();
+    let (tx, rx) = crate::stream_budget::channel(
+        crate::stream_budget::stream_budget_bytes(),
+        crate::stream_budget::responses_terminal(move |msg| {
+            response_obj(&failed_base, "failed", Vec::new(), Value::Null, Value::Null, json!({"code": "stream_budget_exceeded", "message": msg}))
+        }),
+    );
     let mut w = ItemWriter {
         tx,
         seq: 0,
@@ -750,7 +758,7 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         let name = if status == "incomplete" { "response.incomplete" } else { "response.completed" };
         w.send(name, json!({"response": resp}));
     });
-    Ok(Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(keep_alive_every())).into_response())
+    Ok(Sse::new(rx).keep_alive(KeepAlive::new().interval(keep_alive_every())).into_response())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -772,7 +780,7 @@ struct OpenItem {
 /// function-call item with a single arguments delta. `output` collects the
 /// finished items for the final response object.
 struct ItemWriter {
-    tx: mpsc::UnboundedSender<std::result::Result<Event, Infallible>>,
+    tx: crate::stream_budget::SseTx,
     seq: u64,
     output: Vec<Value>,
     open: Option<OpenItem>,
@@ -794,7 +802,7 @@ impl ItemWriter {
             m.extend(f);
         }
         self.seq += 1;
-        self.tx.send(Ok(Event::default().event(ty).data(Value::Object(m).to_string()))).is_ok()
+        self.tx.send_event(ty, Value::Object(m).to_string())
     }
 
     fn open_item(&mut self, kind: ItemKind) -> bool {
