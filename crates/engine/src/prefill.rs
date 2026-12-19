@@ -941,10 +941,11 @@ impl Engine {
             let (lg, ldl) = (self.b.logits.device_ptr(), crate::VOCAB as i32);
             let (ck, ci, stp, ctr) = (self.b.lm_key.device_ptr(), self.b.lm_idx.device_ptr(), self.b.lm_stats.device_ptr(), self.b.lm_ctr.device_ptr());
             let (tl, ti, lse) = (self.b.top_logit.device_ptr(), self.b.top_idx.device_ptr(), self.b.lse.device_ptr());
+            let real_vocab = self.opts.real_vocab.min(crate::VOCAB) as i32;
             self.stream.launch(
                 &self.k.lm_head[0],
                 &self.pf_cfg((dense::GRID, 1, 1), dense::LM_HEAD_THREADS, 0),
-                &mut args![wp, sp, vocab, bp, ldb, mm, lg, ldl, ck, ci, stp, ctr, tl, ti, lse],
+                &mut args![wp, sp, vocab, bp, ldb, mm, lg, ldl, ck, ci, stp, ctr, tl, ti, lse, real_vocab],
             )?;
         }
         Prof::mark(prof, self, "end")?;
