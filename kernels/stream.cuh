@@ -60,6 +60,24 @@
 // dgx_kernels::dense::x2.
 //
 // ---------------------------------------------------------------------------
+// BF16 strip layout (native BF16 weights, the bf16 dense mode only)
+// ---------------------------------------------------------------------------
+// The checkpoint's BF16 values, unscaled and unquantised, in the same strips
+// (rows 8s .. 8s+7) and 64-input chunks. A chunk is 1024 bytes: two halves of
+// 512 bytes, each one fully coalesced ld.global.v4 per warp. Half h holds the
+// mma.m16n8k16 B fragments of k16 steps t = 2h and 2h + 1: lane L = 4g + q
+// holds, for u = 0, 1 and t = 2h + u, the 32-bit words
+//   word 2u:     bf16x2 { W[8s+g][64c + 16t + 2q    ], W[8s+g][64c + 16t + 2q + 1] }  (b0)
+//   word 2u + 1: bf16x2 { W[8s+g][64c + 16t + 2q + 8], W[8s+g][64c + 16t + 2q + 9] }  (b1)
+// (low half first). Byte offset of (s, c, h, L) = (((s * KCH + c) * 2 + h) * 32 + L) * 16.
+// No scales: a BF16 GEMV is launched with the FP8 kernel's arguments and
+// ignores `scales`. Each chunk's product starts from zero and is added to the
+// FP32 accumulator, as in the FP8 layout, so the summation order is again
+// fixed by the layout alone. A weight of `strips` strips is strips * 8 * K * 2
+// bytes, twice the FP8 codes. gemv_pack_bf16 (gemv.cu) writes it; the host
+// reference is dgx_kernels::dense::bf16w.
+//
+// ---------------------------------------------------------------------------
 // Decode and math
 // ---------------------------------------------------------------------------
 // FP8 pairs become BF16 pairs exactly (e4m3x2 -> f16x2 -> f32 -> bf16x2) in
@@ -230,6 +248,34 @@ __device__ __forceinline__ void chunk_mma(float (&acc)[AFrag<MT>::MG][4], const 
         for (int i = 0; i < 4; ++i) acc[mg][i] = fmaf(scale, part[mg][i], acc[mg][i]);
 }
 
+// acc[mg] += x_chunk . w_chunk for one chunk of a BF16 strip-layout weight: `h0` and `h1` are the lane's 16
+// bytes of the chunk's halves (steps 0-1, then 2-3). The product starts from zero, as chunk_mma's.
+template <int MT>
+__device__ __forceinline__ void chunk_mma_bf16(float (&acc)[AFrag<MT>::MG][4], const AFrag<MT>& a, uint4 h0, uint4 h1) {
+    constexpr int MG = AFrag<MT>::MG;
+    float part[MG][4];
+#pragma unroll
+    for (int mg = 0; mg < MG; ++mg)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) part[mg][i] = 0.f;
+    const uint32_t words[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint32_t b0 = words[2 * t], b1 = words[2 * t + 1];
+#pragma unroll
+        for (int mg = 0; mg < MG; ++mg) {
+            if (MT == 8)
+                mma_bf16(part[mg], a.r[t][mg][0], 0u, a.r[t][mg][1], 0u, b0, b1);
+            else
+                mma_bf16(part[mg], a.r[t][mg][0], a.r[t][mg][1], a.r[t][mg][2], a.r[t][mg][3], b0, b1);
+        }
+    }
+#pragma unroll
+    for (int mg = 0; mg < MG; ++mg)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[mg][i] += part[mg][i];
+}
+
 // Where accumulator element i of 16-row group mg lives: row m, strip column n.
 __device__ __forceinline__ int acc_m(int mg, int i) { return mg * 16 + ((threadIdx.x & 31) >> 2) + (i >> 1) * 8; }
 __device__ __forceinline__ int acc_n(int i) { return 2 * (threadIdx.x & 3) + (i & 1); }
@@ -237,6 +283,11 @@ __device__ __forceinline__ int acc_n(int i) { return 2 * (threadIdx.x & 3) + (i 
 // The lane's 16-byte vector of chunk `c` of strip `s` (KCH chunks per strip).
 __device__ __forceinline__ const uint4* chunk_ptr(const uint4* w, int s, int KCH, int c) {
     return w + ((size_t)s * KCH + c) * 32 + (threadIdx.x & 31);
+}
+
+// The lane's 16-byte vector of half `h` of chunk `c` of strip `s` of a BF16 strip-layout weight.
+__device__ __forceinline__ const uint4* bf16_chunk_ptr(const uint4* w, int s, int KCH, int c, int h) {
+    return w + (((size_t)s * KCH + c) * 2 + h) * 32 + (threadIdx.x & 31);
 }
 
 // ---------------------------------------------------------------------------
@@ -257,9 +308,15 @@ __device__ __forceinline__ const uint4* chunk_ptr(const uint4* w, int s, int KCH
 // of the same strips; each chunk's hi product, then its lo product, is added
 // to the FP32 accumulator with its own scale. Callers halve PF so the bytes in
 // flight (and the registers holding them) stay those of the FP8 kernel.
-template <int CPW, int KS, int MT, int PF, int TERMS = 1>
+//
+// BF = true (BF16 strip layout, see the layout notes above; TERMS must be 2):
+// buf[p][0] and buf[p][1] hold a chunk's two halves, `scales`, `w_lo` and
+// `s_lo` are not read, and each chunk's product is added unscaled. A BF16
+// chunk is the bytes of an FP8x2 chunk pair, so callers use the x2 PF.
+template <int CPW, int KS, int MT, int PF, int TERMS = 1, bool BF = false>
 struct Streamer {
     static_assert(TERMS == 1 || TERMS == 2, "one FP8 term, or an FP8x2 pair");
+    static_assert(!BF || TERMS == 2, "a BF16 chunk is two vectors per lane: TERMS = 2");
     static constexpr int MG = AFrag<MT>::MG;
     static constexpr int RED_FLOATS = 2 * KS * MT * 8;  // shared memory the caller provides
 
@@ -298,8 +355,12 @@ struct Streamer {
                     for (int i = 0; i < 4; ++i) acc[mg][i] = 0.f;
 #pragma unroll
                 for (int c = 0; c < CPW; ++c) {
-                    chunk_mma<MT>(acc, a[c], buf[p][0][c], sc[p][0][c]);
-                    if constexpr (TERMS == 2) chunk_mma<MT>(acc, a[c], buf[p][1][c], sc[p][1][c]);
+                    if constexpr (BF) {
+                        chunk_mma_bf16<MT>(acc, a[c], buf[p][0][c], buf[p][1][c]);
+                    } else {
+                        chunk_mma<MT>(acc, a[c], buf[p][0][c], sc[p][0][c]);
+                        if constexpr (TERMS == 2) chunk_mma<MT>(acc, a[c], buf[p][1][c], sc[p][1][c]);
+                    }
                 }
                 if (r + PF < nr) load(w, scales, w_lo, s_lo, KCH, KSB, kcw, s_begin + r + PF, buf[p], sc[p]);
 
@@ -327,16 +388,25 @@ struct Streamer {
                                                 const uint4* __restrict__ w_lo, const float* __restrict__ s_lo,
                                                 int KCH, int KSB, int kcw, int s, uint4 (&b)[TERMS][CPW],
                                                 float (&sc)[TERMS][CPW]) {
-#pragma unroll
-        for (int c = 0; c < CPW; ++c) {
-            b[0][c] = ld_stream_u4(chunk_ptr(w, s, KCH, kcw + c));
-            sc[0][c] = __ldg(scales + (size_t)s * KSB + (kcw + c) / 2);
-        }
-        if constexpr (TERMS == 2) {
+        if constexpr (BF) {
 #pragma unroll
             for (int c = 0; c < CPW; ++c) {
-                b[1][c] = ld_stream_u4(chunk_ptr(w_lo, s, KCH, kcw + c));
-                sc[1][c] = __ldg(s_lo + (size_t)s * KSB + (kcw + c) / 2);
+                b[0][c] = ld_stream_u4(bf16_chunk_ptr(w, s, KCH, kcw + c, 0));
+                b[1][c] = ld_stream_u4(bf16_chunk_ptr(w, s, KCH, kcw + c, 1));
+                sc[0][c] = sc[1][c] = 1.f;
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < CPW; ++c) {
+                b[0][c] = ld_stream_u4(chunk_ptr(w, s, KCH, kcw + c));
+                sc[0][c] = __ldg(scales + (size_t)s * KSB + (kcw + c) / 2);
+            }
+            if constexpr (TERMS == 2) {
+#pragma unroll
+                for (int c = 0; c < CPW; ++c) {
+                    b[1][c] = ld_stream_u4(chunk_ptr(w_lo, s, KCH, kcw + c));
+                    sc[1][c] = __ldg(s_lo + (size_t)s * KSB + (kcw + c) / 2);
+                }
             }
         }
     }

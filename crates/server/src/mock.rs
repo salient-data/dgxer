@@ -66,6 +66,8 @@ pub struct MockEngine {
     cached_tokens: AtomicUsize,
     /// What `healthy` answers (tests of /health).
     healthy: AtomicBool,
+    /// Milliseconds `submit` blocks its thread before admitting (tests of slow request preparation).
+    submit_delay_ms: AtomicU64,
     queue: WaitQueue,
     /// One permit per lane ([`MockConfig::lanes`]).
     lanes: Option<Arc<tokio::sync::Semaphore>>,
@@ -82,7 +84,15 @@ impl MockEngine {
             cancels: Mutex::new(HashMap::new()),
             cached_tokens: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
+            submit_delay_ms: AtomicU64::new(0),
         })
+    }
+
+    /// Every later `submit` blocks its calling thread for `d` first, as rendering and tokenizing a long prompt do:
+    /// the handlers submit from the same blocking closure that renders and tokenizes, so this stands in for that CPU
+    /// work on the same thread (the test that it stays off the runtime's workers).
+    pub fn set_submit_delay(&self, d: Duration) {
+        self.submit_delay_ms.store(d.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// Every later request reports `n` prompt tokens served from a prefix
@@ -112,6 +122,11 @@ impl MockEngine {
 
 impl Engine for MockEngine {
     fn submit(self: Arc<Self>, req: GenerateRequest) -> anyhow::Result<RequestHandle> {
+        // Blocking on purpose ([`MockEngine::set_submit_delay`]).
+        let d = self.submit_delay_ms.load(Ordering::SeqCst);
+        if d > 0 {
+            std::thread::sleep(Duration::from_millis(d));
+        }
         let ticket = self.queue.enter()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();

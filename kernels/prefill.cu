@@ -145,6 +145,12 @@ __device__ __forceinline__ void mbar_expect(void* b, unsigned bytes) {
 __device__ __forceinline__ void mbar_arrive(void* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(sa(b)) : "memory");
 }
+// A warp's release of a pipeline stage, before its empty-barrier arrive. The stage's reads (ldmatrix, ld.shared) are
+// generic-proxy accesses; the TMA refill that reuses the stage writes through the async proxy, and the mbarrier
+// release/acquire orders only the generic proxy. Without this fence the refill may land while a warp's reads of the
+// old data are still outstanding: the bf16 prefill's run-to-run differences (seen in a standalone kernel repeat test,
+// at 302 rows, 16 distinct results in 40 repeats unfenced, 1 fenced).
+__device__ __forceinline__ void stage_release() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 __device__ __forceinline__ void mbar_wait(void* b, unsigned parity) {
     asm volatile("{ .reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1; @!p bra W; }" ::"r"(sa(b)),
                  "r"(parity)
@@ -217,7 +223,17 @@ static_assert(BM_UP * TLD * 2 <= (int)sizeof(Stage<BM_UP>) * ST_UP, "epilogue st
 // Runs the main loop of one output tile, rounds it to BF16 into shared
 // memory, and calls epi(T, m0, tn) with all threads after a barrier, so the
 // epilogue can move 16-byte vectors of whole rows.
-template <int TM, int NS, int MODE, class Epi>
+//
+// BF (BF16 weights and activations, no scales): the stages keep their byte
+// sizes, so a k-tile is 32 inputs. A is x [M][K] BF16 in natural order (a
+// 64-byte row of the A box = 32 inputs); B is one 512-byte half of a BF16
+// strip chunk (stream.cuh: half h of chunk c holds k16 steps 2h, 2h + 1), so
+// k-tile kt is half index kt of the B map (pf::weight_map_bf16). The same
+// ldmatrix and lds64 addresses then give mma.m16n8k16 BF16 fragments: A unit
+// u = 2 kk + (lane >> 4) is inputs 16 kk + 8 (lane >> 4) .. + 7 of the k-tile,
+// and the B words at lane * 16 + kk * 8 are step 2h + kk's b0, b1. The sum is
+// plain FP32 accumulation over K in input order; sx, swT are unused (nullptr).
+template <int TM, int NS, int MODE, bool BF = false, class Epi>
 __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx, int ldsx,
                                           int M, int K, const float* swT, int ldsw, int S, int band DGX_RS_PARAM,
                                           Epi&& epi) {
@@ -233,7 +249,7 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
     const int bandi = t / (band * ntl), r = t % (band * ntl);
     const int bm = min(band, mt - bandi * band);
     const int m0 = (bandi * band + r % bm) * TM, tn = r / bm;
-    const int KT = K / BK, KSB = (K + QK - 1) / QK;
+    const int KT = K / (BF ? BK / 2 : BK), KSB = (K + QK - 1) / QK;
 
     if (tid == 0) {
         for (int i = 0; i < NS; i++) {
@@ -250,7 +266,8 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
 
     auto issue = [&](int kt) {
         const int slot = kt % NS;
-        const bool first = (kt & 1) == 0;
+        // BF: no scales, so every k-tile is A + B bytes only.
+        const bool first = !BF && (kt & 1) == 0;
         mbar_expect(&sm.full[slot], TM * BK + NSTRIP * 512 + (first ? 2 * TM * 4 + 2 * NSTRIP * 4 : 0));
         tma2d(sm.st[slot].a, amap, kt * BK, m0, &sm.full[slot]);
 #pragma unroll
@@ -329,6 +346,18 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
         }
     };
     auto mma_step = [&](int buf, bool resc) {
+        if constexpr (BF) {
+#pragma unroll
+            for (int ni = 0; ni < NI; ni++)
+#pragma unroll
+                for (int mi = 0; mi < MI; mi++)
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},"
+                        "{%0,%1,%2,%3};"
+                        : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                        : "r"(af[buf][mi][0]), "r"(af[buf][mi][1]), "r"(af[buf][mi][2]), "r"(af[buf][mi][3]),
+                          "r"(bf[buf][ni][0]), "r"(bf[buf][ni][1]));
+        } else {
 #pragma unroll
         for (int ni = 0; ni < NI; ni++)
 #pragma unroll
@@ -347,23 +376,26 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
                     : "r"(af[buf][mi][0]), "r"(af[buf][mi][1]), "r"(af[buf][mi][2]), "r"(af[buf][mi][3]),
                       "r"(bf[buf][ni][0]), "r"(bf[buf][ni][1]));
             }
+        }
     };
 
     refill(0);
     mbar_wait(&sm.full[0], 0);
-    load_scales(0);
+    if constexpr (!BF) load_scales(0);
     if (!DB) {
         // Two CTAs per SM hide the latency; one fragment buffer saves registers.
         for (int kt = 0; kt < KT; kt++) {
             if (kt > 0) {
                 refill(kt);
                 mbar_wait(&sm.full[kt % NS], (kt / NS) & 1);
-                if ((kt & 1) == 0) load_scales(kt);
+                if constexpr (!BF)
+                    if ((kt & 1) == 0) load_scales(kt);
             }
             load_frags(0, kt, 0);
             mma_step(0, (kt & 1) == 0 && kt > 0);
             load_frags(0, kt, 1);
             mma_step(0, false);
+            stage_release();
             __syncwarp();
             if (lane == 0) mbar_arrive(&sm.empty[kt % NS]);
         }
@@ -372,12 +404,14 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
     for (int kt = 0; kt < KT; kt++) {
         load_frags(1, kt, 1);
         mma_step(0, (kt & 1) == 0 && kt > 0);
+        stage_release();
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[kt % NS]);
         if (kt + 1 < KT) {
             refill(kt + 1);
             mbar_wait(&sm.full[(kt + 1) % NS], ((kt + 1) / NS) & 1);
-            if (((kt + 1) & 1) == 0) load_scales(kt + 1);
+            if constexpr (!BF)
+                if (((kt + 1) & 1) == 0) load_scales(kt + 1);
             load_frags(0, kt + 1, 0);
         }
         mma_step(1, false);
@@ -392,7 +426,7 @@ __device__ __forceinline__ void gemm_tile(const CUtensorMap* amap, const CUtenso
 #pragma unroll
             for (int h = 0; h < 2; h++) {
                 const int r = wm * (TM / WM) + mi * 16 + (lane >> 2) + h * 8;
-                const float f = fx[mi][h] * fw[ni];
+                const float f = BF ? 1.f : fx[mi][h] * fw[ni];
 #if DGX_MODEL == DGX_MODEL_QWEN4
                 // Per-channel row scales: weight row n = 8 * strip + 2 (lane & 3) + {0, 1}, the strip of B slot
                 // `sl` (BPolicy). Applied to the K-complete FP32 sum, before the BF16 store every epilogue reads.
@@ -434,10 +468,14 @@ __device__ __forceinline__ uint4 pack8(const float (&v)[8]) {
 // ---------------------------------------------------------------------------
 // gdn_in, qsa_in: BF16 out
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(NT, 1)
-pf_gemm_bf16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
-             int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* out, int ldo, int band DGX_RS_PARAM) {
-    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
+// The *_w16 kernels are the BF16-weight variants (gemm_tile's BF): x [M][K]
+// BF16 through pf::act_map_bf16, the weight through pf::weight_map_bf16, no
+// sx / swT arguments.
+template <bool BF>
+__device__ __forceinline__ void pf_gemm_bf16_body(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx, int ldsx,
+                                                  int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* out,
+                                                  int ldo, int band DGX_RS_PARAM) {
+    gemm_tile<BM, ST, PLAIN, BF>(amap, bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
         const int N = S * 8, n0 = tn * BN;
         for (int v = threadIdx.x; v < BM * (BN / 8); v += NT) {
             const int r = v / (BN / 8), c = (v % (BN / 8)) * 8;
@@ -447,15 +485,25 @@ pf_gemm_bf16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ C
         }
     });
 }
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_gemm_bf16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
+             int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* out, int ldo, int band DGX_RS_PARAM) {
+    pf_gemm_bf16_body<false>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, out, ldo, band DGX_RS_ARG);
+}
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_gemm_bf16_w16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, int M, int K, int S,
+                 bf16* out, int ldo, int band DGX_RS_PARAM) {
+    pf_gemm_bf16_body<true>(&amap, &bmap, nullptr, 0, M, K, nullptr, 0, S, out, ldo, band DGX_RS_ARG);
+}
 
 // ---------------------------------------------------------------------------
 // proj_out: X_s[m][n] = bf16(X_s + bf16(y) * 2 sigmoid(inj[m][s] / 4))
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(NT, 1)
-pf_proj_out(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
-            int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* X, int ldX, const bf16* inj, int ldinj,
-            int band DGX_RS_PARAM) {
-    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
+template <bool BF>
+__device__ __forceinline__ void pf_proj_out_body(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx, int ldsx,
+                                                 int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* X,
+                                                 int ldX, const bf16* inj, int ldinj, int band DGX_RS_PARAM) {
+    gemm_tile<BM, ST, PLAIN, BF>(amap, bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
         const int N = S * 8, n0 = tn * BN;
         // Per-row stream gates, in the shared memory after the staged tile.
         float(*gate)[4] = reinterpret_cast<float(*)[4]>(const_cast<bf16*>(T) + BM * TLD);
@@ -484,6 +532,17 @@ pf_proj_out(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CU
         }
     });
 }
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_proj_out(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
+            int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* X, int ldX, const bf16* inj, int ldinj,
+            int band DGX_RS_PARAM) {
+    pf_proj_out_body<false>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, X, ldX, inj, ldinj, band DGX_RS_ARG);
+}
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_proj_out_w16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, int M, int K, int S,
+                bf16* X, int ldX, const bf16* inj, int ldinj, int band DGX_RS_PARAM) {
+    pf_proj_out_body<true>(&amap, &bmap, nullptr, 0, M, K, nullptr, 0, S, X, ldX, inj, ldinj, band DGX_RS_ARG);
+}
 
 // ---------------------------------------------------------------------------
 // hc_pre
@@ -498,7 +557,9 @@ constexpr int HC = dgx_shape::HC, HS = dgx_shape::HIDDEN, HD = HC * HS, RANK = d
 //   X_s = bf16(X_s + b * 2 sigmoid(inj_s / 4))   (unit weight when inj is null)
 // and is written back.
 // With SMEM_B, b is one row [2560] in shared memory (pf_moe_finalize_hc) and ldb is unused.
-template <bool COMBINE, bool SMEM_B = false>
+// With W16 (i.e. the BF16-weight path), xn is stored as BF16 [M][10240] instead of FP8: q
+// points to it (as bytes) and sx, ldsx are unused; the same xn values, unquantised.
+template <bool COMBINE, bool SMEM_B = false, bool W16 = false>
 __device__ __forceinline__ void hc_norm_body(bf16* X, int ldX, int M, const bf16* b, int ldb, const bf16* inj,
                                              const bf16* __restrict__ norm_w, float eps, uint8_t* __restrict__ q,
                                              float* __restrict__ sx, int ldsx, float* __restrict__ rrms) {
@@ -560,9 +621,15 @@ __device__ __forceinline__ void hc_norm_body(bf16* X, int ldX, int M, const bf16
             const float y = v[g][i] * r;
             xn[i] = stream::bf16_round(fmaf(y, __bfloat162float(norm_w[k + i]), y));
         }
+        if constexpr (W16) {
+            const __nv_bfloat162 o0 = __floats2bfloat162_rn(xn[0], xn[1]), o1 = __floats2bfloat162_rn(xn[2], xn[3]);
+            *reinterpret_cast<uint2*>(reinterpret_cast<bf16*>(q) + (size_t)m * HD + k) =
+                make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+        } else {
         const int kb = warp * NG + g;
         quant_group(xn, QK, q + (size_t)m * HD + kb * QK, sx + (size_t)kb * ldsx + m, sx + (size_t)(KSB + kb) * ldsx + m,
                     1.f);
+        }
     }
 }
 
@@ -578,6 +645,19 @@ pf_hc_combine_norm_quant(bf16* X, int ldX, int M, const bf16* b, int ldb, const 
                          const bf16* __restrict__ norm_w, float eps, uint8_t* __restrict__ q, float* __restrict__ sx,
                          int ldsx, float* __restrict__ rrms) {
     hc_norm_body<true>(X, ldX, M, b, ldb, inj, norm_w, eps, q, sx, ldsx, rrms);
+}
+
+// The BF16-weight path's twins: xn [M][10240] BF16 (pf::act_map_bf16 reads it for pf_hc_down_w16).
+extern "C" __global__ void __launch_bounds__(256)
+pf_hc_norm_w16(const bf16* X, int ldX, int M, const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ xn,
+               float* __restrict__ rrms) {
+    hc_norm_body<false, false, true>(const_cast<bf16*>(X), ldX, M, nullptr, 0, nullptr, norm_w, eps,
+                                     reinterpret_cast<uint8_t*>(xn), nullptr, 0, rrms);
+}
+extern "C" __global__ void __launch_bounds__(256)
+pf_hc_combine_norm_w16(bf16* X, int ldX, int M, const bf16* b, int ldb, const bf16* inj, const bf16* __restrict__ norm_w,
+                       float eps, bf16* __restrict__ xn, float* __restrict__ rrms) {
+    hc_norm_body<true, false, true>(X, ldX, M, b, ldb, inj, norm_w, eps, reinterpret_cast<uint8_t*>(xn), nullptr, 0, rrms);
 }
 
 // moe_pf_finalize fused with the next hc_pre's combine: one block of 256
@@ -636,13 +716,63 @@ pf_moe_finalize_hc(const bf16* y, const int* pos_of, const float* w, const bf16*
     __syncthreads();
     hc_norm_body<true, true>(X, ldX, M, reinterpret_cast<const bf16*>(brow), 0, inj, norm_w, eps, q, sx, ldsx, rrms);
 }
+// The BF16-weight path's twin: xn [M][10240] BF16 instead of FP8 q and sx. A copy of pf_moe_finalize_hc's body, not a
+// shared template: moving that kernel's body into a device function changed its SASS (instruction scheduling), and the
+// FP8 kernels must stay SASS-identical to v1.2/main.
+extern "C" __global__ void __launch_bounds__(256)
+pf_moe_finalize_hc_w16(const bf16* y, const int* pos_of, const float* w, const bf16* shared_y, int ld_shared,
+                       const float* shared_w, bf16* X, int ldX, int M, const bf16* inj, const bf16* __restrict__ norm_w,
+                       float eps, bf16* __restrict__ xn, float* __restrict__ rrms) {
+    constexpr int TOPK = dgx_shape::TOPK;
+    __shared__ __align__(16) uint16_t brow[HS];  // b as BF16 bits
+    pdl_wait();
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    for (int c8 = threadIdx.x; c8 < HS / 8; c8 += blockDim.x) {
+        const int c = c8 * 8;
+        float acc[8] = {};
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const size_t p = (size_t)(int)stream::ld_act_u32(pos_of + (size_t)m * TOPK + k);
+            const float wk = __uint_as_float(stream::ld_act_u32(w + (size_t)m * TOPK + k));
+            const uint4 v = stream::ld_act_u4(y + p * HS + c);
+            const uint32_t vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[2 * i] = __fadd_rn(acc[2 * i], __fmul_rn(wk, __uint_as_float(vv[i] << 16)));
+                acc[2 * i + 1] = __fadd_rn(acc[2 * i + 1], __fmul_rn(wk, __uint_as_float(vv[i] & 0xFFFF0000u)));
+            }
+        }
+        if (shared_y) {
+            const float sw = __uint_as_float(stream::ld_act_u32(shared_w + m));
+            const uint4 v = stream::ld_act_u4(shared_y + (size_t)m * ld_shared + c);
+            const uint32_t vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[2 * i] = __fadd_rn(acc[2 * i], __fmul_rn(sw, __uint_as_float(vv[i] << 16)));
+                acc[2 * i + 1] = __fadd_rn(acc[2 * i + 1], __fmul_rn(sw, __uint_as_float(vv[i] & 0xFFFF0000u)));
+            }
+        }
+        uint32_t o[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[2 * i], acc[2 * i + 1]);
+            o[i] = *reinterpret_cast<const uint32_t*>(&b2);
+        }
+        *reinterpret_cast<uint4*>(brow + c) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+    __syncthreads();
+    hc_norm_body<true, true, true>(X, ldX, M, reinterpret_cast<const bf16*>(brow), 0, inj, norm_w, eps,
+                                   reinterpret_cast<uint8_t*>(xn), nullptr, 0, rrms);
+}
 
 // down (+ inject): N = 328 (41 strips; inject rows 320..323, 324..327 padding)
 //   act[m][r] = bf16(silu(bf16(lora) / 4)) for r < 320,  inj[m][i] = bf16(.) for r = 320 + i.
-extern "C" __global__ void __launch_bounds__(NT, 1)
-pf_hc_down(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
-           int M, const float* __restrict__ swT, int ldsw, int S, bf16* act, int ldact, bf16* inj, int band) {
-    gemm_tile<BM, ST, PLAIN>(&amap, &bmap, sx, ldsx, M, HD, swT, ldsw, S, band DGX_RS_NULL, [&](const bf16* T, int m0, int tn) {
+template <bool BF>
+__device__ __forceinline__ void pf_hc_down_body(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx, int ldsx,
+                                                int M, const float* __restrict__ swT, int ldsw, int S, bf16* act, int ldact,
+                                                bf16* inj, int band) {
+    gemm_tile<BM, ST, PLAIN, BF>(amap, bmap, sx, ldsx, M, HD, swT, ldsw, S, band DGX_RS_NULL, [&](const bf16* T, int m0, int tn) {
         const int nout = S >= RANK / stream::STRIP_ROWS + 1 ? RANK + HC : RANK, n0 = tn * BN;  // 41 strips = down + inject
         for (int v = threadIdx.x; v < BM * (BN / 8); v += NT) {
             const int r = v / (BN / 8), c = (v % (BN / 8)) * 8, n = n0 + c;
@@ -663,14 +793,26 @@ pf_hc_down(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUt
         }
     });
 }
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_hc_down(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
+           int M, const float* __restrict__ swT, int ldsw, int S, bf16* act, int ldact, bf16* inj, int band) {
+    pf_hc_down_body<false>(&amap, &bmap, sx, ldsx, M, swT, ldsw, S, act, ldact, inj, band);
+}
+// BF16 weights: amap over xn [M][10240] BF16 (pf_hc_norm_w16 and twins), the weight through pf::weight_map_bf16.
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_hc_down_w16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, int M, int S, bf16* act,
+               int ldact, bf16* inj, int band) {
+    pf_hc_down_body<true>(&amap, &bmap, nullptr, 0, M, nullptr, 0, S, act, ldact, inj, band);
+}
 
 // up + gated mix: gate = bf16(act W_up^T) [M][10240];
 //   block_in[m][j] = bf16(1/4 sum_s sigmoid(gate_s[j]) * xn_s[j]),  xn as in pf_hc_norm_quant.
-extern "C" __global__ void __launch_bounds__(NT, 2)
-pf_hc_up(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
-         int M, const float* __restrict__ swT, int ldsw, const bf16* X, int ldX, const float* rrms,
-         const bf16* __restrict__ norm_w, bf16* block_in, int ldb, int band) {
-    gemm_tile<BM_UP, ST_UP, STREAMS>(&amap, &bmap, sx, ldsx, M, RANK, swT, ldsw, HC * BPolicy<STREAMS>::JS, band DGX_RS_NULL,
+template <bool BF>
+__device__ __forceinline__ void pf_hc_up_body(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx, int ldsx,
+                                              int M, const float* __restrict__ swT, int ldsw, const bf16* X, int ldX,
+                                              const float* rrms, const bf16* __restrict__ norm_w, bf16* block_in, int ldb,
+                                              int band) {
+    gemm_tile<BM_UP, ST_UP, STREAMS, BF>(amap, bmap, sx, ldsx, M, RANK, swT, ldsw, HC * BPolicy<STREAMS>::JS, band DGX_RS_NULL,
                     [&](const bf16* T, int m0, int tn) {
                         const int j0 = tn * 64;
                         // 1024 vectors (128 rows x 8) over 256 threads: each thread's 4
@@ -709,6 +851,19 @@ pf_hc_up(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUten
                             *reinterpret_cast<uint4*>(block_in + (size_t)m * ldb + j0 + c) = pack8(mix);
                         }
                     });
+}
+extern "C" __global__ void __launch_bounds__(NT, 2)
+pf_hc_up(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx, int ldsx,
+         int M, const float* __restrict__ swT, int ldsw, const bf16* X, int ldX, const float* rrms,
+         const bf16* __restrict__ norm_w, bf16* block_in, int ldb, int band) {
+    pf_hc_up_body<false>(&amap, &bmap, sx, ldsx, M, swT, ldsw, X, ldX, rrms, norm_w, block_in, ldb, band);
+}
+// BF16 weights: amap over act [M][320] BF16 (pf_hc_down_w16's output; pf::act_map_bf16 with 64-row boxes), the up
+// weight through pf::weight_map_bf16 with 8-strip boxes. No activation quantisation between down and up.
+extern "C" __global__ void __launch_bounds__(NT, 2)
+pf_hc_up_w16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, int M, const bf16* X,
+             int ldX, const float* rrms, const bf16* __restrict__ norm_w, bf16* block_in, int ldb, int band) {
+    pf_hc_up_body<true>(&amap, &bmap, nullptr, 0, M, nullptr, 0, X, ldX, rrms, norm_w, block_in, ldb, band);
 }
 
 // Experimental (off by default; turned on only if the prefill-path KL gate
@@ -765,10 +920,11 @@ pf_hc_up_q(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUt
 // Shared expert gate_up + SwiGLU (silu(gate) * up): the weight is gate_proj
 // (S/2 strips) then up_proj (S/2 strips), K = 2560;
 //   h[m][j] = bf16(silu(g) * u),  g = bf16(x Wg^T)[j], u = bf16(x Wu^T)[j],  j < S/2 * 8.
-extern "C" __global__ void __launch_bounds__(NT, 1)
-pf_gemm_swiglu(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx,
-               int ldsx, int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* h, int ldh, int band DGX_RS_PARAM) {
-    gemm_tile<BM, ST, PAIRS>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
+template <bool BF>
+__device__ __forceinline__ void pf_gemm_swiglu_body(const CUtensorMap* amap, const CUtensorMap* bmap, const float* sx,
+                                                    int ldsx, int M, int K, const float* __restrict__ swT, int ldsw, int S,
+                                                    bf16* h, int ldh, int band DGX_RS_PARAM) {
+    gemm_tile<BM, ST, PAIRS, BF>(amap, bmap, sx, ldsx, M, K, swT, ldsw, S, band DGX_RS_ARG, [&](const bf16* T, int m0, int tn) {
         const int NH = S / 2 * 8, j0 = tn * 128;  // 16 pairs x 8 columns per tile
         for (int v = threadIdx.x; v < BM * 16; v += NT) {
             const int r = v >> 4, c = (v & 15) * 8;
@@ -781,6 +937,16 @@ pf_gemm_swiglu(const __grid_constant__ CUtensorMap amap, const __grid_constant__
             *reinterpret_cast<uint4*>(h + (size_t)(m0 + r) * ldh + j0 + c) = pack8(o);
         }
     });
+}
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_gemm_swiglu(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, const float* sx,
+               int ldsx, int M, int K, const float* __restrict__ swT, int ldsw, int S, bf16* h, int ldh, int band DGX_RS_PARAM) {
+    pf_gemm_swiglu_body<false>(&amap, &bmap, sx, ldsx, M, K, swT, ldsw, S, h, ldh, band DGX_RS_ARG);
+}
+extern "C" __global__ void __launch_bounds__(NT, 1)
+pf_gemm_swiglu_w16(const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap bmap, int M, int K, int S,
+                   bf16* h, int ldh, int band DGX_RS_PARAM) {
+    pf_gemm_swiglu_body<true>(&amap, &bmap, nullptr, 0, M, K, nullptr, 0, S, h, ldh, band DGX_RS_ARG);
 }
 
 }  // namespace pf

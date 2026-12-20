@@ -208,7 +208,16 @@ fn main() -> anyhow::Result<()> {
     // prompt cut at pass_rows) or a decode round (max_rows). The PLE reserve is sized from it, so no prompt can
     // exhaust it.
     let round_bound = wc.pass_rows.min(max_ctx).max(max_rows);
-    let engine = CudaEngine::start(move || load::engine_from_dgxw_with_round_bound(&dir, &packed, opts, round_bound), wc)?;
+    let precision = cfg.str("qwen4_dense_precision").to_string();
+    let engine = CudaEngine::start(
+        move || {
+            let e = load::engine_from_dgxw_with_round_bound(&dir, &packed, opts, round_bound)?;
+            // The pack's dense format must be the setting's (Qwen4); the manifest is known only once the pack is read.
+            config::check_dense_pack(&precision, dgx_shapes::IS_QWEN4, e.weights.manifest.dense_bf16()).map_err(dgx_engine::Error::Other)?;
+            Ok(e)
+        },
+        wc,
+    )?;
     if wc.prefill_first {
         eprintln!("dgx-serve-cuda: prefill first (a prompt's passes run to their end while lanes decode)");
     } else {

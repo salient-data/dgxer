@@ -30,6 +30,28 @@ fn kv_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("DGX_KV_TRACE").is_some())
 }
 
+/// DGX_ADMIT_TRACE=1 (measurement only): an `[admit]` line each time the request at the front of the wait
+/// queue starts waiting for a new reason (see [`admit_skip_line`]) and one per admission (see [`admit_line`]).
+/// Unset: no line and no clock read. Separate from DGX_SERVE_DEBUG and DGX_KV_TRACE, whose lines it leaves unchanged.
+fn admit_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DGX_ADMIT_TRACE").is_some())
+}
+
+/// DGX_ADMIT_TRACE's skip line: request `id` (a prompt of `n` tokens, waiting `waited_ms`) stays queued for `why`.
+/// `rows` of `budget` are the open packed pass's rows so far; `need` is what the fit check charges the prompt (its
+/// full length less the token the first round feeds, before any prefix-cache lookup).
+#[allow(clippy::too_many_arguments)]
+fn admit_skip_line(id: u64, why: &str, n: usize, waited_ms: u64, rows: usize, budget: usize, busy: usize, waiting: usize) -> String {
+    format!("[admit] skip req {id} {why}: prompt {n} tokens, need {} rows, pass rows {rows} of {budget}, waited {waited_ms} ms, lanes busy {busy}, waiting {waiting}", n.saturating_sub(1))
+}
+
+/// DGX_ADMIT_TRACE's admission line: the prompt's tokens, the rows restored from the prefix cache, the rows left to
+/// prefill, and the time from submission to admission.
+fn admit_line(id: u64, lane: usize, n: usize, restored: usize, rows: usize, waited_ms: u64) -> String {
+    format!("[admit] admit req {id} lane {lane}: prompt {n} tokens, restored {restored}, prefill rows {rows}, waited {waited_ms} ms")
+}
+
 macro_rules! dbg_line {
     ($($a:tt)*) => {
         if debug() {
@@ -142,12 +164,15 @@ struct Req {
     /// The request's place in the wait queue: held until admission takes it,
     /// dropped with the request if it never runs.
     ticket: Option<WaitTicket>,
+    /// DGX_ADMIT_TRACE only: when the worker received the request (None with the trace off: no clock read).
+    arrived: Option<std::time::Instant>,
 }
 
 impl Req {
     fn new(id: RequestId, r: GenerateRequest, tx: mpsc::UnboundedSender<EngineEvent>, cached: Arc<AtomicUsize>, ticket: WaitTicket) -> Self {
         let seed = r.params.seed.unwrap_or(id.wrapping_mul(0x2545f4914f6cdd1d));
-        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket) }
+        let arrived = admit_trace().then(std::time::Instant::now);
+        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket), arrived }
     }
 
     fn end(&self, reason: FinishReason) {
@@ -249,6 +274,8 @@ struct Worker {
     layer_credit: usize,
     /// DGX_KV_TRACE: admissions refused for pages since the last admission.
     kv_nopages: u64,
+    /// DGX_ADMIT_TRACE: the (request, reason) of the last skip line, so a request logs once per reason change.
+    admit_last: Option<(RequestId, &'static str)>,
     /// The round driver's next round when the counters were last published.
     counted_round: u32,
     /// With `first_round_ahead`: two rounds stay queued until this many rounds have
@@ -519,6 +546,7 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         pf: Vec::new(),
         layer_credit: 0,
         kv_nopages: 0,
+        admit_last: None,
         counted_round: 0,
         first_round_until: None,
         trace,
@@ -535,6 +563,10 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
     };
     // Warm-up done: /health answers 200 from here on (while this thread runs).
     counts.ready.store(true, Ordering::Release);
+    let loop_trace = dgx_ple::trace::ple_trace();
+    if loop_trace || admit_trace() {
+        dgx_ple::trace::init();
+    }
     loop {
         if let Some(why) = w.ple_failure() {
             w.reader_failed(why);
@@ -577,12 +609,23 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         w.poll_inserts()?;
         // A PLE reader failure surfaces as an error from any of these (a refused submission) or, with nothing
         // submitted, through its failure cell: either way the worker fails every request and exits the process.
+        // DGX_PLE_TRACE: the three calls' times, as a [loop-t] line when together they reach LOOP_MIN_MS.
+        let lt0 = loop_trace.then(std::time::Instant::now);
         let r = w.admit().map_err(anyhow::Error::from);
         w.check_reader(r)?;
+        let lt1 = loop_trace.then(std::time::Instant::now);
         let r = w.prefill().map_err(anyhow::Error::from);
         w.check_reader(r)?;
+        let lt2 = loop_trace.then(std::time::Instant::now);
         let r = if w.mr.is_some() { w.spec_round().map(|_| ()).map_err(anyhow::Error::from) } else { w.step_round().map(|_| ()).map_err(anyhow::Error::from) };
         w.check_reader(r)?;
+        if let (Some(t0), Some(t1), Some(t2)) = (lt0, lt1, lt2) {
+            let t3 = std::time::Instant::now();
+            let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+            if ms(t0, t3) >= dgx_ple::trace::LOOP_MIN_MS {
+                eprintln!("{}", dgx_ple::trace::loop_line(dgx_ple::trace::ms_at(t3), ms(t0, t3), ms(t0, t1), ms(t1, t2), ms(t2, t3)));
+            }
+        }
         let running = w.lanes.iter().flatten().filter(|r| !matches!(r.kind, Kind::Round { stopping: Some(_) })).count() + w.pf.iter().filter(|p| !p.cancelled).count();
         counts.running.store(running, Ordering::Relaxed);
         counts.waiting.store(w.waiting.len(), Ordering::Relaxed);
@@ -805,10 +848,32 @@ impl Worker {
     /// Admits the first waiting request if no pass is open and a lane is free.
     /// With batch admission, also every next one that gets a lane and fits in the
     /// same pass, and opens one packed pass over them.
+    /// DGX_ADMIT_TRACE: logs why the front waiting request stays queued, once per (request, reason) change.
+    /// Reads only the request's length and arrival time: never the prefix cache (a lookup touches its recency).
+    fn note_skip(&mut self, why: &'static str, rows: usize) {
+        if !admit_trace() {
+            return;
+        }
+        let Some(r) = self.waiting.front() else { return };
+        if self.admit_last == Some((r.id, why)) {
+            return;
+        }
+        self.admit_last = Some((r.id, why));
+        let waited = r.arrived.map_or(0, |a| a.elapsed().as_millis() as u64);
+        let budget = self.cfg.pass_rows.min(self.eng.options().max_ctx);
+        let busy = self.lanes.iter().filter(|l| l.is_some()).count();
+        eprintln!("{}", admit_skip_line(r.id, why, r.prompt.len(), waited, rows, budget, busy, self.waiting.len()));
+        eprintln!("{}", dgx_ple::trace::admit_t_line(dgx_ple::trace::ms(), r.id, Some(why)));
+    }
+
     fn admit(&mut self) -> anyhow::Result<()> {
         // A pass opens with at most one round queued (MultiRound::pump_max; the
         // worker then keeps it at one while the pass is open).
         if !self.pf.is_empty() || self.mr.as_ref().is_some_and(|m| m.in_flight() > 1) {
+            if admit_trace() {
+                let rows = self.pf.iter().map(|p| p.pass_rows).sum();
+                self.note_skip(if self.pf.is_empty() { "rounds in flight" } else { "pass open" }, rows);
+            }
             return Ok(());
         }
         // With first_round_ahead, no pass opens before the started lanes' first running round is launched, whatever
@@ -816,6 +881,7 @@ impl Worker {
         if let Some(m) = &self.mr
             && first_round_wait(self.first_round_until, m.rounds_launched(), self.lanes.iter().flatten().any(|r| matches!(r.kind, Kind::Round { stopping: None })))
         {
+            self.note_skip("first round wait", 0);
             return Ok(());
         }
         let max_ctx = self.eng.options().max_ctx;
@@ -835,6 +901,7 @@ impl Worker {
             // A further prompt joins only if all of it fits in the pass (a prefix hit
             // only shortens it), so that its pass ends where a solo prefill's would.
             if !self.pf.is_empty() && rows + req.prompt.len() - 1 > budget {
+                self.note_skip("pass fit", rows);
                 break;
             }
             // Worst-case pages (prompt + max_tokens): an admitted request never runs the
@@ -843,6 +910,7 @@ impl Worker {
             // A follow-up of a turn whose insert check is still running waits for it (poll_inserts, next loop).
             if waits_for_pending(&req.prompt, &self.pending) {
                 dbg_line!("admit req {}: waits for a pending insert check", req.id);
+                self.note_skip("pending insert", rows);
                 break;
             }
             // A pending lane holds pages that its check's answer frees or caches: the engine is not idle.
@@ -856,7 +924,10 @@ impl Worker {
             }
             let adm = match admitted {
                 Ok(a) => a,
-                Err(AdmitError::NoLane) => break,
+                Err(AdmitError::NoLane) => {
+                    self.note_skip("no lane", rows);
+                    break;
+                }
                 Err(AdmitError::NoPages) if busy => {
                     if kv_trace() {
                         if self.kv_nopages == 0 {
@@ -865,6 +936,7 @@ impl Worker {
                         }
                         self.kv_nopages += 1;
                     }
+                    self.note_skip("no pages", rows);
                     break;
                 }
                 Err(e) => {
@@ -910,6 +982,11 @@ impl Worker {
             }
             // The prompt but its last token, which the first round feeds.
             let end = req.prompt.len() - 1;
+            if admit_trace() {
+                let waited = req.arrived.map_or(0, |a| a.elapsed().as_millis() as u64);
+                eprintln!("{}", admit_line(req.id, lane, req.prompt.len(), from, end - from, waited));
+                eprintln!("{}", dgx_ple::trace::admit_t_line(dgx_ple::trace::ms(), req.id, None));
+            }
             let p = Prefilling { lane, req, from, end, snapshots: adm.snapshots, pass_rows: 0, cancelled: false, restored_to_end: end == from };
             if end == from {
                 // Restored up to its last token: nothing to prefill.
@@ -923,6 +1000,7 @@ impl Worker {
             self.pf.push(p);
             // A prompt longer than one pass is prefilled alone, pass by pass.
             if !self.packing() || end - from > budget {
+                self.note_skip(if self.packing() { "long prompt alone" } else { "not packing" }, rows);
                 break;
             }
         }
@@ -2877,5 +2955,31 @@ mod first_round_tests {
         assert!(first_round_due(Some(804), 803));
         assert!(!first_round_due(Some(804), 804));
         assert!(!first_round_due(Some(804), 805));
+    }
+}
+
+/// DGX_ADMIT_TRACE's line formats: log parsers depend on these exact strings.
+#[cfg(test)]
+mod admit_trace_tests {
+    use super::*;
+
+    #[test]
+    fn skip_line_format() {
+        assert_eq!(
+            admit_skip_line(7, "pass fit", 12289, 431, 10000, 16384, 3, 2),
+            "[admit] skip req 7 pass fit: prompt 12289 tokens, need 12288 rows, pass rows 10000 of 16384, waited 431 ms, lanes busy 3, waiting 2"
+        );
+        assert_eq!(
+            admit_skip_line(1, "no lane", 0, 0, 0, 16384, 0, 1),
+            "[admit] skip req 1 no lane: prompt 0 tokens, need 0 rows, pass rows 0 of 16384, waited 0 ms, lanes busy 0, waiting 1"
+        );
+    }
+
+    #[test]
+    fn admit_line_format() {
+        assert_eq!(
+            admit_line(7, 2, 12289, 10240, 2048, 512),
+            "[admit] admit req 7 lane 2: prompt 12289 tokens, restored 10240, prefill rows 2048, waited 512 ms"
+        );
     }
 }

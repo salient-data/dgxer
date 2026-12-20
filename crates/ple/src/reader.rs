@@ -283,6 +283,8 @@ impl PleReader {
             raw: raw.clone(),
             local: ReaderStats::default(),
             fatal: None,
+            trace: crate::trace::ple_trace(),
+            trace_last: crate::trace::PleDelta::default(),
         };
         let cpu = params.cpu;
         let failure = Arc::new(ReaderFailure::default());
@@ -613,6 +615,8 @@ struct Active {
     n: usize,
     done: usize,
     submitted: Instant,
+    /// When publication began (DGX_PLE_TRACE only).
+    begun: Option<Instant>,
 }
 
 struct Round {
@@ -644,6 +648,10 @@ struct Worker {
     local: ReaderStats,
     /// An error found inside placement, returned by `run` at the end of the iteration.
     fatal: Option<ReaderError>,
+    /// DGX_PLE_TRACE: a `[ple]` line per completed round ([`crate::trace::ple_line`]).
+    trace: bool,
+    /// The cumulative counts at the previous `[ple]` line.
+    trace_last: crate::trace::PleDelta,
 }
 
 const NO_ENTRY: u32 = u32::MAX;
@@ -766,7 +774,8 @@ impl Worker {
         let r = self.rounds.pop_front().unwrap();
         self.table.begin(r.version, r.rows.len());
         self.last_published = r.version;
-        self.active = Some(Active { version: r.version, n: r.rows.len(), done: 0, submitted: r.submitted });
+        let begun = self.trace.then(Instant::now);
+        self.active = Some(Active { version: r.version, n: r.rows.len(), done: 0, submitted: r.submitted, begun });
         for (i, &row) in r.rows.iter().enumerate() {
             self.touch(row, r.version, i as u32, false);
         }
@@ -796,6 +805,23 @@ impl Worker {
         self.local.evictions = self.cache.evictions;
         self.local.overflow_placed = self.cache.overflow_placed;
         *self.stats.lock().unwrap() = self.local.clone();
+        if let Some(begun) = a.begun {
+            let now = Instant::now();
+            let l = &self.local;
+            let cur = crate::trace::PleDelta { hits: l.hits, misses: l.misses, reads: l.reads, evictions: l.evictions, overflow: l.overflow_placed };
+            let p = self.trace_last;
+            let d = crate::trace::PleDelta {
+                hits: cur.hits - p.hits,
+                misses: cur.misses - p.misses,
+                reads: cur.reads - p.reads,
+                evictions: cur.evictions - p.evictions,
+                overflow: cur.overflow - p.overflow,
+            };
+            self.trace_last = cur;
+            let queued = begun.saturating_duration_since(a.submitted).as_secs_f64() * 1e6;
+            let read = now.saturating_duration_since(begun).as_secs_f64() * 1e6;
+            eprintln!("{}", crate::trace::ple_line(a.version, a.n, crate::trace::ms_at(now), queued, read, us, d));
+        }
     }
 
     fn submit(&mut self) -> Result<(), ReaderError> {

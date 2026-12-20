@@ -1,0 +1,10 @@
+dry run: nothing will be changed
+installing dgxer v1.1.1 (qwen4) into <W>/home/.local
+install.sh: requirement: an aarch64 (arm64) host is required, as on a DGX Spark (this host is x86_64)
+install.sh: requirement: nvidia-smi was not found: the NVIDIA driver is required, with a GB10 GPU
+install.sh: requirement: nvcc was not found (looked in <W>/cuda/bin and PATH): CUDA 13.0 or newer is required; set CUDA_HOME if it is elsewhere
+install.sh: requirement: 20 GiB of free disk is required at <W>/home, which has 0 GiB free (--model qwen4). Why: a model's release build directory measured 2.1-3.2 GB while it builds, and the floor adds room for the sources, Rust's crates, the binaries and the previous version kept for --rollback
+install.sh: requirement: 100 GiB of memory is required (this host has 7 GiB)
+install.sh: requirement: missing tools: git. Install them, then run this script again: sudo apt-get install -y git curl build-essential
+install.sh: 6 requirement(s) not met; nothing was changed
+rc=1

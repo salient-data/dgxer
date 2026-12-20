@@ -1,0 +1,14 @@
+dry run: nothing will be changed
+would ask: Remove <W>/home/.local/share/dgxer and its links in <W>/home/.local/bin? [y/N]
+would run: rm -f <W>/home/.local/bin/dgx-serve
+would run: rm -f <W>/home/.local/bin/dgx-serve-cuda
+would run: rm -f <W>/home/.local/bin/dgx-serve-cuda-qwen38
+would run: rm -f <W>/home/.local/bin/dgx-serve-cuda-qwen4
+would run: rm -f <W>/home/.local/bin/dgx-serve-qwen38
+would run: rm -f <W>/home/.local/bin/dgx-serve-qwen4
+would run: rm -f <W>/home/.local/bin/dgx-weights
+would run: rm -f <W>/home/.local/bin/dgx-weights-qwen38
+would run: rm -f <W>/home/.local/bin/dgx-weights-qwen4
+would run: rm -rf <W>/home/.local/share/dgxer
+Uninstalled. Rust (rustup self uninstall) and downloaded models (the Hugging Face cache) are left as they were.
+rc=0

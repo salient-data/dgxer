@@ -198,6 +198,8 @@ struct Kernels {
     gemv_in_m64: Option<Function>,
     proj_out: [Function; 3],
     lm_head: [Function; 3],
+    /// The names `hc_pre`, `gemv_in`, `gemv_in_m64`, `proj_out` and `lm_head` were loaded from.
+    dense_names: DenseNames,
     gdn: Function,
     /// rc48-l64w: `gdn_step_gs`, `qsa_attend_*_gs` and `qsa_attend_merge_gs`, used by forwards of fewer rows than
     /// sequences (the speculative round's, with idle lanes) unless `DGX_GRID_STRIDE=0` (`gs` false).
@@ -239,13 +241,74 @@ struct Kernels {
     attend_smem: u32,
 }
 
+/// The kernel names [`Kernels`]' dense handles were loaded from (per row variant m8 / m16 / m32), so the bf16 dense
+/// mode's dispatch log names the handle each launch uses.
+struct DenseNames {
+    hc_pre: [&'static std::ffi::CStr; 3],
+    gemv_in: [&'static std::ffi::CStr; 3],
+    gemv_in_m64: Option<&'static std::ffi::CStr>,
+    proj_out: [&'static std::ffi::CStr; 3],
+    lm_head: [&'static std::ffi::CStr; 3],
+}
+
+/// Which decode dense GEMV and hc_pre kernels the weights' target entries need: the FP8 kernels, their `_x2`
+/// variants (an FP8x2 pack, [`Manifest::dense_x2`](dgx_loader::Manifest::dense_x2)) or their `_bf16` variants (a
+/// native BF16 pack, the bf16 dense mode, [`Manifest::dense_bf16`](dgx_loader::Manifest::dense_bf16)). All take the
+/// same arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseKernels {
+    Fp8,
+    X2,
+    Bf16,
+}
+
+impl DenseKernels {
+    /// The kernels a pack's manifest needs.
+    pub fn of(m: &dgx_loader::Manifest) -> Self {
+        if m.dense_bf16() {
+            DenseKernels::Bf16
+        } else if m.dense_x2() {
+            DenseKernels::X2
+        } else {
+            DenseKernels::Fp8
+        }
+    }
+}
+
 impl Kernels {
-    /// `x2`: the weights' target dense GEMV entries are FP8x2 ([`Manifest::dense_x2`](dgx_loader::Manifest::dense_x2)).
-    fn load(m: &Arc<Module>, o: &Options, x2: bool) -> Result<Self> {
+    /// `dk`: the format of the weights' target dense GEMV entries ([`DenseKernels::of`]).
+    fn load(m: &Arc<Module>, o: &Options, dk: DenseKernels) -> Result<Self> {
         let f = |n: &std::ffi::CStr| m.function(n);
         let three = |a: [&std::ffi::CStr; 3]| -> Result<[Function; 3]> { Ok([f(a[0])?, f(a[1])?, f(a[2])?]) };
-        let (hc_names, hc_smem) =
-            if x2 { (names::HC_PRE_X2, dense::HC_PRE_X2_SMEM_BYTES) } else { (names::HC_PRE, dense::HC_PRE_SMEM_BYTES) };
+        let (hc_names, hc_smem) = match dk {
+            DenseKernels::X2 => (names::HC_PRE_X2, dense::HC_PRE_X2_SMEM_BYTES),
+            DenseKernels::Bf16 => (names::HC_PRE_BF16, dense::HC_PRE_SMEM_BYTES),
+            DenseKernels::Fp8 => (names::HC_PRE, dense::HC_PRE_SMEM_BYTES),
+        };
+        // The names each dense handle is loaded from, kept beside the handles (DenseNames) for the dispatch log.
+        let dense_names = DenseNames {
+            hc_pre: hc_names,
+            gemv_in: match dk {
+                DenseKernels::X2 => names::GEMV_IN_X2,
+                DenseKernels::Bf16 => names::GEMV_IN_BF16,
+                DenseKernels::Fp8 => names::GEMV_IN,
+            },
+            gemv_in_m64: match dk {
+                DenseKernels::X2 => None,
+                DenseKernels::Bf16 => Some(names::GEMV_IN_BF16_M64G8),
+                DenseKernels::Fp8 => Some(names::GEMV_IN_M64G8),
+            },
+            proj_out: match dk {
+                DenseKernels::X2 => names::GEMV_PROJ_OUT_X2,
+                DenseKernels::Bf16 => names::GEMV_PROJ_OUT_BF16,
+                DenseKernels::Fp8 => names::GEMV_PROJ_OUT,
+            },
+            lm_head: match dk {
+                DenseKernels::X2 => names::GEMV_LM_HEAD_X2,
+                DenseKernels::Bf16 => names::GEMV_LM_HEAD_BF16,
+                DenseKernels::Fp8 => names::GEMV_LM_HEAD,
+            },
+        };
         let hc_pre = three(hc_names)?;
         for k in &hc_pre {
             k.set_max_dynamic_shared_mem(hc_smem)?;
@@ -305,10 +368,14 @@ impl Kernels {
             combine: f(names::FWD_COMBINE)?,
             hc_pre,
             hc_smem,
-            gemv_in: three(if x2 { names::GEMV_IN_X2 } else { names::GEMV_IN })?,
-            gemv_in_m64: if x2 { None } else { Some(f(names::GEMV_IN_M64G8)?) },
-            proj_out: three(if x2 { names::GEMV_PROJ_OUT_X2 } else { names::GEMV_PROJ_OUT })?,
-            lm_head: three(if x2 { names::GEMV_LM_HEAD_X2 } else { names::GEMV_LM_HEAD })?,
+            gemv_in: three(dense_names.gemv_in)?,
+            gemv_in_m64: match dense_names.gemv_in_m64 {
+                Some(n) => Some(f(n)?),
+                None => None,
+            },
+            proj_out: three(dense_names.proj_out)?,
+            lm_head: three(dense_names.lm_head)?,
+            dense_names,
             gdn,
             gdn_gs,
             qsa_attend_gs,
@@ -335,13 +402,15 @@ impl Kernels {
             ple_conv: f(names::PLE_CONV)?,
             ple_commit: f(names::PLE_COMMIT)?,
             nonfinite_scan: f(names::NONFINITE_SCAN)?,
-            moe: MoeKernels::load(m)?,
+            // A bf16 dense pack's shared experts are T16: moe_experts_w16 (MoeKernels::w16).
+            moe: if dk == DenseKernels::Bf16 { MoeKernels::load(m)?.with_bf16(m)? } else { MoeKernels::load(m)? },
             score_smem,
             attend_smem,
         })
     }
 }
 
+#[track_caller] // DGX_MEM_TRACE names the line that called zeros, not this one.
 fn zeros<T: Copy>(ctx: &Arc<Context>, n: usize) -> Result<DeviceBuffer<T>> {
     let mut b = DeviceBuffer::alloc(ctx, n.max(1))?;
     b.memset_u8(0)?;
@@ -501,6 +570,8 @@ pub struct Engine {
     pub weights: Weights,
     opts: Options,
     k: Kernels,
+    /// The dense kernels the pack needs ([`DenseKernels::of`]); prefill dispatches on it too.
+    dk: DenseKernels,
     moe: MoeScratch,
     layer_types: Vec<LayerType>,
     gdn_index: Vec<Option<usize>>,
@@ -567,7 +638,8 @@ impl Engine {
     ) -> Result<Self> {
         let max_rows = opts.max_rows;
         let stream = Stream::new(&ctx)?;
-        let k = Kernels::load(&module, &opts, weights.manifest.dense_x2())?;
+        let dk = DenseKernels::of(&weights.manifest);
+        let k = Kernels::load(&module, &opts, dk)?;
         let r = opts.max_rows;
         // Rows of one forward, over all its sequences, up to FWD_MAX_ROWS: the dense kernels take
         // up to 32 per launch and run larger forwards in `dense_piece`-row pieces. QSA attends at
@@ -701,6 +773,7 @@ impl Engine {
             weights,
             opts,
             k,
+            dk,
             moe,
             layer_types,
             gdn_index,
@@ -783,6 +856,69 @@ impl Engine {
             for &p in row {
                 eat(&kv[(qi * pages + p as usize) * kvp..][..kvp]);
                 eat(&ck[(qi * pages + p as usize) * ckp..][..ckp]);
+            }
+        }
+        Ok(h)
+    }
+
+    /// [`lane_fingerprint`](Self::lane_fingerprint) over exactly the first `rows` written rows, copying only lane
+    /// `lane`'s slots and pages (tests): the GDN state, conv window and pending rows, the indexer ring and PLE
+    /// history as there, then in every QSA layer the KV rows 0..rows of every KV head (page layout
+    /// [NKV][PAGE][2 HEAD_DIM], qsa_prefill.cu) and the compressed keys of complete 4-row groups (16 a page). Bytes
+    /// past `rows` in the last page (stale from an earlier use of the page) are not hashed, and the pool is never
+    /// copied whole. At a multiple of PAGE rows it eats the same bytes in the same order as lane_fingerprint.
+    /// Not cleared by reset: gdn_pend (hashed whole, as there).
+    pub fn lane_fingerprint_rows(&self, lane: usize, rows: usize) -> Result<u64> {
+        self.stream.synchronize()?;
+        let mut h = 0xcbf29ce484222325u64;
+        let mut eat = |b: &[u8]| {
+            for &x in b {
+                h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+            }
+        };
+        let lanes = self.st.lanes;
+        let bytes16 = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let slot = |buf: &DeviceBuffer<u16>, n: usize, g: usize| -> Result<Vec<u16>> {
+            let mut v = vec![0u16; n];
+            buf.copy_range_to_host((g * lanes + lane) * n, &mut v)?;
+            Ok(v)
+        };
+        for (buf, n) in [(&self.st.gdn_state, GDN_STATE), (&self.st.gdn_conv, GDN_CONV), (&self.st.gdn_pend, GDN_PEND)] {
+            for g in 0..buf.len() / (lanes * n) {
+                eat(&bytes16(&slot(buf, n, g)?));
+            }
+        }
+        for qi in 0..self.st.ring.len() / (lanes * RING) {
+            eat(&bytes16(&slot(&self.st.ring, RING, qi)?));
+        }
+        let mut hist = vec![0u16; HIST];
+        self.b.hist.copy_range_to_host(lane * HIST, &mut hist)?;
+        eat(&bytes16(&hist));
+        let n_pages = rows.div_ceil(PAGE);
+        let mut row = vec![0i32; n_pages];
+        self.st.table.copy_range_to_host(lane * self.st.pages_per_lane, &mut row)?;
+        let (kv_elem, ix_elem, pages) = (if self.opts.kv_fp8 { 1 } else { 2 }, if self.opts.ix_fp8 { 1 } else { 2 }, self.st.pages);
+        // A page is [NKV][PAGE][2 HEAD_DIM] (K | V per head row): qsa_prefill.cu's ((page NKV + h) PAGE + row) ROWB,
+        // ROWB = 2 HD esz; the same bytes as the pool's 2 PAGE KV_ROW per page.
+        let (nkv, rowb) = (dgx_shapes::NKV, 2 * dgx_shapes::HEAD_DIM * kv_elem);
+        let (kvp, ckp) = (2 * PAGE * KV_ROW * kv_elem, 16 * 128 * ix_elem);
+        debug_assert_eq!(kvp, nkv * PAGE * rowb);
+        let ck_e = ckp / 16;
+        for qi in 0..self.st.kv.len() / (pages * kvp) {
+            for (i, &p) in row.iter().enumerate() {
+                let used = (rows - i * PAGE).min(PAGE);
+                let base = (qi * pages + p as usize) * kvp;
+                for head in 0..nkv {
+                    let mut v = vec![0u8; used * rowb];
+                    self.st.kv.copy_range_to_host(base + head * PAGE * rowb, &mut v)?;
+                    eat(&v);
+                }
+                let groups = used / 4;
+                if groups > 0 {
+                    let mut c = vec![0u8; groups * ck_e];
+                    self.st.ck.copy_range_to_host((qi * pages + p as usize) * ckp, &mut c)?;
+                    eat(&c);
+                }
             }
         }
         Ok(h)
@@ -1300,6 +1436,13 @@ impl Engine {
 
     /// The per-channel FP8 row scales of weight `name` (`{name}_rowscales`, Qwen4 checkpoints), or 0 when it has
     /// none. Always 0 in Qwen3.8 builds, whose kernels take no row-scale parameter (kernels/shapes.cuh DGX_RS_*).
+    /// [`dgx_kernels::bf16_reached`] for `kernel` on a bf16 dense pack; nothing otherwise.
+    pub(crate) fn bf16_reached(&self, kernel: &'static std::ffi::CStr) {
+        if self.dk == DenseKernels::Bf16 {
+            dgx_kernels::bf16_reached(kernel);
+        }
+    }
+
     pub(crate) fn rs(&self, name: &str) -> CUdeviceptr {
         if !dgx_shapes::IS_QWEN4 {
             return 0;
@@ -1542,6 +1685,7 @@ impl Engine {
         let (bp, ldb, eps) = (self.b.block_in.device_ptr() + (r0 * HID * 2) as u64, HID as i32, EPS);
         let (pp, rp, ap, barp) = (self.b.hc_p.device_ptr(), self.b.hc_rrms.device_ptr(), self.b.hc_act.device_ptr(), self.b.hc_bar.device_ptr());
         let cfg = self.cfg((dense::GRID, 1, 1), dense::HC_PRE_THREADS, self.k.hc_smem);
+        self.bf16_reached(self.k.dense_names.hc_pre[v]);
         unsafe {
             self.stream.launch(
                 &self.k.hc_pre[v],
@@ -1567,10 +1711,12 @@ impl Engine {
             let (xp, op) = (self.b.block_in.device_ptr(), self.b.proj.device_ptr());
             let (ldx, mm, ldo) = (HID as i32, r as i32, ldo as i32);
             let cfg = self.cfg((dense::GRID, 1, 1), dense::IN_THREADS, 0);
+            self.bf16_reached(self.k.dense_names.gemv_in_m64.expect("gemv_in_m64 is loaded from gemv_in_m64's name"));
             unsafe { dgx_gpu::launch_plus!(self.stream, k64, &cfg, q4, rs; wp, sp, strips, xp, ldx, mm, op, ldo)? };
             return Ok(());
         }
         for (r0, r) in self.dense_pieces(r) {
+            self.bf16_reached(self.k.dense_names.gemv_in[dense::variant(r)]);
             let xp = self.b.block_in.device_ptr() + (r0 * HID * 2) as u64;
             let op = self.b.proj.device_ptr() + (r0 * ldo * 2) as u64;
             let (ldx, mm, ldo) = (HID as i32, r as i32, ldo as i32);
@@ -1584,6 +1730,7 @@ impl Engine {
         let (wp, sp) = (self.w(w), self.w(&format!("{w}_scales")));
         let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(w));
         for (r0, r) in self.dense_pieces(r) {
+            self.bf16_reached(self.k.dense_names.proj_out[dense::variant(r)]);
             let (xp, ldx, mm) = (self.b.core.device_ptr() + (r0 * CORE * 2) as u64, CORE as i32, r as i32);
             let (big, ldbig) = (self.b.x.device_ptr() + (r0 * XW * 2) as u64, XW as i32);
             let (ip, ldi) = (self.b.inj_attn.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64, dgx_shapes::HC as i32);
@@ -1897,6 +2044,7 @@ impl Engine {
         // Columns at or above the tokenizer's id limit come out as -inf (kernels/gemv.cu lm_head_body).
         let real_vocab = self.opts.real_vocab.min(VOCAB) as i32;
         for (r0, r) in self.dense_pieces(r) {
+            self.bf16_reached(self.k.dense_names.lm_head[dense::variant(r)]);
             let (bi, ldb, mm) = (self.b.block_in.device_ptr() + (r0 * HID * 2) as u64, HID as i32, r as i32);
             let (lg, ldl) = (self.b.logits.device_ptr() + (r0 * VOCAB * 4) as u64, VOCAB as i32);
             let (ck, ci, stp, ctr) = (self.b.lm_key.device_ptr(), self.b.lm_idx.device_ptr(), self.b.lm_stats.device_ptr(), self.b.lm_ctr.device_ptr());
@@ -1917,5 +2065,40 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kernel_load {
+    use super::*;
+
+    /// The decode kernel table loads, with every shared memory attribute it sets, for both KV formats and
+    /// both dense packings, without weights. Before the fix, Qwen3.8 with BF16 KV failed here (qsa_attend_kv16_gs).
+    #[test]
+    #[ignore = "launches CUDA: run under the GPU lock"]
+    fn kernels_load_for_both_kv_formats() {
+        let ctx = Context::new(0).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+        let mut bad = Vec::new();
+        // The FP8 and x2 lines keep their existing text (gssmem/fx-check.py parses them); the bf16 lines follow.
+        for kv_fp8 in [true, false] {
+            for x2 in [false, true] {
+                let o = Options { kv_fp8, ..Options::default() };
+                let r = Kernels::load(&module, &o, if x2 { DenseKernels::X2 } else { DenseKernels::Fp8 });
+                println!("Kernels::load kv_fp8 {kv_fp8} x2 {x2}: {}", match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}") });
+                if r.is_err() {
+                    bad.push((kv_fp8, if x2 { "x2" } else { "fp8" }));
+                }
+            }
+        }
+        for kv_fp8 in [true, false] {
+            let o = Options { kv_fp8, ..Options::default() };
+            let r = Kernels::load(&module, &o, DenseKernels::Bf16);
+            println!("Kernels::load kv_fp8 {kv_fp8} bf16: {}", match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}") });
+            if r.is_err() {
+                bad.push((kv_fp8, "bf16"));
+            }
+        }
+        assert!(bad.is_empty(), "Kernels::load failed for (kv_fp8, dense) {bad:?}");
     }
 }

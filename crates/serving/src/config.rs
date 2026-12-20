@@ -179,13 +179,13 @@ pub static SETTINGS: &[Setting] = &[
     row("chat_template", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Chat template file (Jinja). Unset: chat_template.jinja in the checkpoint directory."),
     row("tokenizer", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Tokenizer file (Hugging Face tokenizer.json format). Unset: tokenizer.json in the checkpoint directory."),
     row("qwen4_default_effort", Kind::Enum(&["off", "low", "high", "xhigh"]), "high", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body)", "Qwen4 only: the reasoning effort when a request sets neither reasoning_effort nor enable_thinking. Operator decision 12-15: high."),
-    row("qwen4_dense_precision", Kind::Enum(&["fp8", "bf16"]), "fp8", B, "crates/serving/src/config.rs (check_qwen4_dense_precision); crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Qwen4 only: the precision of the BF16 weights outside the routed experts: the dense weights and the MTP experts. fp8: both packed to FP8 128x128 blocks, the operator-approved 8-bit compression (today's behaviour); bf16: refused at startup, it needs native BF16 kernels planned for v1.2. A Qwen3.8 build ignores it, as it ignores the other qwen4_ settings."),
+    row("qwen4_dense_precision", Kind::Enum(&["fp8", "bf16"]), "fp8", B, "crates/serving/src/config.rs (check_qwen4_dense_precision); crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Qwen4 only: the precision of the BF16 weights outside the routed experts: the dense weights and the MTP experts. fp8: both packed to FP8 128x128 blocks, the operator-approved 8-bit compression (today's behaviour); bf16: both kept BF16 (the MTP head's dense weights stay FP8), served from a native BF16 dense pack (weights cold --dense-bf16-native); a pack of the other format is refused at startup. A Qwen3.8 build ignores it, as it ignores the other qwen4_ settings."),
     row("max_model_len", int(1, BIG), "262144", B, "crates/serving/src/bin/dgx-serve-cuda.rs:106 (main)", "The server's max_model_len and the engine's context per lane; at most 262,144 (a kernel ceiling, fixed at build).").with_aliases(&[Alias { flag: "--max-ctx", value: None }]),
     row("api_key", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:128 (main)", "API key every route but /health requires. Unset: no key. Prefer api_key_file.").redacted(),
     row("api_key_file", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:129 (main)", "File holding the API key (trimmed); wins over api_key."),
     row("max_body_bytes", int(1, BIG), "67108864", E, "crates/server/src/api.rs:99 (max_body_bytes_from_env)", "Request body limit for every route, in bytes (64 MiB).").existed(),
     row("retry_after_s", int(0, 86400), "5", E, "crates/server/src/api.rs:175 (retry_after_s)", "Retry-After seconds on a 429 (queue full) or 503 (queue timeout)."),
-    row("sse_ping_s", int(1, 3600), "10", E, "crates/server/src/api.rs:186 (sse_ping)", "Seconds between keep-alive events on a stream (Anthropic ping events, Responses SSE comments)."),
+    row("sse_ping_s", int(1, 3600), "10", E, "crates/server/src/api.rs:305 (sse_ping)", "Seconds between keep-alive events on a stream: Anthropic ping events on /v1/messages; SSE comments on /v1/responses, /v1/chat/completions and /v1/completions after that long without an event."),
     row("stream_budget_bytes", int(0, BIG), "16777216", E, "crates/server/src/stream_budget.rs (stream_budget_bytes)", "Per-stream budget of SSE output the client has not read yet, in bytes (16 MiB); over it the request is cancelled with one error event and the stream ends. 0: no budget."),
     row("max_waiting", int(1, BIG), "256", E, "crates/server/src/engine.rs:198 (QueueLimits::from_env)", "Requests submitted and not yet admitted to a lane; over it, 429.").existed(),
     row("queue_timeout_s", float(0.0, 1e9), "0", E, "crates/server/src/engine.rs:202 (QueueLimits::from_env)", "Seconds a request may wait for a lane before it ends with 503; 0: no timeout.").existed(),
@@ -555,14 +555,28 @@ pub fn resolve(args: &[String], env: &dyn Fn(&str) -> Option<String>, read_file:
     Ok(r)
 }
 
-/// The `qwen4_dense_precision` check. `fp8` is today's behaviour. `bf16` is refused on a Qwen4 build, because the
-/// engine has no native BF16 dense kernels yet (planned for v1.2). A Qwen3.8 build ignores the setting, as it
-/// ignores every other `qwen4_` setting. The value itself is already checked as an enum by `resolve`.
-pub fn check_qwen4_dense_precision(value: &str, is_qwen4: bool) -> Result<(), String> {
+/// The `qwen4_dense_precision` check at startup, before the pack is read. `fp8` is the default. `bf16` serves a
+/// native BF16 dense pack (`weights cold --dense-bf16-native`); [`check_dense_pack`] refuses a pack of the other
+/// format once its manifest is read. A Qwen3.8 build ignores the setting, as it ignores every other `qwen4_`
+/// setting. The value itself is already checked as an enum by `resolve`.
+pub fn check_qwen4_dense_precision(value: &str, _is_qwen4: bool) -> Result<(), String> {
     match value {
-        "bf16" if is_qwen4 => Err("qwen4_dense_precision=bf16 needs native BF16 kernels, planned for v1.2; use fp8".to_string()),
         "fp8" | "bf16" => Ok(()),
         other => Err(format!("qwen4_dense_precision must be fp8 or bf16, not {other:?}")),
+    }
+}
+
+/// The pack check, once the pack's manifest is read: on a Qwen4 build the pack's dense format must be the
+/// `qwen4_dense_precision` setting's. `pack_bf16`: the pack holds native BF16 dense weights
+/// (`dgx_loader::Manifest::dense_bf16`). A Qwen3.8 build serves the pack it is given.
+pub fn check_dense_pack(value: &str, is_qwen4: bool, pack_bf16: bool) -> Result<(), String> {
+    match (is_qwen4, value, pack_bf16) {
+        (true, "bf16", false) => Err(
+            "qwen4_dense_precision=bf16 needs a native BF16 dense pack (weights cold --dense-bf16-native); this pack's dense weights are FP8"
+                .to_string(),
+        ),
+        (true, "fp8", true) => Err("this pack's dense weights are native BF16: serve it with qwen4_dense_precision=bf16, or use an FP8 pack".to_string()),
+        _ => Ok(()),
     }
 }
 
@@ -1520,14 +1534,24 @@ mod tests {
     /// qwen4_dense_precision: fp8 by default; bf16 resolves as a value but a Qwen4 build refuses it with the
     /// v1.2 message; a Qwen3.8 build ignores it; a bad value is refused naming the value.
     #[test]
-    fn qwen4_dense_precision_default_fp8_and_bf16_refused() {
+    fn qwen4_dense_precision_default_fp8_and_bf16_needs_a_bf16_pack() {
         assert_eq!(run(&[], &[], None).unwrap().str("qwen4_dense_precision"), "fp8");
         assert_eq!(run(&["--qwen4-dense-precision", "bf16"], &[], None).unwrap().str("qwen4_dense_precision"), "bf16");
-        assert!(check_qwen4_dense_precision("fp8", true).is_ok());
-        assert!(check_qwen4_dense_precision("fp8", false).is_ok());
-        let e = check_qwen4_dense_precision("bf16", true).unwrap_err();
-        assert!(e.contains("qwen4_dense_precision=bf16") && e.contains("v1.2") && e.contains("use fp8"), "{e}");
-        assert!(check_qwen4_dense_precision("bf16", false).is_ok(), "a Qwen3.8 build ignores the setting");
+        for q4 in [true, false] {
+            assert!(check_qwen4_dense_precision("fp8", q4).is_ok());
+            assert!(check_qwen4_dense_precision("bf16", q4).is_ok());
+        }
+        // Qwen4: the pack's format must be the setting's.
+        assert!(check_dense_pack("fp8", true, false).is_ok());
+        assert!(check_dense_pack("bf16", true, true).is_ok());
+        let e = check_dense_pack("bf16", true, false).unwrap_err();
+        assert!(e.contains("qwen4_dense_precision=bf16") && e.contains("--dense-bf16-native") && e.contains("FP8"), "{e}");
+        let e = check_dense_pack("fp8", true, true).unwrap_err();
+        assert!(e.contains("native BF16") && e.contains("qwen4_dense_precision=bf16"), "{e}");
+        // Qwen3.8 ignores the setting and serves either pack.
+        for (v, b) in [("fp8", false), ("fp8", true), ("bf16", false), ("bf16", true)] {
+            assert!(check_dense_pack(v, false, b).is_ok(), "{v} {b}");
+        }
         let e = run(&["--qwen4-dense-precision", "int4"], &[], None).unwrap_err().to_string();
         assert!(e.contains("int4"), "{e}");
         assert!(run(&["--config", "/c.toml"], &[], Some("qwen4_dense_precision = \"BF16\"")).is_err());

@@ -146,6 +146,118 @@ pub mod names {
     pub const FP8_BLOCK_SCALES_POW2: &CStr = c"moe_fp8_block_scales_pow2";
     pub const PACK_FP8: &CStr = c"moe_pack_fp8";
     pub const LAYOUT: &CStr = c"moe_layout";
+    /// bf16 dense mode: T16 (BF16) shared expert, NVFP4 routed experts.
+    pub const EXPERTS_W16: &CStr = c"moe_experts_w16";
+    pub const EXPERTS_W16_W64: &CStr = c"moe_experts_w16_w64";
+    /// bf16 dense mode: T16 shared and routed experts (the MTP head's).
+    pub const EXPERTS_T16: &CStr = c"moe_experts_t16";
+    pub const EXPERTS_T16_W64: &CStr = c"moe_experts_t16_w64";
+    pub const PACK_BF16: &CStr = c"moe_pack_bf16";
+}
+
+/// Bytes of one expert in the T16 (BF16) layout: gate-up [`INTER`] / 16 slices x HIDDEN / 32 tiles, then down
+/// HIDDEN / 32 slices x [`INTER`] / 32 tiles, 2048 bytes per tile (kernels/moe.cu, MOE_SH16_GU_U4 + MOE_SH16_DN_U4):
+/// exactly the expert's BF16 weights, 3 x HIDDEN x INTER x 2 bytes.
+pub const SHARED16_BYTES: usize = 3 * HIDDEN * INTER * 2;
+
+/// The host's T16 layout of one expert (kernels/moe.cu `moe_pack_bf16`): gate-up then down, [`SHARED16_BYTES`]
+/// bytes. `g` and `u` are the BF16 bit patterns of gate and up, [INTER][HIDDEN] row-major; `d` of down,
+/// [HIDDEN][INTER]. The host reference of the family 5 kernel test and of the bf16 pack check (pack_verify_bf16).
+pub fn host_t16(g: &[u16], u: &[u16], d: &[u16]) -> Vec<u8> {
+    assert!(g.len() == INTER * HIDDEN && u.len() == INTER * HIDDEN && d.len() == HIDDEN * INTER, "host_t16 shapes");
+    let mut out = Vec::with_capacity(SHARED16_BYTES);
+    let mut part = |lo: &[u16], hi: Option<&[u16]>, slices: usize, k: usize| {
+        for s in 0..slices {
+            for kt in 0..k / 32 {
+                for idx in 0..128 {
+                    let (j, l) = (idx / 32, idx % 32);
+                    let r = 8 * j + (l >> 2);
+                    let row: &[u16] = match hi {
+                        Some(hi) => &(if r < 16 { lo } else { hi })[(16 * s + (r & 15)) * k..][..k],
+                        None => &lo[(32 * s + r) * k..][..k],
+                    };
+                    for v in &row[kt * 32 + 8 * (l & 3)..][..8] {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+    };
+    part(g, Some(u), INTER / 16, HIDDEN);
+    part(d, None, HIDDEN / 32, INTER);
+    assert_eq!(out.len(), SHARED16_BYTES);
+    out
+}
+
+/// The bf16 dense mode's expert kernels: [`MoeKernels`]' four instances with a T16 shared expert, and the T16
+/// pack. Loaded separately, so an FP8 engine needs none of them.
+pub struct MoeKernels16 {
+    /// NVFP4 routed experts, T16 shared expert: up to 32 rows, and 33 to [`MAX_EXPERT_ROWS`].
+    pub experts_w16: Function,
+    pub experts_w16_w64: Function,
+    /// T16 routed and shared experts (the MTP head's).
+    pub experts_t16: Function,
+    pub experts_t16_w64: Function,
+    pack_bf16: Function,
+}
+
+impl MoeKernels16 {
+    pub fn load(module: &Arc<Module>) -> Result<Self> {
+        let f = |n: &CStr| module.function(n);
+        let k = Self {
+            experts_w16: f(names::EXPERTS_W16)?,
+            experts_w16_w64: f(names::EXPERTS_W16_W64)?,
+            experts_t16: f(names::EXPERTS_T16)?,
+            experts_t16_w64: f(names::EXPERTS_T16_W64)?,
+            pack_bf16: f(names::PACK_BF16)?,
+        };
+        // The same shared-memory carveout as MoeKernels::load gives the FP8 instances (moe_route must fit beside them).
+        for func in [&k.experts_w16, &k.experts_w16_w64, &k.experts_t16, &k.experts_t16_w64] {
+            // SAFETY: valid function handle; a plain attribute write.
+            let r = unsafe {
+                dgx_gpu::sys::cuFuncSetAttribute(
+                    func.raw(),
+                    dgx_gpu::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )
+            };
+            assert_eq!(r, dgx_gpu::sys::CUresult::CUDA_SUCCESS, "cuFuncSetAttribute(carveout)");
+        }
+        Ok(k)
+    }
+
+    /// The instance for `rows` rows: `t16` picks T16 routed experts, more than 32 rows the 64-row instance.
+    pub fn experts_for(&self, t16: bool, rows: usize) -> &Function {
+        self.experts_named(t16, rows).0
+    }
+
+    /// [`experts_for`](Self::experts_for) with the name the instance was loaded from (the dispatch log's).
+    pub fn experts_named(&self, t16: bool, rows: usize) -> (&Function, &'static CStr) {
+        match (t16, rows > NARROW_EXPERT_ROWS) {
+            (false, false) => (&self.experts_w16, names::EXPERTS_W16),
+            (false, true) => (&self.experts_w16_w64, names::EXPERTS_W16_W64),
+            (true, false) => (&self.experts_t16, names::EXPERTS_T16),
+            (true, true) => (&self.experts_t16_w64, names::EXPERTS_T16_W64),
+        }
+    }
+
+    /// Packs one expert's BF16 weights (gate [INTER][HIDDEN], up [INTER][HIDDEN], down [HIDDEN][INTER], device
+    /// pointers) into the T16 layout at `dst` ([`SHARED16_BYTES`]).
+    ///
+    /// # Safety
+    /// The pointers must hold those shapes and `dst` [`SHARED16_BYTES`] bytes, valid until the kernels complete.
+    pub unsafe fn pack_expert(&self, stream: &Stream, dst: CUdeviceptr, gate: CUdeviceptr, up: CUdeviceptr, down: CUdeviceptr) -> Result<()> {
+        let gu_bytes = (INTER / 16) * (HIDDEN / 32) * 2048;
+        let launch = |dst: CUdeviceptr, lo: CUdeviceptr, hi: CUdeviceptr, slices: usize, k: usize| -> Result<()> {
+            let total = slices * (k / 32) * 128;
+            let cfg = LaunchConfig::linear(total.div_ceil(256) as u32, 256);
+            let (s, kk) = (slices as i32, k as i32);
+            unsafe { stream.launch(&self.pack_bf16, &cfg, &mut args![dst, lo, hi, s, kk])? };
+            Ok(())
+        };
+        launch(dst, gate, up, INTER / 16, HIDDEN)?;
+        launch(dst + gu_bytes as u64, down, 0, HIDDEN / 32, INTER)
+    }
 }
 
 pub struct MoeKernels {
@@ -173,9 +285,21 @@ pub struct MoeKernels {
     /// at the end of a layer and let the next layer's blocks start earlier.
     pub one_row_blocks: u32,
     pub one_row_threads: u32,
+    /// The bf16 dense mode's expert kernels ([`with_bf16`](Self::with_bf16)): when set, every experts launch
+    /// (`experts`, `experts_raw`, `experts_raw_t8`, `experts_raw_rs`) runs [`MoeKernels16::experts_for`]`(t8, rows)`
+    /// in place of the FP8 instance: `moe_experts_w16` (NVFP4 routed, T16 shared) or, where the FP8 path runs the T8
+    /// kernel (the MTP head), `moe_experts_t16`. None (the default) keeps the FP8 kernels.
+    pub w16: Option<MoeKernels16>,
 }
 
 impl MoeKernels {
+    /// These kernels with the bf16 dense mode's expert kernels selected ([`w16`](Self::w16)), for a pack whose shared
+    /// experts and MTP experts are T16 (`dgx_loader::Manifest::dense_bf16`).
+    pub fn with_bf16(mut self, module: &Arc<Module>) -> Result<Self> {
+        self.w16 = Some(MoeKernels16::load(module)?);
+        Ok(self)
+    }
+
     pub fn load(module: &Arc<Module>) -> Result<Self> {
         let f = |n: &CStr| module.function(n);
         let route = f(names::ROUTE)?;
@@ -214,6 +338,7 @@ impl MoeKernels {
             expert_threads: 256,
             one_row_blocks: 96,
             one_row_threads: 128,
+            w16: None,
         })
     }
 
@@ -753,6 +878,14 @@ impl MoeScratch {
         pdl: bool,
         rs: (CUdeviceptr, CUdeviceptr),
     ) -> Result<()> {
+        // The bf16 dense mode: T16 shared (and T16 routed where the FP8 path takes T8), through experts_with, the
+        // launch the bf16 expert test gated; no row scales.
+        if let Some(w16) = &k.w16 {
+            assert!(rs == (0, 0), "the bf16 dense mode's expert kernels take no row scales");
+            let (f, name) = w16.experts_named(t8, rows);
+            dgx_kernels::bf16_reached(name);
+            return unsafe { self.experts_with(stream, k, f, we, s2, ws, x, rows, pdl) };
+        }
         let max = self.max_expert_rows.min(self.max_route_rows);
         assert!((1..=max).contains(&rows), "{rows} expert rows, scratch takes {max}");
         let rows_i = rows as i32;
@@ -778,6 +911,51 @@ impl MoeScratch {
             }
         };
         Ok(())
+    }
+
+    /// [`experts_raw`](Self::experts_raw) with a given expert kernel `f` (one of [`MoeKernels16`]'s, as
+    /// [`MoeKernels16::experts_for`] picks it for `rows`): the bf16 dense mode's launch. Same scratch, plan, grid and
+    /// parameters; no row scales.
+    ///
+    /// # Safety
+    /// As for `experts_raw`; `f` must be a moe_experts instance for this row count (64-row instance above 32 rows).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn experts_with(
+        &self,
+        stream: &Stream,
+        k: &MoeKernels,
+        f: &Function,
+        we: CUdeviceptr,
+        s2: CUdeviceptr,
+        ws: CUdeviceptr,
+        x: CUdeviceptr,
+        rows: usize,
+        pdl: bool,
+    ) -> Result<()> {
+        let max = self.max_expert_rows.min(self.max_route_rows);
+        assert!((1..=max).contains(&rows), "{rows} expert rows, scratch takes {max}");
+        let rows_i = rows as i32;
+        let wide = rows > NARROW_EXPERT_ROWS;
+        let (pp, sp) = (self.plan.device_ptr(), self.sync.device_ptr());
+        let sh = self.shp.device_ptr() + if wide { (shp_floats(NARROW_EXPERT_ROWS) * 4) as u64 } else { 0 };
+        let (hb, pt, out) = (self.hbuf.device_ptr(), self.part.device_ptr(), self.out.device_ptr());
+        let (blocks, threads) = if rows == 1 { (k.one_row_blocks, k.one_row_threads) } else { (k.expert_blocks, k.expert_threads) };
+        let cfg = LaunchConfig::linear(blocks, threads).with_pdl(pdl);
+        let (rs_sh, rs_exp): (CUdeviceptr, CUdeviceptr) = (0, 0);
+        unsafe {
+            if dgx_shapes::IS_QWEN4 {
+                stream.launch(f, &cfg, &mut args![x, pp, sp, we, s2, ws, hb, pt, sh, out, rows_i, rs_sh, rs_exp])?
+            } else {
+                stream.launch(f, &cfg, &mut args![x, pp, sp, we, s2, ws, hb, pt, sh, out, rows_i])?
+            }
+        };
+        Ok(())
+    }
+
+    /// The expert intermediate h (SwiGLU output, BF16) of the last expert launch, [members][INTER] in plan member
+    /// order (the shared expert's member r is row r). Synchronous; for kernel tests.
+    pub fn read_hbuf(&self) -> Result<Vec<u16>> {
+        Ok(self.hbuf.to_vec()?)
     }
 
     /// Reads the plan back (synchronous).

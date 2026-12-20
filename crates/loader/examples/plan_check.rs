@@ -3,18 +3,24 @@
 //! plan needs is missing or has an unexpected type.
 //!
 //! ```text
-//! DGX_CHECKPOINT=/path/to/snapshot target/release/examples/plan_check [--dense-bf16]
+//! DGX_CHECKPOINT=/path/to/snapshot target/release/examples/plan_check [--dense-bf16 | --dense-bf16-native]
 //! ```
 //!
-//! `--dense-bf16` builds the BF16-dense (FP8x2) plan instead.
+//! `--dense-bf16` builds the BF16-dense (FP8x2) plan instead; `--dense-bf16-native` the bf16 dense mode's
+//! (native BF16, `weights cold --dense-bf16-native`).
 use std::collections::BTreeMap;
 
 use dgx_loader::{REGIONS, plan};
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 
 fn main() {
-    let dense =
-        if std::env::args().any(|a| a == "--dense-bf16") { plan::DenseFormat::Fp8x2 } else { plan::DenseFormat::Fp8 };
+    let dense = if std::env::args().any(|a| a == "--dense-bf16-native") {
+        plan::DenseFormat::Bf16
+    } else if std::env::args().any(|a| a == "--dense-bf16") {
+        plan::DenseFormat::Fp8x2
+    } else {
+        plan::DenseFormat::Fp8
+    };
     let dir = default_checkpoint_dir().expect("checkpoint not found (set DGX_CHECKPOINT)");
     println!("checkpoint {}, dense {dense:?}", dir.display());
     let index = CheckpointIndex::open(&dir).unwrap();

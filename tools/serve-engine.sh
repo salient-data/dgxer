@@ -34,6 +34,9 @@
 #   TOKENIZER, CHAT_TEMPLATE  ENGINE=cuda only, optional: a tokenizer.json and a chat template (host files),
 #               each mounted read-only and passed as --tokenizer and --chat-template. The weights.env of
 #               prepare-weights.sh --checkpoint qwen4 sets both. Unset: the server reads the checkpoint's own.
+#   DENSE_PRECISION  ENGINE=cuda, Qwen4 only: fp8 (default; empty means fp8) or bf16 (EXPERIMENTAL). bf16
+#               passes --qwen4-dense-precision bf16 and needs the BF16 dense pack from
+#               tools/prepare-weights.sh --checkpoint qwen4 --dense bf16, whose weights.env sets it.
 #   EXTRA_ARGS  more server arguments (space-separated), e.g. --pack-admission
 #   PASS_ENV    names of environment variables to pass into the container, e.g. the
 #               DGX_* settings above and DGX_PLE_ROWS from weights.env
@@ -92,6 +95,15 @@ case "$ENGINE" in
     DOCKER+=(--gpus all -v "$(dirname "$PACKED"):/packed:ro" --security-opt "seccomp=$SECCOMP"
              --entrypoint /usr/local/bin/dgx-serve-cuda)
     ARGS+=(--packed "/packed/$(basename "$PACKED")" --lanes "$LANES" --snapshots "$SNAPSHOTS" --kv-tokens "$KV_TOKENS")
+    # The dense precision (experimental bf16 opt-in): Qwen4 only; the server checks that the pack matches.
+    case "${DENSE_PRECISION:-fp8}" in
+      fp8) ;;
+      bf16)
+        [[ "$MODEL_REV" == 8e5a3e908c39c939720386f56dccabdcc4da79d1 ]] || {
+          echo "ERROR: DENSE_PRECISION=bf16 is for Qwen4 (MODEL_REV 8e5a3e90...) only" >&2; exit 3; }
+        ARGS+=(--qwen4-dense-precision bf16) ;;
+      *) echo "ERROR: DENSE_PRECISION must be fp8 or bf16, not '$DENSE_PRECISION'" >&2; exit 3 ;;
+    esac
     # The tokenizer and chat template, when given: one read-only file mount each (the real path, so a Hub-cache
     # symlink into blobs/ mounts its file).
     if [[ -n "${TOKENIZER:-}" ]]; then
@@ -120,6 +132,7 @@ DOCKER+=("$IMAGE" "${ARGS[@]}")
 echo "image      : $IMAGE"
 if [[ "$ENGINE" == mock ]]; then echo "engine     : mock ($MOCK, ${MOCK_DELAY_MS} ms/token)"; else echo "engine     : cuda (dgx-serve-cuda, $LANES lanes, $SNAPSHOTS snapshots), packed weights $PACKED"; fi
 echo "checkpoint : $(basename "$MODEL_HOST") @ ${MODEL_REV:0:8}"
+[[ "$ENGINE" == cuda && "${DENSE_PRECISION:-fp8}" == bf16 ]] && echo "dense      : bf16 (experimental)"
 echo "listen     : $BIND_HOST:$PORT"
 echo "container  : $NAME"
 if [[ -n "${API_KEY_FILE:-}" ]]; then echo "api key    : required (file $API_KEY_FILE)"; else echo "api key    : none"; fi

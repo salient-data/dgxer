@@ -78,6 +78,9 @@ use crate::{Error, Manifest, Region, Result};
 /// with [`DenseFormat::Fp8x2`].
 pub const DENSE_X2_MARKER: &str = "dense.x2";
 
+/// The manifest entry (4 bytes, no content) whose presence marks a pack built with [`DenseFormat::Bf16`].
+pub const DENSE_BF16_MARKER: &str = "dense.bf16";
+
 /// How the target model's dense GEMV weights are packed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DenseFormat {
@@ -86,6 +89,15 @@ pub enum DenseFormat {
     Fp8,
     /// FP8x2: the BF16 values as two FP8 terms (the BF16-dense option).
     Fp8x2,
+    /// Native BF16 (the bf16 dense mode; Qwen4 `qwen4_dense_precision=bf16`): the target model's BF16 weights
+    /// outside the routed experts, and the MTP experts, keep their values. The MTP head's strip-layout entries
+    /// (`mtp.*`: fc, qsa, hc and its shared-expert prefill copies) stay FP8 as in [`Self::Fp8x2`] (its drafts are
+    /// verified exactly, so their precision changes only acceptance, and the draft path keeps its FP8 kernels). The
+    /// target's strip-layout entries (every `fp8`/`dense` entry not under `mtp.`) hold the BF16 strip layout (`gemv_pack_bf16`, [`dgx_kernels::dense::bf16w`]; twice the FP8 bytes); their `_scales`
+    /// entries keep the FP8 size and are never written or read (the `_bf16` / `_w16` kernels take the same arguments
+    /// and read no scales). The decode shared expert and the MTP head's fused BF16 routed experts hold the T16 tiles
+    /// (`moe_pack_bf16`, [`dgx_moe::SHARED16_BYTES`] each). Every source must be BF16; anything else is refused.
+    Bf16,
 }
 
 /// How a checkpoint stores its routed NVFP4 experts. Decided once per checkpoint from the tensor names; any other
@@ -184,7 +196,7 @@ impl Options {
 }
 
 /// A byte range of a checkpoint tensor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Src {
     pub tensor: String,
     pub start: u64,
@@ -212,6 +224,11 @@ pub enum Work {
     /// strips in all: the hi term at the start of `w` and `s`, the lo term at
     /// byte `packed_bytes(strips, k)` of `w` and float `scale_count(strips, k)` of `s`.
     Fp8x2 { w: usize, s: usize, k: usize, rows: usize, strip0: usize, strips: usize },
+    /// BF16 rows into the BF16 strip layout of entry `w` (`gemv_pack_bf16`, [`DenseFormat::Bf16`]).
+    Bf16 { w: usize, k: usize, rows: usize, strip0: usize },
+    /// One expert's BF16 gate, up and down (sources 0..3) into T16 tiles at slot `slot` of `entry`
+    /// (`moe_pack_bf16`, [`DenseFormat::Bf16`]).
+    Shared16 { entry: usize, slot: usize },
     /// The sources concatenated, at byte `at` of the entry.
     Copy { entry: usize, at: u64 },
     /// An F32 source rounded to BF16 (nearest even) at byte `at` of a BF16 entry:
@@ -374,14 +391,19 @@ impl Builder<'_> {
         self.fp8_terms(name, tensors, target && self.dense == DenseFormat::Fp8x2)
     }
 
-    /// [`Self::fp8`], or with `x2` the FP8x2 layout (BF16 sources only).
+    /// [`Self::fp8`], or with `x2` the FP8x2 layout (BF16 sources only); in a [`DenseFormat::Bf16`] pack, the BF16
+    /// strip layout for every target entry (BF16 sources only; `mtp.` entries stay FP8).
     fn fp8_terms(&mut self, name: &str, tensors: &[String], x2: bool) -> Result<()> {
-        let terms: u64 = if x2 { 2 } else { 1 };
+        let bf = self.dense == DenseFormat::Bf16 && !name.starts_with("mtp.");
+        let terms: u64 = if x2 || bf { 2 } else { 1 };
         let mut rows = Vec::new();
         let mut srcs = Vec::new();
         let mut k = 0;
         for t in tensors {
             let src = self.dense_src(t)?;
+            if bf && src != DenseSrc::Bf16 {
+                return Err(Error::Tensor(t.clone(), format!("bf16 dense needs BF16 dense weights; this checkpoint stores {name} as {src:?}")));
+            }
             if x2 && src != DenseSrc::Bf16 {
                 // The MXFP8 wording is v1's, word for word (tests/plan_x2.rs checks for "MXFP8").
                 let stored = match src {
@@ -411,7 +433,8 @@ impl Builder<'_> {
         let first = dense::segment_strips(&rows);
         let strips = first.last().unwrap() + dense::strips(*rows.last().unwrap());
         let w = self.m.add(name, Region::Dense, terms * dense::packed_bytes(strips, k) as u64);
-        let s = self.m.add(format!("{name}_scales"), Region::Dense, terms * (dense::scale_count(strips, k) * 4) as u64);
+        // Bf16: the scales entry keeps the FP8 size (unread) so every entry keeps its name and shape.
+        let s = self.m.add(format!("{name}_scales"), Region::Dense, if bf { 1 } else { terms } * (dense::scale_count(strips, k) * 4) as u64);
         // Per-channel FP8: one f32 scale per strip row (padding rows stay 0), applied by the kernels after the
         // block-scaled sums (block scales are 1).
         let rs = (srcs[0] == DenseSrc::Fp8Channel)
@@ -434,7 +457,10 @@ impl Builder<'_> {
                     continue;
                 }
                 let mx = srcs[i] == DenseSrc::Mxfp8;
-                if x2 {
+                if bf {
+                    let src = Src { tensor: t.clone(), start: (r0 * k * 2) as u64, len: ((r1 - r0) * k * 2) as u64 };
+                    self.jobs.push(Job { srcs: vec![src], work: Work::Bf16 { w, k, rows: r1 - r0, strip0 } });
+                } else if x2 {
                     let src = Src { tensor: t.clone(), start: (r0 * k * 2) as u64, len: ((r1 - r0) * k * 2) as u64 };
                     self.jobs.push(Job { srcs: vec![src], work: Work::Fp8x2 { w, s, k, rows: r1 - r0, strip0, strips } });
                 } else if mx {
@@ -563,7 +589,9 @@ impl Builder<'_> {
     /// `{e}.router` (BF16: `gate` then `shared_expert_gate`) and `{e}.shared` (moe_pack_fp8).
     fn router_shared(&mut self, e: &str, p: &str) -> Result<()> {
         self.copy(&format!("{e}.router"), Region::Dense, &[format!("{p}gate.weight"), format!("{p}shared_expert_gate.weight")])?;
-        let shared = self.m.add(format!("{e}.shared"), Region::Dense, dgx_moe::SHARED_BYTES as u64);
+        let bf = self.dense == DenseFormat::Bf16;
+        let bytes = if bf { dgx_moe::SHARED16_BYTES } else { dgx_moe::SHARED_BYTES };
+        let shared = self.m.add(format!("{e}.shared"), Region::Dense, bytes as u64);
         let w = |proj: &str| format!("{p}shared_expert.{proj}.weight");
         let src = self.dense_src(&w("gate_proj"))?;
         for proj in ["up_proj", "down_proj"] {
@@ -571,7 +599,14 @@ impl Builder<'_> {
                 return Err(Error::Tensor(w(proj), format!("shared expert projections differ in format from gate_proj ({src:?})")));
             }
         }
-        if src == DenseSrc::Fp8Channel {
+        if bf && src != DenseSrc::Bf16 {
+            return Err(Error::Tensor(w("gate_proj"), format!("bf16 dense needs a BF16 shared expert; this checkpoint stores it as {src:?}")));
+        }
+        if bf {
+            // T16 tiles of the BF16 values (moe_pack_bf16), read by moe_experts_w16 / moe_experts_t16.
+            let srcs = ["gate_proj", "up_proj", "down_proj"].iter().map(|proj| self.whole(&w(proj))).collect::<Result<Vec<_>>>()?;
+            self.jobs.push(Job { srcs, work: Work::Shared16 { entry: shared, slot: 0 } });
+        } else if src == DenseSrc::Fp8Channel {
             // T8 tiles of the unchanged codes with block scales 1 (`mtp_pack_expert` on a buffer of BF16 ones), and
             // the row scales in `{e}.shared_rowscales` (gate rows, up rows, down rows), applied by moe_experts.
             let srcs = ["gate_proj", "up_proj", "down_proj"].iter().map(|proj| self.whole(&w(proj))).collect::<Result<Vec<_>>>()?;
@@ -625,6 +660,10 @@ impl Builder<'_> {
         }
         let q = format!("{p}mlp.experts.{}.gate_proj.", experts.start);
         let dtype = format!("{:?}", self.tensor(&format!("{q}weight")).or_else(|_| self.tensor(&format!("{q}weight_packed")))?.dtype);
+        if self.dense == DenseFormat::Bf16 && dtype != "U8" {
+            // The T16 MTP experts come only from fused BF16 tensors; FP8 ones would stay T8 beside a bf16 dispatch.
+            return Err(Error::Tensor(format!("{q}weight"), format!("bf16 dense: MTP routed experts must be fused BF16 or NVFP4, not {dtype}")));
+        }
         if dtype == "U8" {
             self.nvfp4_experts("mtp.L0.moe", &format!("{p}mlp."), Region::MtpExperts, experts)?;
         } else if dtype == "F8_E4M3" && self.index.get(&format!("{q}weight_scale_inv")).is_some() {
@@ -670,7 +709,10 @@ impl Builder<'_> {
                 ));
             }
         }
-        let entry = self.m.add("mtp.L0.moe.experts", Region::MtpExperts, (experts.len() * dgx_moe::SHARED_BYTES) as u64);
+        // Bf16: T16 tiles of the BF16 values (moe_pack_bf16), read by moe_experts_t16.
+        let bf = self.dense == DenseFormat::Bf16;
+        let per = if bf { dgx_moe::SHARED16_BYTES } else { dgx_moe::SHARED_BYTES };
+        let entry = self.m.add("mtp.L0.moe.experts", Region::MtpExperts, (experts.len() * per) as u64);
         let (part, gu, dn) = ((inter * hidden * 2) as u64, (2 * inter * hidden * 2) as u64, (hidden * inter * 2) as u64);
         for x in experts.clone() {
             let (g0, d0) = (x as u64 * gu, x as u64 * dn);
@@ -679,7 +721,9 @@ impl Builder<'_> {
                 Src { tensor: gu_name.clone(), start: g0 + part, len: part },
                 Src { tensor: dn_name.clone(), start: d0, len: dn },
             ];
-            self.jobs.push(Job { srcs, work: Work::Shared { entry, slot: x - experts.start } });
+            let slot = x - experts.start;
+            let work = if bf { Work::Shared16 { entry, slot } } else { Work::Shared { entry, slot } };
+            self.jobs.push(Job { srcs, work });
         }
         Ok(())
     }
@@ -731,6 +775,9 @@ pub fn build_with(cfg: &TextConfig, index: &CheckpointIndex, opts: &Options, den
     let mut b = Builder { index, m: Manifest::default(), jobs: Vec::new(), draft_head: None, dense };
     if dense == DenseFormat::Fp8x2 {
         b.m.add(DENSE_X2_MARKER, Region::Dense, 4);
+    }
+    if dense == DenseFormat::Bf16 {
+        b.m.add(DENSE_BF16_MARKER, Region::Dense, 4);
     }
     for &l in &opts.layers {
         let p = format!("{LM}layers.{l}.");

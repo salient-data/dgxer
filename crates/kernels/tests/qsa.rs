@@ -327,6 +327,9 @@ enum Attend {
     Pieces(usize),
     /// One launch per row, as one-row steps run it (one sequence only).
     Rows,
+    /// `qsa_attend_*_gs` then `qsa_attend_merge_gs`: grid z = G CTAs striding over the sequences (nz = the sequence
+    /// count), as a round with idle lanes runs them (the engine's `qsa()`). G is clamped to 1..=n_seq.
+    Gs(u32),
 }
 
 fn run_context(env: &Ctx, case: &CtxCase, mode: Attend) -> (Vec<Vec<i32>>, Vec<Vec<u16>>, f32) {
@@ -448,6 +451,8 @@ fn run_context_poisoned(env: &Ctx, case: &CtxCase, mode: Attend, poison: bool, c
     };
     let np = if let Attend::Pieces(np) = mode { np } else { 1 };
     let (attend, attend_smem) = match (case.kv16, np) {
+        (true, _) if matches!(mode, Attend::Gs(_)) => (names::QSA_ATTEND_KV16_GS, dgx_kernels::QSA_ATTEND_KV16_SMEM),
+        (false, _) if matches!(mode, Attend::Gs(_)) => (names::QSA_ATTEND_KV8_GS, dgx_kernels::QSA_ATTEND_KV8_SMEM),
         (true, 1) => (names::QSA_ATTEND_KV16, dgx_kernels::QSA_ATTEND_KV16_SMEM),
         (false, 1) => (names::QSA_ATTEND_KV8, dgx_kernels::QSA_ATTEND_KV8_SMEM),
         (true, 2) => (names::QSA_ATTEND_KV16_P2, dgx_kernels::QSA_ATTEND_KV16_SMEM),
@@ -475,6 +480,13 @@ fn run_context_poisoned(env: &Ctx, case: &CtxCase, mode: Attend, poison: bool, c
                 &mut args![qp, pp, stride, dp, tp, twi, kvp, selp, nselp, ks, vs, partp, op]);
             launch(&env.stream, &env.module, names::QSA_ATTEND_MERGE, (108, NKV as u32, (np * n_seq) as u32), 256, 0,
                 &mut args![partp, pp, stride, dp, vs, op]);
+        }
+        Attend::Gs(g) => {
+            let (g, nz) = (g.clamp(1, n_seq as u32), n_seq as i32);
+            launch(&env.stream, &env.module, attend, (NSPLIT as u32, NKV as u32, g), 256, attend_smem,
+                &mut args![qp, pp, stride, sp, tp, twi, kvp, selp, nselp, ks, vs, partp, op, nz]);
+            launch(&env.stream, &env.module, names::QSA_ATTEND_MERGE_GS, (108, NKV as u32, g), 256, 0,
+                &mut args![partp, pp, stride, sp, vs, op, nz]);
         }
         Attend::Rows => {
             assert_eq!(n_seq, 1, "row launches index the page table as sequence 0");
@@ -528,6 +540,20 @@ fn qsa_select_and_attend_contexts() {
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn qsa_attend_ignores_stale_page_tails() {
+    stale_page_tails(&[Attend::Fused, Attend::Pieces(2)]);
+}
+
+/// #736, the remaining attend entry points (v1.1 release plan: a dedicated poison case for them): `_p4` (four pieces
+/// per sequence) and the grid-stride `_gs` pair at one CTA and at three CTAs over the four synthetic sequences, under
+/// the same check as [`qsa_attend_ignores_stale_page_tails`]. They share `qsa::attend`'s guarded loads with the fused
+/// kernel, but nothing poisoned them directly before.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn qsa_attend_p4_gs_ignore_stale_page_tails() {
+    stale_page_tails(&[Attend::Pieces(4), Attend::Gs(1), Attend::Gs(3)]);
+}
+
+fn stale_page_tails(modes: &[Attend]) {
     // Synthetic cases (no reference output is needed: the check compares two runs), so the test also runs on builds
     // without qsa_ref.bin (Qwen4 has no kernel fixtures); the fixture's cases are added where the file exists.
     // Sequences (first row, rows, first row's position, seed): ends mid-block and mid-page, starts inside the last
@@ -547,14 +573,15 @@ fn qsa_attend_ignores_stale_page_tails() {
     let env = Ctx { stream: Stream::new(&ctx).unwrap(), ctx, module };
     for case in &cases {
         let tails = case.seqs.iter().filter(|s| (s.2 + s.1) % PAGE != 0).count();
-        for mode in [Attend::Fused, Attend::Pieces(2)] {
+        for &mode in modes {
             let (sel, clean, _) = run_context_poisoned(&env, case, mode, false, false);
             for cow in [false, true] {
                 let (sel_p, dirty, _) = run_context_poisoned(&env, case, mode, true, cow);
                 assert_eq!(sel, sel_p, "{}: the selection reads no KV", case.name);
                 let bad = clean.iter().flatten().zip(dirty.iter().flatten()).filter(|(a, b)| a != b).count();
-                println!("{} (pieces {}) cow {cow}: {tails} of {} sequences end mid-page; poisoned page tails change {bad} outputs",
-                    case.name, if let Attend::Pieces(n) = mode { n } else { 1 }, case.seqs.len());
+                let how = match mode { Attend::Pieces(n) => format!("pieces {n}"), Attend::Gs(g) => format!("gs {g}"), _ => "pieces 1".into() };
+                println!("{} ({how}) cow {cow}: {tails} of {} sequences end mid-page; poisoned page tails change {bad} outputs",
+                    case.name, case.seqs.len());
                 assert_eq!(bad, 0, "{} cow {cow}: a stale KV slot reached the attention output", case.name);
             }
         }

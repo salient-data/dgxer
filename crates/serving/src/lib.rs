@@ -176,7 +176,13 @@ impl CudaEngine {
                 eng.lanes(),
                 eng.options().max_ctx,
                 eng.snapshots(),
-                if eng.weights.manifest.dense_x2() { "bf16 (fp8x2)" } else { "fp8" },
+                if eng.weights.manifest.dense_bf16() {
+                    "bf16"
+                } else if eng.weights.manifest.dense_x2() {
+                    "bf16 (fp8x2)"
+                } else {
+                    "fp8"
+                },
                 if eng.options().kv_fp8 { "fp8" } else { "bf16" }
             );
             // The reader's failure cell, shared with /health and the exit watch. The watch exits the process even if

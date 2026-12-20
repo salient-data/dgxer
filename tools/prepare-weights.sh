@@ -25,7 +25,14 @@
 # TOKENIZER (the converted tokenizer) and CHAT_TEMPLATE (the snapshot's tokenizer-compat/chat_template.jinja). The
 # prep image must be built for Qwen4 (DGX_MODEL=qwen4), so that its dgx-weights packs this model.
 #
-# One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for another.
+# --checkpoint qwen4 --dense bf16 (EXPERIMENTAL; FP8 stays the default): the same steps, but the pack keeps Qwen4's
+# dense weights and MTP experts in native BF16 (dgx-weights cold --dense-bf16-native) instead of FP8 128x128 blocks:
+#   2. the packed weight file    (dgx-weights cold, on the GPU) OUT/packed/qwen4-35b-nvidia-8e5a3e90-bf16.dgxw
+# about 25.8 GB instead of 22.6 GB. weights.env adds DENSE_PRECISION=bf16, which tools/serve-engine.sh turns into
+# the server's --qwen4-dense-precision bf16 (the server refuses a BF16 pack served as FP8, and the reverse).
+#
+# One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for another. A
+# --dense bf16 preparation counts as its own checkpoint (qwen4-bf16): give it its own --out.
 #
 # Every step runs inside the dgxer prep image (docker/prep.Dockerfile: python3, NumPy, the decode and repack scripts
 # and the dgx-weights binary), so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit.
@@ -34,6 +41,7 @@
 #
 #   --out DIR          where the outputs go (created if absent)
 #   --checkpoint NAME  fp4local (the default), nvfp4 or qwen4; any other value is refused
+#   --dense fp8|bf16   qwen4 only: the dense weights' precision in the pack (default fp8; bf16 is experimental)
 #   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
 #                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
 #                      .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...
@@ -83,13 +91,15 @@ SECCOMP="$ROOT/docker/seccomp-io-uring.json"
 SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the server container (tools/serve-engine.sh's NAME)
 STEPS=(hub-verify decode ple pack)
 
-OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local
+OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local DENSE=fp8
+COLD_ARGS=()   # extra dgx-weights cold arguments (--dense bf16: --dense-bf16-native)
 MIN_MEM_GIB="${MIN_MEM_GIB:-90}"   # the pack step's MemAvailable floor
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
 while (( $# )); do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
     --checkpoint) CHECKPOINT="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
+    --dense) DENSE="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     --hub) HUB="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
     --skip-hub-verify) SKIP_HUB_VERIFY=1; shift ;;
@@ -120,6 +130,18 @@ case "$CHECKPOINT" in
     MANIFEST="$ROOT/tools/weights/qwen4-nvfp4-8e5a3e90.manifest"
     STEPS=(hub-verify tokenizer pack) ;;
   *) echo "prepare-weights: --checkpoint takes fp4local, nvfp4 or qwen4, not '$CHECKPOINT'" >&2; exit 64 ;;
+esac
+# PREP_KEY names the preparation in OUT/prepare/checkpoint: the checkpoint, or qwen4-bf16 for a BF16 dense pack.
+PREP_KEY="$CHECKPOINT"
+case "$DENSE" in
+  fp8) ;;
+  bf16)
+    [[ "$CHECKPOINT" == qwen4 ]] || { echo "prepare-weights: --dense bf16 is for --checkpoint qwen4 only" >&2; exit 64; }
+    DGXW=qwen4-35b-nvidia-8e5a3e90-bf16.dgxw
+    DGXW_EST=25786580992
+    COLD_ARGS=(--dense-bf16-native)
+    PREP_KEY=qwen4-bf16 ;;
+  *) echo "prepare-weights: --dense takes fp8 or bf16, not '$DENSE'" >&2; exit 64 ;;
 esac
 [[ -n "$OUT" ]] || { echo "prepare-weights: --out DIR is required" >&2; exit 64; }
 [[ -n "$IMAGE" ]] || { echo "prepare-weights: --image IMAGE (or PREP_IMAGE) is required" >&2; exit 64; }
@@ -207,9 +229,9 @@ PREV_CKPT="$(cat "$ST/checkpoint" 2>/dev/null || true)"
 if [[ "$CHECKPOINT" != fp4local ]]; then
   if [[ -e "$ST/decode.done" || -e "$ST/ple.done" || -d "$DEC_REPO" ]]; then
     log "$OUT holds an fp4local preparation; use another --out for $CHECKPOINT"; exit 3; fi
-  if [[ -n "$PREV_CKPT" && "$PREV_CKPT" != "$CHECKPOINT" ]]; then
-    log "$OUT holds a $PREV_CKPT preparation; use another --out for $CHECKPOINT"; exit 3; fi
-  (( DRY )) || echo "$CHECKPOINT" > "$ST/checkpoint"
+  if [[ -n "$PREV_CKPT" && "$PREV_CKPT" != "$PREP_KEY" ]]; then
+    log "$OUT holds a $PREV_CKPT preparation; use another --out for $PREP_KEY"; exit 3; fi
+  (( DRY )) || echo "$PREP_KEY" > "$ST/checkpoint"
 elif [[ -n "$PREV_CKPT" ]]; then
   log "$OUT holds a $PREV_CKPT preparation; use another --out for fp4local"; exit 3
 fi
@@ -336,7 +358,7 @@ else
   begin pack
   (( DRY )) || rm -f "$PK/$DGXW.partial"
   if run "${RUN[@]}" --gpus all --ulimit memlock=-1:-1 --security-opt "seccomp=$SECCOMP" -e "DGX_CHECKPOINT=$C_CKPT" \
-       --entrypoint /usr/local/bin/dgx-weights "$IMAGE" cold "/out/packed/$DGXW.partial"; then
+       --entrypoint /usr/local/bin/dgx-weights "$IMAGE" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "/out/packed/$DGXW.partial"; then
     ok=1
     if (( ! DRY )); then
       [[ "$(head -c 8 "$PK/$DGXW.partial")" == DGXW0001 ]] || { log "$DGXW.partial: bad magic"; ok=0; }
@@ -374,6 +396,8 @@ weights_env() {
     echo "TOKENIZER="
     echo "CHAT_TEMPLATE="
   fi
+  # Always written, so that a BF16 weights.env sourced earlier does not carry bf16 to an FP8 pack.
+  if [[ "$DENSE" == bf16 ]]; then echo "DENSE_PRECISION=bf16"; else echo "DENSE_PRECISION="; fi
 }
 if (( DRY )); then
   log "would write $OUT/weights.env"

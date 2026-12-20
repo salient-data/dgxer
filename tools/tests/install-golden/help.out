@@ -1,0 +1,26 @@
+dgxer installer: builds dgxer from source on an NVIDIA DGX Spark (GB10) and installs it under a prefix.
+
+  sh install.sh [options]
+  curl -fsSL <url of this file> | sh -s -- [options]
+
+Options:
+  --version vX.Y.Z   the release to install (default: the newest release this script pins, see pinned_sha)
+  --prefix DIR       install root, an absolute path (default: ~/.local)
+  --model M          qwen4, qwen38 or both (default: qwen4); a build serves one model
+  --yes              answer yes to every question (installing Rust, uninstalling)
+  --dry-run          check the host and print every step; change nothing and fetch nothing
+                     (it reads the release tag's commit with git ls-remote)
+  --uninstall        remove what this script installed under the prefix
+  --rollback         switch back to the previously installed version, without a rebuild
+  -h, --help         print this help
+
+What it does: checks the host (Linux aarch64, a GB10 GPU, the NVIDIA driver and nvcc at their minimum versions,
+free disk, memory, git, curl and a C compiler); installs Rust with rustup only if cargo is missing and you agree;
+clones the release tag and checks its commit against the one pinned here; builds each model with cargo; and links
+the binaries into PREFIX/bin. Each version is kept side by side in PREFIX/share/dgxer/versions/<tag>; the links
+switch to a new version only after its build succeeds, and the previous version stays for --rollback. Running
+the script again with a newer --version upgrades in place.
+
+What it never does: run sudo (it prints the apt-get line instead), download a model, ask for or store a token,
+or send telemetry.
+rc=0

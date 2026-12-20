@@ -68,6 +68,18 @@ pub const QSA_ATTEND_KV8_SMEM: u32 = qsa_attend_smem(1) as u32;
 pub const QSA_ATTEND_KV16_SMEM: u32 = qsa_attend_smem(2) as u32;
 const _: () = assert!(QSA_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 87452 } else { 90140 }, "qsa_attend (fp8) shared memory mirror");
 const _: () = assert!(QSA_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 97132 } else { 99820 }, "qsa_attend (bf16) shared memory mirror");
+/// GB10's per-block opt-in shared memory (CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN; `pf_gemm_*` sets
+/// exactly this much). A kernel's static shared memory counts against it too, which only the device can report:
+/// tests/smem_limits.rs reads both and is the authority (gs_live's static list put qsa_attend_kv16_gs over
+/// on Qwen3.8). These asserts catch a dynamic size that cannot fit at all.
+pub const SMEM_OPTIN: u32 = 101_376;
+const _: () = assert!(
+    QSA_ATTEND_KV8_SMEM <= SMEM_OPTIN && QSA_ATTEND_KV16_SMEM <= SMEM_OPTIN && GDN_STEP_SMEM <= SMEM_OPTIN
+        && GDN_CHUNK_SMEM <= SMEM_OPTIN && QSA_PF_SCORE_SMEM <= SMEM_OPTIN && QSA_PF_ATTEND_KV8_SMEM <= SMEM_OPTIN
+        && QSA_PF_ATTEND_KV16_SMEM <= SMEM_OPTIN && QSA_PF_TOPK_SB_SMEM <= SMEM_OPTIN && PLE_PF_KV_SMEM <= SMEM_OPTIN
+        && QSA_SELECT_SCORE_IX8_SMEM <= SMEM_OPTIN && QSA_SELECT_SCORE_IX16_SMEM <= SMEM_OPTIN,
+    "a dynamic shared memory size above the per-block opt-in limit"
+);
 /// Ints of `qsa_select_topk` scratch per row; zero it once, each launch leaves it zeroed.
 pub const QSA_TOPK_SCRATCH_PER_ROW: usize = 4096 + 2 * 8 + 1 + 8192;
 /// Floats of `qsa_attend_*` scratch per sequence: NKV kv heads x 24 splits x QROWS (ATT_ROWS x GROUP) query
@@ -157,6 +169,19 @@ pub mod names {
     pub const GEMV_LM_HEAD_X2: [&CStr; 3] = [c"gemv_lm_head_x2_m8", c"gemv_lm_head_x2_m16", c"gemv_lm_head_x2_m32"];
     pub const HC_PRE_X2: [&CStr; 3] = [c"hc_pre_x2_m8", c"hc_pre_x2_m16", c"hc_pre_x2_m32"];
 
+    // Native BF16 weights, the bf16 dense mode (layout in kernels/stream.cuh and [`crate::dense::bf16w`]).
+    /// `gemv_pack_bf16(const bf16* src, int rows, int K, i64 lds, uint4* dst, int strip0)`; grid and block as
+    /// `gemv_pack_fp8`. Copies the BF16 values bit for bit into the BF16 strip layout.
+    pub const GEMV_PACK_BF16: &CStr = c"gemv_pack_bf16";
+    /// The BF16-weight variants of [`GEMV_IN`], [`GEMV_IN_M64G8`], [`GEMV_PROJ_OUT`], [`GEMV_LM_HEAD`] and
+    /// [`HC_PRE`]: the same arguments and launch shapes; the scale pointers are not read (pass any pointer, or 0).
+    /// `hc_pre_bf16_*` takes [`HC_PRE_SMEM_BYTES`](crate::dense::HC_PRE_SMEM_BYTES), as `hc_pre_*`.
+    pub const GEMV_IN_BF16: [&CStr; 3] = [c"gemv_in_bf16_m8", c"gemv_in_bf16_m16", c"gemv_in_bf16_m32"];
+    pub const GEMV_IN_BF16_M64G8: &CStr = c"gemv_in_bf16_m64g8";
+    pub const GEMV_PROJ_OUT_BF16: [&CStr; 3] = [c"gemv_proj_out_bf16_m8", c"gemv_proj_out_bf16_m16", c"gemv_proj_out_bf16_m32"];
+    pub const GEMV_LM_HEAD_BF16: [&CStr; 3] = [c"gemv_lm_head_bf16_m8", c"gemv_lm_head_bf16_m16", c"gemv_lm_head_bf16_m32"];
+    pub const HC_PRE_BF16: [&CStr; 3] = [c"hc_pre_bf16_m8", c"hc_pre_bf16_m16", c"hc_pre_bf16_m32"];
+
     // FP8 prefill GEMMs (kernels/prefill.cu); shapes, sizes and tensor maps in [`crate::prefill`].
     /// `pf_quant(const bf16* x, int ldx, int M, int K, u8* q, f32* sx, int ldsx)`; grid ceil(M * ceil(K/128) / 8) x 256.
     pub const PF_QUANT: &CStr = c"pf_quant";
@@ -186,6 +211,28 @@ pub mod names {
     /// Experimental, off by default: `pf_hc_up_q(a, b, sx, ldsx, M, swT, ldsw, const u8* qx /*FP8 xn [M][10240]*/,
     /// const f32* sxx /*its scales, stride ldsx*/, bf16* block_in, ldb, band)`: the mix uses the FP8 xn.
     pub const PF_HC_UP_Q: &CStr = c"pf_hc_up_q";
+    // BF16-weight prefill GEMMs (gemm_tile's BF mode): x [M][K] BF16 through `prefill::act_map_bf16`, the
+    // weight packed by GEMV_PACK_BF16 through `prefill::weight_map_bf16`; no activation or weight scales.
+    /// `pf_gemm_bf16_w16(a, b, M, K, S, bf16* out, ldo, band)`: as PF_GEMM_BF16.
+    pub const PF_GEMM_BF16_W16: &CStr = c"pf_gemm_bf16_w16";
+    /// `pf_proj_out_w16(a, b, M, K, S, bf16* X, ldX, const bf16* inj, ldinj, band)`: as PF_PROJ_OUT.
+    pub const PF_PROJ_OUT_W16: &CStr = c"pf_proj_out_w16";
+    /// `pf_gemm_swiglu_w16(a, b /*box 16 strips*/, M, K, S, bf16* h, ldh, band)`: as PF_GEMM_SWIGLU.
+    pub const PF_GEMM_SWIGLU_W16: &CStr = c"pf_gemm_swiglu_w16";
+    /// `pf_hc_norm_w16(const bf16* X, ldX, M, const bf16* norm_w, f32 eps, bf16* xn /*[M][10240]*/, f32* rrms)`: as
+    /// PF_HC_NORM_QUANT with xn stored as BF16; grid M x 256.
+    pub const PF_HC_NORM_W16: &CStr = c"pf_hc_norm_w16";
+    /// `pf_hc_combine_norm_w16(bf16* X, ldX, M, const bf16* b, ldb, const bf16* inj, const bf16* norm_w, f32 eps,
+    /// bf16* xn, f32* rrms)`: as PF_HC_COMBINE_NORM_QUANT with xn stored as BF16.
+    pub const PF_HC_COMBINE_NORM_W16: &CStr = c"pf_hc_combine_norm_w16";
+    /// `pf_moe_finalize_hc_w16(y, pos_of, w, shared_y, ld_shared, shared_w, bf16* X, ldX, M, inj, norm_w, f32 eps,
+    /// bf16* xn, f32* rrms)`: as PF_MOE_FINALIZE_HC with xn stored as BF16.
+    pub const PF_MOE_FINALIZE_HC_W16: &CStr = c"pf_moe_finalize_hc_w16";
+    /// `pf_hc_down_w16(a /*xn [M][10240] BF16*/, b, M, S, bf16* act, ldact, bf16* inj, band)`: as PF_HC_DOWN.
+    pub const PF_HC_DOWN_W16: &CStr = c"pf_hc_down_w16";
+    /// `pf_hc_up_w16(a /*act [M][320] BF16, 64-row boxes*/, b /*box 8 strips*/, M, const bf16* X, ldX, const f32* rrms,
+    /// const bf16* norm_w, bf16* block_in, ldb, band)`: as PF_HC_UP; grid `prefill::up_grid`, UP_SMEM_BYTES.
+    pub const PF_HC_UP_W16: &CStr = c"pf_hc_up_w16";
 
     // PLE layer (kernels/ple.cu). Rows R <= 32; C = 10240, H = 2560; BF16 as u16.
     /// `ple_gather(const uint4* cache, const u32* slots /*[R][16]*/, uint4* e8 /*[R][2560] fp8*/)`; grid R x 160 threads.
@@ -433,6 +480,20 @@ pub mod names {
 
 pub mod dense;
 pub mod prefill;
+
+/// The bf16 dense mode's dispatch log: the first call with each `kernel` prints
+/// `bf16 dispatch reached: {kernel}` to stderr. A smoke run then shows that every BF16 kernel it expects was
+/// launched, or captured into a graph. Callers pass the name the launched handle was loaded from (with its row
+/// variant, e.g. `gemv_in_bf16_m8`), never a separate string. Only the bf16 dense mode calls it, so the default
+/// paths print nothing new.
+pub fn bf16_reached(kernel: &'static std::ffi::CStr) {
+    static SEEN: std::sync::Mutex<Vec<&'static std::ffi::CStr>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&kernel) {
+        seen.push(kernel);
+        eprintln!("bf16 dispatch reached: {}", kernel.to_string_lossy());
+    }
+}
 
 #[cfg(test)]
 mod tests {

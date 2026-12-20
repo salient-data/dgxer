@@ -140,6 +140,98 @@ pub unsafe fn weight_map(w: sys::CUdeviceptr, strips: usize, k: usize, box_strip
     }
 }
 
+/// Dims (innermost first), byte strides of the outer dims and box of
+/// [`act_map_bf16`]: BF16 `x [M][ld]`, addressed in bytes, so a box row is 64
+/// bytes = 32 inputs (one BF16 k-tile).
+pub fn act_map_bf16_geometry(m: usize, k: usize, ld: usize, rows: u32) -> ([u64; 2], [u64; 1], [u32; 2]) {
+    assert!(k.is_multiple_of(64) && ld >= k && (2 * ld).is_multiple_of(16));
+    ([2 * k as u64, m as u64], [2 * ld as u64], [64, rows])
+}
+
+/// Tensor map over BF16 activations `x [M][ld]` (first `k` columns) for the
+/// `*_w16` GEMMs: 64-byte x `rows` boxes, 64-byte swizzle, as [`act_map`].
+///
+/// # Safety
+/// `x` must be a device pointer to at least `m * ld` BF16 values, 16-byte
+/// aligned, valid for as long as the map is used.
+pub unsafe fn act_map_bf16(x: sys::CUdeviceptr, m: usize, k: usize, ld: usize, rows: u32)
+    -> Result<sys::CUtensorMap, sys::CUresult> {
+    assert!(x.is_multiple_of(16));
+    let (dims, strides, boxd) = act_map_bf16_geometry(m, k, ld, rows);
+    // SAFETY: the caller guarantees `x`.
+    unsafe {
+        encode(sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8, x, &dims, &strides, &boxd,
+               sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B)
+    }
+}
+
+/// Dims (innermost first), byte strides of the outer dims and box of
+/// [`weight_map_bf16`]: a BF16-packed weight (`dense::bf16w`) as
+/// 128 words x (2 * K/64 chunk halves) x strips, so k-tile `kt` (32 inputs)
+/// is half index `kt`.
+pub fn weight_map_bf16_geometry(strips: usize, k: usize, box_strips: u32) -> ([u64; 3], [u64; 2], [u32; 3]) {
+    assert!(k.is_multiple_of(64));
+    let halves = (2 * (k / 64)) as u64;
+    ([128, halves, strips as u64], [512, halves * 512], [128, 1, box_strips])
+}
+
+/// Tensor map over a BF16-packed weight with `strips` strips and `k` inputs:
+/// boxes of `box_strips` strips x one 512-byte chunk half.
+///
+/// # Safety
+/// `w` must be a device pointer to the packed weight, valid while the map is used.
+pub unsafe fn weight_map_bf16(w: sys::CUdeviceptr, strips: usize, k: usize, box_strips: u32)
+    -> Result<sys::CUtensorMap, sys::CUresult> {
+    assert!(w.is_multiple_of(16));
+    let (dims, strides, boxd) = weight_map_bf16_geometry(strips, k, box_strips);
+    // SAFETY: the caller guarantees `w`.
+    unsafe {
+        encode(sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT32, w, &dims, &strides, &boxd,
+               sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_NONE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dense::bf16w;
+
+    /// The B map's element (word i, half y, strip z) sits at the byte offset of
+    /// `bf16w::index` for the BF16 values it holds; k-tile kt = half kt holds
+    /// inputs 32 kt .. 32 kt + 31.
+    #[test]
+    fn weight_map_bf16_matches_the_pack_layout() {
+        for &(strips, k) in &[(3usize, 64usize), (5, 320), (2, 2560)] {
+            let (dims, strides, _) = weight_map_bf16_geometry(strips, k, 1);
+            let kch = k / 64;
+            assert_eq!(dims[1] as usize, 2 * kch);
+            assert_eq!(dims[0] * 4, strides[0]);
+            for z in 0..strips {
+                for r in 0..8 {
+                    for kk in 0..k {
+                        let row = z * 8 + r;
+                        let byte = bf16w::index(kch, row, kk) * 2;
+                        let (y, word) = (byte as u64 % strides[1] / strides[0], byte as u64 % strides[0] / 4);
+                        assert_eq!(byte as u64 / strides[1], z as u64, "strip of row {row} input {kk}");
+                        assert_eq!(y as usize, kk / 32, "half of row {row} input {kk}");
+                        assert!(word < dims[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn act_map_bf16_rows_are_k_tiles() {
+        let (dims, strides, boxd) = act_map_bf16_geometry(100, 2560, 2560 + 64, 128);
+        assert_eq!(dims, [5120, 100]);
+        assert_eq!(strides, [2 * (2560 + 64)]);
+        assert_eq!(boxd, [64, 128]);
+        // A box row (64 bytes) is one BF16 k-tile of 32 inputs; x coordinate kt * 64.
+        assert_eq!(boxd[0] as usize / 2, 32);
+    }
+}
+
 unsafe fn encode(dtype: sys::CUtensorMapDataType, ptr: sys::CUdeviceptr, dims: &[u64], strides: &[u64], boxd: &[u32],
                  swizzle: sys::CUtensorMapSwizzle) -> Result<sys::CUtensorMap, sys::CUresult> {
     // SAFETY: CUtensorMap is plain data; the driver fills it.

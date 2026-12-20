@@ -643,15 +643,27 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let encrypted = wants_encrypted_reasoning(&req);
-    let cbody = chat_body(&req, st.cfg.vision.enabled)?;
-    let prep = render_chat(&st, &cbody)?;
-    if prep.prompt.len() >= st.cfg.max_model_len {
-        return Err(bad(
-            format!("This model's maximum context length is {} tokens. However, your request has {} input tokens.", st.cfg.max_model_len, prep.prompt.len()),
-            "input",
-        ));
-    }
-    let ChatRun { prep, handle, stops, opt, .. } = submit_chat(&st, &cbody, prep, true)?;
+    // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker
+    // (blocking thread). Its errors keep their HTTP status: no byte is sent before this returns.
+    let st_b = st.clone();
+    let (run, req) = tokio::task::spawn_blocking(move || -> (Result<ChatRun>, Map<String, Value>) {
+        let st = st_b;
+        let r = (|| {
+            let cbody = chat_body(&req, st.cfg.vision.enabled)?;
+            let prep = render_chat(&st, &cbody)?;
+            if prep.prompt.len() >= st.cfg.max_model_len {
+                return Err(bad(
+                    format!("This model's maximum context length is {} tokens. However, your request has {} input tokens.", st.cfg.max_model_len, prep.prompt.len()),
+                    "input",
+                ));
+            }
+            submit_chat(&st, &cbody, prep, true)
+        })();
+        (r, req)
+    })
+    .await
+    .map_err(crate::api::prep_join_error)?;
+    let ChatRun { prep, handle, stops, opt, .. } = run?;
     let prompt_len = prep.prompt.len();
     let thinking = prep.thinking;
     let emit_calls = emits_calls(&prep);

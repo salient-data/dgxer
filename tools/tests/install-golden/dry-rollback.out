@@ -1,0 +1,14 @@
+dry run: nothing will be changed
+would run: ln -sfn versions/v1.1 <W>/home/.local/share/dgxer/.current.tmp
+would run: mv -Tf <W>/home/.local/share/dgxer/.current.tmp <W>/home/.local/share/dgxer/current
+would run: ln -sfn versions/v1.1.1 <W>/home/.local/share/dgxer/.previous.tmp
+would run: mv -Tf <W>/home/.local/share/dgxer/.previous.tmp <W>/home/.local/share/dgxer/previous
+would run: mkdir -p <W>/home/.local/bin
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-serve <W>/home/.local/bin/dgx-serve-qwen4
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-serve <W>/home/.local/bin/dgx-serve
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-serve-cuda <W>/home/.local/bin/dgx-serve-cuda-qwen4
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-serve-cuda <W>/home/.local/bin/dgx-serve-cuda
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-weights <W>/home/.local/bin/dgx-weights-qwen4
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-weights <W>/home/.local/bin/dgx-weights
+Rolled back to v1.1 (from v1.1.1).
+rc=0

@@ -15,6 +15,12 @@
 //                            the same on an FP8x2 weight (the BF16-dense
 //                            option): same arguments; the lo term
 //                            follows the hi term in the same buffers
+//   gemv_pack_bf16           BF16 segment -> BF16 strip layout (stream.cuh)
+//   gemv_in_bf16_m{8,16,32}, gemv_in_bf16_m64g8, gemv_proj_out_bf16_m{8,16,32},
+//   gemv_lm_head_bf16_m{8,16,32}
+//                            the same on a native BF16 weight (the bf16
+//                            dense mode only): same arguments, scales
+//                            not read
 //
 // Every GEMV is launched with 48 blocks (one per SM) and programmatic
 // dependent launch: each block issues its first weight loads, then waits on
@@ -260,28 +266,69 @@ mxfp8_to_bf16(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, lon
 }
 
 // ---------------------------------------------------------------------------
+// BF16 packer (layout: stream.cuh, "BF16 strip layout")
+// ---------------------------------------------------------------------------
+
+// Packs one BF16 segment: rows [0, rows) of the row-major BF16 matrix src (row stride lds elements, K columns,
+// K % 64 == 0) into strips strip0 .. strip0 + ceil(rows / 8) - 1 of a BF16 strip-layout weight with KCH = K / 64
+// chunks per strip. The values are copied bit for bit; rows past `rows` up to the strip boundary are zero.
+// Grid and threads as gemv_pack_fp8 (dgx_kernels::dense::pack_grid): block (rb, kb) writes the halves of the
+// chunks of rows 128 rb .. and inputs 128 kb ...
+extern "C" __global__ void __launch_bounds__(256)
+gemv_pack_bf16(const bf16* __restrict__ src, int rows, int K, long long lds, uint4* __restrict__ dst, int strip0) {
+    const int KCH = K / CHUNK_K;
+    const int rb = blockIdx.x, kb = blockIdx.y;
+    const int r0 = rb * 128, r1 = min(r0 + 128, rows);
+    const int k0 = kb * SCALE_K, kw = min(SCALE_K, K - k0);
+    const int nstrips = (r1 - r0 + STRIP_ROWS - 1) / STRIP_ROWS, nch = kw / CHUNK_K;
+    const unsigned short* s16 = reinterpret_cast<const unsigned short*>(src);
+    for (int v = threadIdx.x; v < nstrips * nch * 2 * 32; v += blockDim.x) {
+        const int lane = v & 31, h = (v >> 5) & 1, cc = (v >> 6) % nch, st = (v >> 6) / nch;
+        const int g = lane >> 2, q = lane & 3;
+        const int r = r0 + st * STRIP_ROWS + g;
+        uint32_t words[4];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int k = k0 + cc * CHUNK_K + (2 * h + u) * 16 + 2 * q;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint32_t word = 0;
+                if (r < r1) {
+                    const unsigned short* p = s16 + (long long)r * lds + k + 8 * j;
+                    word = (uint32_t)p[0] | ((uint32_t)p[1] << 16);
+                }
+                words[2 * u + j] = word;
+            }
+        }
+        const int s = strip0 + rb * (128 / STRIP_ROWS) + st;
+        dst[(((size_t)s * KCH + kb * 2 + cc) * 2 + h) * 32 + lane] = make_uint4(words[0], words[1], words[2], words[3]);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // gemv_in: K = 2560, BF16 out
 // ---------------------------------------------------------------------------
 constexpr int IN_K = dgx_shape::HIDDEN, IN_KCH = IN_K / CHUNK_K, IN_KS = 8, IN_CPW = IN_KCH / IN_KS;
 
-template <int MT, int TERMS = 1>
+template <int MT, int TERMS = 1, bool BF = false>
 struct InCfg {
-    // An FP8x2 strip is twice the bytes: one strip in flight keeps the FP8 kernel's bytes in flight.
+    // An FP8x2 strip (and a BF16 strip) is twice the bytes: one strip in flight keeps the FP8 kernel's bytes in flight.
     static constexpr int PF = (MT == 32 || TERMS == 2) ? 1 : 2;
-    using S = Streamer<IN_CPW, IN_KS, MT, PF, TERMS>;
+    using S = Streamer<IN_CPW, IN_KS, MT, PF, TERMS, BF>;
 };
 
 // out[m][n] = bf16(sum_k x[m][k] W[n][k]) for n < N (N = 8 * strips; the
 // caller ignores padded rows). x: [M][ldx] BF16, out: [M][ldo] BF16.
 // TERMS = 2: w / scales are an FP8x2 weight of `strips` strips (stream.cuh).
-template <int MT, int TERMS = 1>
+// BF (TERMS = 2): w is a BF16 strip-layout weight; scales is not read.
+template <int MT, int TERMS = 1, bool BF = false>
 __device__ __forceinline__ void gemv_in_body(const uint4* w, const float* scales, int strips, const bf16* x,
                                              int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {
-    using S = typename InCfg<MT, TERMS>::S;
+    using S = typename InCfg<MT, TERMS, BF>::S;
     __shared__ float red[S::RED_FLOATS];
     const int sb = split_begin(strips, blockIdx.x, gridDim.x), se = split_begin(strips, blockIdx.x + 1, gridDim.x);
-    const uint4* w_lo = TERMS == 2 ? x2_lo_codes(w, strips, IN_KCH) : nullptr;
-    const float* s_lo = TERMS == 2 ? x2_lo_scales(scales, strips, IN_KCH) : nullptr;
+    const uint4* w_lo = TERMS == 2 && !BF ? x2_lo_codes(w, strips, IN_KCH) : nullptr;
+    const float* s_lo = TERMS == 2 && !BF ? x2_lo_scales(scales, strips, IN_KCH) : nullptr;
     S::run(w, scales, IN_KCH, 0, sb, se, x, ldx, M, red, [&](int s, int n, int m, float v) {
         out[(size_t)m * ldo + s * 8 + n] = __float2bfloat16_rn(DGX_RS_APPLY(v, s * 8 + n));
     }, w_lo, s_lo);
@@ -307,6 +354,17 @@ GEMV_IN_X2(8)
 GEMV_IN_X2(16)
 GEMV_IN_X2(32)
 
+// gemv_in on a BF16 strip-layout weight (the bf16 dense mode): gemv_in's arguments, `scales` not read.
+#define GEMV_IN_BF16(MT)                                                                                 \
+    extern "C" __global__ void __launch_bounds__(IN_KS * 32, 1)                                          \
+        gemv_in_bf16_m##MT(const uint4* __restrict__ w, const float* __restrict__ scales, int strips,    \
+                           const bf16* x, int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {             \
+        gemv_in_body<MT, 2, true>(w, scales, strips, x, ldx, M, out, ldo DGX_RS_ARG);                    \
+    }
+GEMV_IN_BF16(8)
+GEMV_IN_BF16(16)
+GEMV_IN_BF16(32)
+
 //
 // gemv_in_m64g8 (rc48-l64iqa, F; F64 measured GS 4 / 8 / 12 / 16 and GS=8 was best on gdn_in and qsa_in): y = x W^T for M <= 64 rows with one DRAM pass
 // over the weight. A block takes its strips in groups of GS; for each group it runs gemv_in_m32's Streamer twice,
@@ -317,10 +375,11 @@ GEMV_IN_X2(32)
 // every output is bit-identical to gemv_in_m32 on the same 32-row half.
 // A __syncthreads separates consecutive runs: Streamer double-buffers `red` by strip parity within one run, and the
 // next run's first strip writes red half 0 while the previous run's last epilogue may still read it.
-template <int GS>
+// BF: w is a BF16 strip-layout weight (scales not read); every output is bit-identical to gemv_in_bf16_m32's.
+template <int GS, bool BF = false>
 __device__ __forceinline__ void gemv_in_m64g_body(const uint4* w, const float* scales, int strips, const bf16* x,
                                                   int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {
-    using S = typename InCfg<32>::S;
+    using S = typename InCfg<32, BF ? 2 : 1, BF>::S;
     __shared__ float red[S::RED_FLOATS];
     const int sb = split_begin(strips, blockIdx.x, gridDim.x), se = split_begin(strips, blockIdx.x + 1, gridDim.x);
     for (int g0 = sb; g0 < se; g0 += GS) {
@@ -343,6 +402,17 @@ __device__ __forceinline__ void gemv_in_m64g_body(const uint4* w, const float* s
         gemv_in_m64g_body<GS>(w, scales, strips, x, ldx, M, out, ldo DGX_RS_ARG);                                   \
     }
 GEMV_IN_M64G(8)
+
+// gemv_in_m64g on a BF16 strip-layout weight. At GS 8 a group's chunks are twice the FP8 bytes in L2
+// (8 strips x 16 B x HIDDEN x 48 blocks: 15.7 MB at HIDDEN 2560, 12.6 MB at 2048, of the 24 MB L2); the GS was
+// tuned on FP8 and is unmeasured here.
+#define GEMV_IN_BF16_M64G(GS)                                                                            \
+    extern "C" __global__ void __launch_bounds__(IN_KS * 32, 1)                                          \
+        gemv_in_bf16_m64g##GS(const uint4* __restrict__ w, const float* __restrict__ scales, int strips, \
+                              const bf16* x, int ldx, int M, bf16* out, int ldo DGX_RS_PARAM) {          \
+        gemv_in_m64g_body<GS, true>(w, scales, strips, x, ldx, M, out, ldo DGX_RS_ARG);                  \
+    }
+GEMV_IN_BF16_M64G(8)
 
 // ---------------------------------------------------------------------------
 // gemv_proj_out: 6144 -> 2560 with the hyper-connection residual epilogue
@@ -378,17 +448,18 @@ static_assert(PO_KSPLIT * PO_RG <= 48, "gemv_proj_out: one block per SM");
 static_assert(PO_RG <= 16, "gemv_proj_out: the host zeroes PROJ_OUT_COUNTERS (16) counters, one per row group");
 
 // TERMS = 2: w / scales are an FP8x2 weight of PO_N / 8 strips (stream.cuh).
-template <int MT, int TERMS = 1>
+// BF (TERMS = 2): w is a BF16 strip-layout weight; scales is not read.
+template <int MT, int TERMS = 1, bool BF = false>
 __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scales, const bf16* x, int ldx, int M,
                                               bf16* X, int ldX, const bf16* inj, int ldinj, float* partial,
                                               unsigned* counters DGX_RS_PARAM) {
-    using S = Streamer<PO_CPW, PO_KS, MT, TERMS == 2 ? 1 : 2, TERMS>;
+    using S = Streamer<PO_CPW, PO_KS, MT, TERMS == 2 ? 1 : 2, TERMS, BF>;
     __shared__ float red[S::RED_FLOATS];
     __shared__ bool last;
     const int rg = blockIdx.x / PO_KSPLIT, kq = blockIdx.x % PO_KSPLIT;
     float* mine = partial + (size_t)kq * 32 * PO_N;
-    const uint4* w_lo = TERMS == 2 ? x2_lo_codes(w, PO_N / 8, PO_KCH) : nullptr;
-    const float* s_lo = TERMS == 2 ? x2_lo_scales(scales, PO_N / 8, PO_KCH) : nullptr;
+    const uint4* w_lo = TERMS == 2 && !BF ? x2_lo_codes(w, PO_N / 8, PO_KCH) : nullptr;
+    const float* s_lo = TERMS == 2 && !BF ? x2_lo_scales(scales, PO_N / 8, PO_KCH) : nullptr;
     S::run(w, scales, PO_KCH, kq * PO_KS * PO_CPW, rg * PO_STRIPS, (rg + 1) * PO_STRIPS, x, ldx, M, red,
            [&](int s, int n, int m, float v) { mine[m * PO_N + s * 8 + n] = v; }, w_lo, s_lo);
 
@@ -442,6 +513,19 @@ GEMV_PROJ_OUT(32)
 GEMV_PROJ_OUT_X2(8)
 GEMV_PROJ_OUT_X2(16)
 GEMV_PROJ_OUT_X2(32)
+
+// gemv_proj_out on a BF16 strip-layout weight: gemv_proj_out's arguments, `scales` not read.
+#define GEMV_PROJ_OUT_BF16(MT)                                                                                \
+    extern "C" __global__ void __launch_bounds__(PO_KS * 32, 1)                                               \
+        gemv_proj_out_bf16_m##MT(const uint4* __restrict__ w, const float* __restrict__ scales,               \
+                                 const bf16* x, int ldx, int M, bf16* X, int ldX,                             \
+                                 const bf16* inj, int ldinj, float* __restrict__ partial,                     \
+                                 unsigned* __restrict__ counters DGX_RS_PARAM) {                              \
+        proj_out_body<MT, 2, true>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);   \
+    }
+GEMV_PROJ_OUT_BF16(8)
+GEMV_PROJ_OUT_BF16(16)
+GEMV_PROJ_OUT_BF16(32)
 
 // ---------------------------------------------------------------------------
 // gemv_lm_head: logits, per-row top-64 and log-sum-exp
@@ -588,20 +672,21 @@ __device__ void block_select_topk(int n, LmSmem& sm) {
 // sums only real columns) and every sampler path that reads them see a padded id as impossible. Pass vocab for no
 // padding.
 // TERMS = 2: w / scales are an FP8x2 weight of vocab / 8 strips (stream.cuh).
-template <int MT, int TERMS = 1>
+// BF (TERMS = 2): w is a BF16 strip-layout weight; scales is not read.
+template <int MT, int TERMS = 1, bool BF = false>
 __device__ __forceinline__ void lm_head_body(const uint4* w, const float* scales, int vocab, const bf16* x,
                                              int ldx, int M, float* logits, int ldl, uint32_t* cand_key,
                                              uint32_t* cand_idx, float2* stats, unsigned* counter,
                                              float* top_logit, uint32_t* top_idx, float* lse, int real_vocab) {
-    using S = typename InCfg<MT, TERMS>::S;
+    using S = typename InCfg<MT, TERMS, BF>::S;
     __shared__ float red[S::RED_FLOATS];
     __shared__ LmSmem sm;
     __shared__ bool last;
     const int G = gridDim.x, b = blockIdx.x, tid = threadIdx.x;
     const int strips = vocab / 8;
     const int sb = split_begin(strips, b, G), se = split_begin(strips, b + 1, G);
-    const uint4* w_lo = TERMS == 2 ? x2_lo_codes(w, strips, LM_KCH) : nullptr;
-    const float* s_lo = TERMS == 2 ? x2_lo_scales(scales, strips, LM_KCH) : nullptr;
+    const uint4* w_lo = TERMS == 2 && !BF ? x2_lo_codes(w, strips, LM_KCH) : nullptr;
+    const float* s_lo = TERMS == 2 && !BF ? x2_lo_scales(scales, strips, LM_KCH) : nullptr;
     S::run(w, scales, LM_KCH, 0, sb, se, x, ldx, M, red, [&](int s, int n, int m, float v) {
         const int col = s * 8 + n;
         logits[(size_t)m * ldl + col] = col < real_vocab ? v : -INFINITY;
@@ -709,6 +794,20 @@ GEMV_LM_HEAD(32)
 GEMV_LM_HEAD_X2(8)
 GEMV_LM_HEAD_X2(16)
 GEMV_LM_HEAD_X2(32)
+
+// gemv_lm_head on a BF16 strip-layout weight (the bf16 dense mode): gemv_lm_head's arguments, `scales` not read.
+#define GEMV_LM_HEAD_BF16(MT)                                                                                \
+    extern "C" __global__ void __launch_bounds__(LM_THREADS, 1) gemv_lm_head_bf16_m##MT(                     \
+        const uint4* __restrict__ w, const float* __restrict__ scales, int vocab, const bf16* x,             \
+        int ldx, int M, float* logits, int ldl, uint32_t* __restrict__ cand_key,                             \
+        uint32_t* __restrict__ cand_idx, float2* __restrict__ stats, unsigned* __restrict__ counter,         \
+        float* top_logit, uint32_t* top_idx, float* lse, int real_vocab) {                                   \
+        lm_head_body<MT, 2, true>(w, scales, vocab, x, ldx, M, logits, ldl, cand_key, cand_idx, stats,       \
+                                  counter, top_logit, top_idx, lse, real_vocab);                             \
+    }
+GEMV_LM_HEAD_BF16(8)
+GEMV_LM_HEAD_BF16(16)
+GEMV_LM_HEAD_BF16(32)
 
 }  // namespace gemv
 

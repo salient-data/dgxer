@@ -40,3 +40,4 @@ hub	video_preprocessor_config.json	471	c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af
 tokenizer	tokenizer.json	9122387	1f8f5caf7bf5803a8ad71d0ff6528724d30aba6069a5e7b905ec396dc254e84a
 tokenizer	tokenizer-data.json	9085232	ee17f1d25c7f5c2d60d476b02e4e0cccb3096a5acea320526e756ec0ef494b7e
 packed	qwen4-35b-nvidia-8e5a3e90.dgxw	-	-
+packed	qwen4-35b-nvidia-8e5a3e90-bf16.dgxw	-	-

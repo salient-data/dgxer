@@ -1015,7 +1015,15 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
     }
     QSA_STAMP(5);
     };
-    if constexpr (GS) {
+    if constexpr (GS && sizeof(KV) == 2) {
+        // The BF16 KV path strides over all nz descriptors without gs_live's list (one() returns at once for an
+        // idle one). gs_live's static shared arrays on top of AttendSmem<bf16>::BYTES exceed the per-block opt-in
+        // limit on Qwen3.8. BF16 KV is not a serving path; the FP8 instantiation below is unchanged.
+        for (int k = z0; k < nz; k += gridDim.z) {
+            one(k);
+            __syncthreads();
+        }
+    } else if constexpr (GS) {
         // rc48-l64iq: only the live descriptors (lmt > 0 in one()), listed in parallel; above GS_CAP live, all nz.
         int n_live;
         const int* list = gs_live(nz, [&](const int zz) {

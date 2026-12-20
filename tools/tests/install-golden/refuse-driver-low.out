@@ -1,0 +1,5 @@
+dry run: nothing will be changed
+installing dgxer v1.1.1 (qwen4) into <W>/home/.local
+install.sh: requirement: NVIDIA driver 580 or newer is required (found: 575.51.03)
+install.sh: 1 requirement(s) not met; nothing was changed
+rc=1

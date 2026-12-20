@@ -39,6 +39,10 @@
 // memory into registers right after barrier 1, so the loads land during
 // phase B; the lo scales sit in SmemLo, after Smem. Every chunk's lo product
 // follows its hi product, so the summation order is fixed as in hc_pre.
+//
+// hc_pre_bf16 (the bf16 dense mode only) takes BF16 strip-layout down and up
+// weights (stream.cuh) and moves each chunk's two halves as hc_pre_x2 moves
+// a chunk's hi and lo terms; no scales are read (hc_pre_body's BF notes).
 #include "stream.cuh"
 #include "shapes.cuh"
 
@@ -148,7 +152,12 @@ __device__ __forceinline__ float xn_of(float x, float rrms, float w) {
 // MT: largest M accepted (8, 16 or 32); rows are processed in groups of up
 // to 16 (GT rows per group). TERMS = 2: wd / sd and wu / su are FP8x2 weights
 // (down_strips and HC * JSTRIPS strips).
-template <int MT, int TERMS = 1>
+// BF (TERMS = 2): wd and wu are BF16 strip-layout weights (stream.cuh); sd and su are not read. A BF16 chunk's two
+// 512-byte halves move as an FP8x2 chunk's hi and lo terms do: half 0 where the hi term goes (down: registers
+// before griddepcontrol.wait; up: shared memory by the loader warps), half 1 where the lo term goes (down: registers
+// after the RMS pass; up: registers after barrier 1). Each chunk's product starts from zero and is added unscaled
+// (chunk_mma_bf16), so the summation order is hc_pre's.
+template <int MT, int TERMS = 1, bool BF = false>
 __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
                                             const bf16* __restrict__ norm_w, const uint4* __restrict__ wd,
                                             const float* __restrict__ sd, int down_strips,
@@ -157,6 +166,7 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
                                             float eps, float* __restrict__ P, float* __restrict__ rrms_g,
                                             bf16* __restrict__ act, unsigned* __restrict__ barrier) {
     static_assert(TERMS == 1 || TERMS == 2, "one FP8 term, or an FP8x2 pair");
+    static_assert(!BF || TERMS == 2, "a BF16 chunk moves as an FP8x2 pair: TERMS = 2");
     constexpr int GT = MT < 16 ? MT : 16;  // rows per group
     constexpr int XV = HS / 8 / 32;          // 16-byte vectors per lane per stream row
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -168,10 +178,14 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
     const int js0 = (int)((long long)JSTRIPS * b / gridDim.x), js1 = (int)((long long)JSTRIPS * (b + 1) / gridDim.x);
     const int njs = js1 - js0;
     // The lo terms (TERMS == 2).
-    const uint4* wd_lo = TERMS == 2 ? x2_lo_codes(wd, down_strips, DOWN_KCH) : nullptr;
-    const float* sd_lo = TERMS == 2 ? x2_lo_scales(sd, down_strips, DOWN_KCH) : nullptr;
-    const uint4* wu_lo = TERMS == 2 ? x2_lo_codes(wu, HC * JSTRIPS, UP_KCH) : nullptr;
-    const float* su_lo = TERMS == 2 ? x2_lo_scales(su, HC * JSTRIPS, UP_KCH) : nullptr;
+    const uint4* wd_lo = TERMS == 2 && !BF ? x2_lo_codes(wd, down_strips, DOWN_KCH) : nullptr;
+    const float* sd_lo = TERMS == 2 && !BF ? x2_lo_scales(sd, down_strips, DOWN_KCH) : nullptr;
+    const uint4* wu_lo = TERMS == 2 && !BF ? x2_lo_codes(wu, HC * JSTRIPS, UP_KCH) : nullptr;
+    const float* su_lo = TERMS == 2 && !BF ? x2_lo_scales(su, HC * JSTRIPS, UP_KCH) : nullptr;
+    // The lane's vector of half h of chunk c of up strip `strip` (BF16 layout), or of the FP8 term at `w`.
+    auto up_vec = [&](const uint4* w, int strip, int c, int h, int l) -> const uint4* {
+        return BF ? wu + (((size_t)strip * UP_KCH + c) * 2 + h) * 32 + l : w + ((size_t)strip * UP_KCH + c) * 32 + l;
+    };
     // Phase C's lo up chunks of this warp's two streams, loaded after barrier 1.
     uint4 ulo[TERMS == 2 ? 2 : 1][TERMS == 2 ? UP_KCH : 1];
 
@@ -184,11 +198,13 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
         // on chunk 0 while later chunks are in flight.
         const int t = threadIdx.x - COMPUTE_WARPS * 32, nt = NTHREADS - COMPUTE_WARPS * 32;
         asm volatile("bar.sync 2, %0;" ::"r"(NTHREADS) : "memory");
-        for (int v = t; v < njs * HC * UP_KSB; v += nt) {
-            const int us = v / UP_KSB;
-            const int strip = (us % HC) * JSTRIPS + js0 + us / HC;
-            cp_async4(&sm.up_scale[us][v % UP_KSB], su + strip * UP_KSB + v % UP_KSB);
-            if constexpr (TERMS == 2) cp_async4(&slo.up_scale[us][v % UP_KSB], su_lo + strip * UP_KSB + v % UP_KSB);
+        if constexpr (!BF) {
+            for (int v = t; v < njs * HC * UP_KSB; v += nt) {
+                const int us = v / UP_KSB;
+                const int strip = (us % HC) * JSTRIPS + js0 + us / HC;
+                cp_async4(&sm.up_scale[us][v % UP_KSB], su + strip * UP_KSB + v % UP_KSB);
+                if constexpr (TERMS == 2) cp_async4(&slo.up_scale[us][v % UP_KSB], su_lo + strip * UP_KSB + v % UP_KSB);
+            }
         }
         // At most two groups (2 x 14 KB) are in flight, so the compute warps'
         // latency-bound loads (X, partial sums) never queue behind 70 KB.
@@ -198,7 +214,7 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
             for (int v = t; v < njs * HC * 32; v += nt) {
                 const int l = v & 31, us = v >> 5;  // us = jl * HC + s
                 const int strip = (us % HC) * JSTRIPS + js0 + us / HC;
-                cp_async16(&sm.up[(us * UP_KCH + c) * 32 + l], wu + ((size_t)strip * UP_KCH + c) * 32 + l);
+                cp_async16(&sm.up[(us * UP_KCH + c) * 32 + l], up_vec(wu, strip, c, 0, l));
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
         }
@@ -214,8 +230,9 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
         if (has_strip) {
 #pragma unroll
             for (int c = 0; c < SLICE_CH; ++c)
-                wreg[c] = ld_stream_u4(chunk_ptr(wd, dstrip, DOWN_KCH, ks * SLICE_CH + c));
-            if (lane < SLICE_CH) {
+                wreg[c] = ld_stream_u4(BF ? bf16_chunk_ptr(wd, dstrip, DOWN_KCH, ks * SLICE_CH + c, 0)
+                                          : chunk_ptr(wd, dstrip, DOWN_KCH, ks * SLICE_CH + c));
+            if (!BF && lane < SLICE_CH) {
                 cp_async4(&sm.down_scale[warp][lane], sd + dstrip * DOWN_KSB + (ks * SLICE_CH + lane) / 2);
                 if constexpr (TERMS == 2)
                     cp_async4(&slo.down_scale[warp][lane], sd_lo + dstrip * DOWN_KSB + (ks * SLICE_CH + lane) / 2);
@@ -271,7 +288,8 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
             if (has_strip) {
 #pragma unroll
                 for (int c = 0; c < SLICE_CH; ++c)
-                    wlo[c] = ld_stream_u4(chunk_ptr(wd_lo, dstrip, DOWN_KCH, ks * SLICE_CH + c));
+                    wlo[c] = ld_stream_u4(BF ? bf16_chunk_ptr(wd, dstrip, DOWN_KCH, ks * SLICE_CH + c, 1)
+                                             : chunk_ptr(wd_lo, dstrip, DOWN_KCH, ks * SLICE_CH + c));
             }
         }
         asm volatile("cp.async.wait_group 0;" ::: "memory");  // down scales, norm slice
@@ -298,8 +316,12 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
                 for (int c = 0; c < SLICE_CH; ++c) {
                     AFrag<GT> a;
                     xs_afrag<GT>(a, sm.u.xs, mrows, c);
-                    chunk_mma<GT>(acc, a, wreg[c], sm.down_scale[warp][c]);
-                    if constexpr (TERMS == 2) chunk_mma<GT>(acc, a, wlo[c], slo.down_scale[warp][c]);
+                    if constexpr (BF) {
+                        chunk_mma_bf16<GT>(acc, a, wreg[c], wlo[c]);
+                    } else {
+                        chunk_mma<GT>(acc, a, wreg[c], sm.down_scale[warp][c]);
+                        if constexpr (TERMS == 2) chunk_mma<GT>(acc, a, wlo[c], slo.down_scale[warp][c]);
+                    }
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -321,7 +343,7 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
                     const int strip = (us % HC) * JSTRIPS + js0 + us / HC;
 #pragma unroll
                     for (int c = 0; c < UP_KCH; ++c)
-                        ulo[s][c] = ld_stream_u4(wu_lo + ((size_t)strip * UP_KCH + c) * 32 + lane);
+                        ulo[s][c] = ld_stream_u4(up_vec(wu_lo, strip, c, 1, lane));
                 }
             }
         }
@@ -394,8 +416,12 @@ __device__ __forceinline__ void hc_pre_body(const bf16* X, int ldX, int M,
 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
                     const int us = jw * HC + 2 * half + s;
-                    chunk_mma<GT>(acc[g][s], a, sm.up[(us * UP_KCH + c) * 32 + lane], sm.up_scale[us][c / 2]);
-                    if constexpr (TERMS == 2) chunk_mma<GT>(acc[g][s], a, ulo[s][c], slo.up_scale[us][c / 2]);
+                    if constexpr (BF) {
+                        chunk_mma_bf16<GT>(acc[g][s], a, sm.up[(us * UP_KCH + c) * 32 + lane], ulo[s][c]);
+                    } else {
+                        chunk_mma<GT>(acc[g][s], a, sm.up[(us * UP_KCH + c) * 32 + lane], sm.up_scale[us][c / 2]);
+                        if constexpr (TERMS == 2) chunk_mma<GT>(acc[g][s], a, ulo[s][c], slo.up_scale[us][c / 2]);
+                    }
                 }
             }
         }
@@ -471,6 +497,22 @@ HC_PRE(32)
 HC_PRE_X2(8)
 HC_PRE_X2(16)
 HC_PRE_X2(32)
+
+// hc_pre_bf16_m{8,16,32}: hc_pre on BF16 strip-layout down and up weights (same arguments; sd and su are not read);
+// dynamic shared memory HC_PRE_SMEM_BYTES (no SmemLo: no scales).
+#define HC_PRE_BF16(MT)                                                                                       \
+    extern "C" __global__ void __launch_bounds__(hc::NTHREADS, 1) hc_pre_bf16_m##MT(                          \
+        const __nv_bfloat16* X, int ldX, int M, const __nv_bfloat16* __restrict__ norm_w,                     \
+        const uint4* __restrict__ wd, const float* __restrict__ sd, int down_strips,                         \
+        const uint4* __restrict__ wu, const float* __restrict__ su, __nv_bfloat16* block_in,                 \
+        int ldb, __nv_bfloat16* inj, float eps, float* __restrict__ P,                                        \
+        float* __restrict__ rrms, __nv_bfloat16* __restrict__ act, unsigned* __restrict__ barrier) {         \
+        hc::hc_pre_body<MT, 2, true>(X, ldX, M, norm_w, wd, sd, down_strips, wu, su, block_in, ldb, inj, eps, \
+                                     P, rrms, act, barrier);                                                  \
+    }
+HC_PRE_BF16(8)
+HC_PRE_BF16(16)
+HC_PRE_BF16(32)
 
 // The host passes this as the dynamic shared memory size (HC_PRE_SMEM_BYTES).
 // Qwen3.8 (MAX_JS 7, COMPUTE_WARPS 14, SLICE 640, SLICE_CH 10, UP_KCH 5, UP_KSB 3), in bytes:

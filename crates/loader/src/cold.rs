@@ -50,6 +50,9 @@ pub(crate) struct Packers {
     /// Per-channel FP8 codes into the strip layout (Qwen4 builds only; Qwen3.8 builds do not compile it).
     fp8_codes: Option<Function>,
     fp8x2: Function,
+    /// `gemv_pack_bf16` and `moe_pack_bf16` (the bf16 dense mode, [`crate::plan::DenseFormat::Bf16`]).
+    bf16: Function,
+    moe_bf16: Function,
     mx_to_bf16: Function,
     block_scales_pow2: Function,
     nvfp4: Function,
@@ -67,6 +70,8 @@ impl Packers {
             fp8_pow2: module.function(knames::GEMV_PACK_FP8_POW2)?,
             fp8_codes: if dgx_shapes::IS_QWEN4 { Some(module.function(knames::GEMV_PACK_FP8_CODES)?) } else { None },
             fp8x2: module.function(knames::GEMV_PACK_FP8X2)?,
+            bf16: module.function(knames::GEMV_PACK_BF16)?,
+            moe_bf16: module.function(mnames::PACK_BF16)?,
             mx_to_bf16: module.function(knames::MXFP8_TO_BF16)?,
             block_scales_pow2: module.function(mnames::FP8_BLOCK_SCALES_POW2)?,
             nvfp4: module.function(mnames::PACK_NVFP4)?,
@@ -178,6 +183,16 @@ pub fn load(
         0 => None,
         n => Some(dgx_gpu::DeviceBuffer::<u8>::alloc(ctx, n as usize)?),
     };
+    // Shared16 (bf16 dense mode): moe_pack_bf16 reads its sources as uint4, but a safetensors tensor is only 8-byte
+    // aligned in the file (Qwen4 nvidia 8e5a3e90: 66 of 123 shared-expert tensors at offset 8 mod 16; an earlier pack run died
+    // with CUDA_ERROR_MISALIGNED_ADDRESS). A source that is not 16-byte aligned is copied here first, in stream order.
+    let t16_stage = {
+        let jobs = plan.jobs.iter().filter(|j| matches!(j.work, Work::Shared16 { .. }));
+        match jobs.map(|j| j.srcs.iter().map(|s| s.len.next_multiple_of(256)).sum::<u64>()).max() {
+            None => None,
+            Some(n) => Some(dgx_gpu::DeviceBuffer::<u8>::alloc(ctx, n as usize)?),
+        }
+    };
 
     let files: Vec<File> = index.shards.iter().map(|s| uring::open_direct_read(&s.path)).collect::<Result<_>>()?;
     let mut ring = Ring::new(QUEUE_DEPTH)?;
@@ -259,7 +274,13 @@ pub fn load(
                 let base_h = unsafe { host.add(si * SLOT_BYTES as usize) };
                 let base_d = dev + si as u64 * SLOT_BYTES;
                 for (j, pos) in &slots[si].jobs {
-                    let scratch = Scratch { shared_scales: &shared_scales, draft_rows: draft_rows.as_ref(), mx: mx_scratch.as_ref(), ones: &ones };
+                    let scratch = Scratch {
+                        shared_scales: &shared_scales,
+                        draft_rows: draft_rows.as_ref(),
+                        mx: mx_scratch.as_ref(),
+                        ones: &ones,
+                        t16_stage: t16_stage.as_ref(),
+                    };
                     run_job(&weights, plan, &packers, stream, &scratch, &mut scale2, *j, pos, base_h, base_d)?;
                 }
                 slots[si].event.record(stream)?;
@@ -295,6 +316,8 @@ struct Scratch<'a> {
     mx: Option<&'a dgx_gpu::DeviceBuffer<u8>>,
     /// [`SHARED_SCALE_BLOCKS`] BF16 ones: the block scales of per-channel FP8 T8 tiles.
     ones: &'a dgx_gpu::DeviceBuffer<u16>,
+    /// 16-byte aligned copies of a Shared16 job's sources (present when the plan has Shared16 jobs).
+    t16_stage: Option<&'a dgx_gpu::DeviceBuffer<u8>>,
 }
 
 /// `mxfp8_to_bf16` of `n` elements at `w` (scales at `sc`) into `out`.
@@ -310,6 +333,43 @@ fn expand_mxfp8(p: &Packers, stream: &Stream, w: sys::CUdeviceptr, sc: sys::CUde
     let cfg = LaunchConfig::linear((n.div_ceil(256) as u32).min(48 * 32), 256);
     unsafe { stream.launch(&p.mx_to_bf16, &cfg, &mut args![w, sc, nn, out])? };
     Ok(())
+}
+
+/// One Shared16 job: the BF16 gate, up and down sources `srcs` (device pointer, bytes) into the T16 tiles at `dst`, as
+/// dgx_moe::MoeKernels16::pack_expert: gate-up slices (INTER / 16, K = HIDDEN), then down (HIDDEN / 32, K = INTER) at
+/// the gate-up bytes. moe_pack_bf16 loads uint4 from its sources, and a safetensors tensor is only 8-byte aligned in the
+/// file, so a source that is not 16-byte aligned is first copied into `stage` (stream order; jobs run in order on
+/// one stream, so the next job's copies follow this job's kernels). Returns the pointers the kernels read.
+pub(crate) fn pack_shared16(
+    moe_bf16: &Function,
+    stream: &Stream,
+    stage: Option<&dgx_gpu::DeviceBuffer<u8>>,
+    dst: sys::CUdeviceptr,
+    srcs: [(sys::CUdeviceptr, u64); 3],
+) -> Result<[sys::CUdeviceptr; 3]> {
+    let mut at = 0u64;
+    let mut src16 = [0 as sys::CUdeviceptr; 3];
+    for (s, &(p, n)) in src16.iter_mut().zip(&srcs) {
+        *s = if p % 16 == 0 {
+            p
+        } else {
+            let st = stage.expect("Shared16 job with a misaligned source and no staging buffer");
+            assert!(at + n <= st.bytes() as u64, "Shared16 staging buffer too small");
+            let d = st.device_ptr() + at;
+            cuda(unsafe { sys::cuMemcpyDtoDAsync_v2(d, p, n as usize, stream.raw()) }, "cuMemcpyDtoDAsync")?;
+            at += n.next_multiple_of(256);
+            d
+        };
+    }
+    let gu_bytes = ((INTER / 16) * (HIDDEN / 32) * 2048) as u64;
+    let null: sys::CUdeviceptr = 0;
+    for (d, lo, hi, slices, k) in [(dst, src16[0], src16[1], INTER / 16, HIDDEN), (dst + gu_bytes, src16[2], null, HIDDEN / 32, INTER)] {
+        let total = slices * (k / 32) * 128;
+        let cfg = LaunchConfig::linear(total.div_ceil(256) as u32, 256);
+        let (s, kk) = (slices as i32, k as i32);
+        unsafe { stream.launch(moe_bf16, &cfg, &mut args![d, lo, hi, s, kk])? };
+    }
+    Ok(src16)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,6 +424,26 @@ fn run_job(
                 pdl: false,
             };
             unsafe { stream.launch(&p.fp8x2, &cfg, &mut args![src, n, kk, lds, dst, sc, dst_lo, sc_lo, s0])? };
+        }
+        Work::Bf16 { w: we, k, rows, strip0 } => {
+            aligned(0, 2)?;
+            let (src, n, kk, lds, dst, s0) = (src_d(0), rows as i32, k as i32, k as i64, entry_ptr(we), strip0 as i32);
+            // Grid and block as gemv_pack_fp8 (dgx_kernels::knames::GEMV_PACK_BF16).
+            let cfg = LaunchConfig {
+                grid: dense::pack_grid(rows, k),
+                block: (dense::PACK_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+                pdl: false,
+            };
+            unsafe { stream.launch(&p.bf16, &cfg, &mut args![src, n, kk, lds, dst, s0])? };
+        }
+        Work::Shared16 { entry, slot } => {
+            for i in 0..3 {
+                aligned(i, 2)?;
+            }
+            let dst = entry_ptr(entry) + (slot * dgx_moe::SHARED16_BYTES) as u64;
+            let srcs = [0, 1, 2].map(|i| (src_d(i), job.srcs[i].len));
+            pack_shared16(&p.moe_bf16, stream, scratch.t16_stage, dst, srcs)?;
         }
         Work::Mxfp8 { w: we, s, k, rows, strip0 } => {
             let mx = scratch.mx.expect("MXFP8 job without scratch").device_ptr();
@@ -598,5 +678,69 @@ mod rowscale_tests {
         }
         assert_eq!(bad, 0, "{bad} of {checked} products round");
         assert!(checked > 10_000_000, "{checked}");
+    }
+}
+
+#[cfg(test)]
+mod shared16_stage_tests {
+    use super::*;
+
+    /// Regression test (GPU; needs a GPU, run with --ignored). The nvidia Qwen4 checkpoint stores 66 of its 123
+    /// shared-expert tensors at file offset 8 mod 16, and moe_pack_bf16 loads uint4 from its sources, so packing straight
+    /// from the file faulted (CUDA_ERROR_MISALIGNED_ADDRESS). pack_shared16 must stage such sources and produce the
+    /// host reference's T16 bytes (dgx_moe::host_t16) bit for bit, whatever each source's alignment.
+    #[test]
+    #[ignore]
+    fn shared16_misaligned_sources_pack_like_the_host() {
+        let ctx = Context::new(0).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+        let stream = Stream::new(&ctx).unwrap();
+        let f = module.function(mnames::PACK_BF16).unwrap();
+        let n = INTER * HIDDEN;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |len: usize| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    let b = (seed >> 48) as u16;
+                    if b & 0x7F80 == 0x7F80 { b & !0x4000 } else { b } // finite BF16 values only
+                })
+                .collect()
+        };
+        let (g, u, d) = (random(n), random(n), random(n));
+        let want = dgx_moe::host_t16(&g, &u, &d);
+        let bytes = (n * 2) as u64;
+        let pitch = bytes + 256;
+        let src = dgx_gpu::DeviceBuffer::<u8>::alloc(&ctx, (3 * pitch + 256) as usize).unwrap();
+        // The production sizing: each staged source at a 256-byte multiple.
+        let stage = dgx_gpu::DeviceBuffer::<u8>::alloc(&ctx, (3 * bytes.next_multiple_of(256)) as usize).unwrap();
+        let cases: [(&str, [u64; 3], bool); 4] = [
+            ("all three at 8 mod 16 (the checkpoint's case)", [8, 8, 8], true),
+            ("gate aligned, up at 8, down aligned", [0, 8, 0], true),
+            ("2-byte aligned only (2, 10, 6 mod 16)", [2, 10, 6], true),
+            ("all aligned, no staging buffer", [0, 0, 0], false),
+        ];
+        for (what, offs, staged) in cases {
+            let mut srcs = [(0 as sys::CUdeviceptr, bytes); 3];
+            for (i, (v, s)) in [&g, &u, &d].into_iter().zip(srcs.iter_mut()).enumerate() {
+                let p = src.device_ptr() + i as u64 * pitch + offs[i];
+                cuda(unsafe { sys::cuMemcpyHtoD_v2(p, v.as_ptr().cast(), bytes as usize) }, "cuMemcpyHtoD").unwrap();
+                *s = (p, bytes);
+            }
+            let mut dst = dgx_gpu::DeviceBuffer::<u8>::alloc(&ctx, dgx_moe::SHARED16_BYTES).unwrap();
+            dst.memset_u8(0xA5).unwrap();
+            let read = pack_shared16(&f, &stream, if staged { Some(&stage) } else { None }, dst.device_ptr(), srcs).unwrap();
+            stream.synchronize().unwrap();
+            let mut got = vec![0u8; dgx_moe::SHARED16_BYTES];
+            dst.copy_to_host(&mut got).unwrap();
+            let nstaged = read.iter().zip(&srcs).filter(|(r, s)| **r != s.0).count();
+            for (r, s) in read.iter().zip(&srcs) {
+                assert_eq!(r % 16, 0, "{what}: the kernel reads a source at {r:#x}, not 16-byte aligned");
+                assert_eq!(*r == s.0, s.0 % 16 == 0, "{what}: an aligned source was staged or a misaligned one was not");
+            }
+            let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            println!("{what}: {nstaged} sources staged, {bad} of {} bytes differ from host_t16", want.len());
+            assert_eq!(bad, 0, "{what}: the T16 bytes differ from the host reference");
+        }
     }
 }

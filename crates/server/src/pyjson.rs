@@ -240,7 +240,12 @@ impl Py {
 /// rejected. A lone surrogate escape becomes U+FFFD (Python would keep it).
 pub fn loads(s: &str) -> Option<Py> {
     let b = s.as_bytes();
-    let mut p = Parser { b, i: 0 };
+    let mut p = Parser {
+        b,
+        i: 0,
+        #[cfg(test)]
+        reference: false,
+    };
     p.ws();
     let v = p.value()?;
     p.ws();
@@ -250,6 +255,10 @@ pub fn loads(s: &str) -> Option<Py> {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    /// Tests only: parse strings with the earlier character-by-character copy, as the reference for the
+    /// semantic-equality tests.
+    #[cfg(test)]
+    reference: bool,
 }
 
 impl Parser<'_> {
@@ -386,6 +395,72 @@ impl Parser<'_> {
         }
     }
     fn string(&mut self) -> Option<String> {
+        #[cfg(test)]
+        if self.reference {
+            return self.string_reference();
+        }
+        self.i += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            // A run of plain bytes, up to the next quote, backslash or control byte, in one copy (the old
+            // per-character copy re-validated the rest of the buffer for every character, O(n^2) in the body). The
+            // input is a &str and the three stop bytes are ASCII, so the run ends on a character boundary and the
+            // check below validates each byte once.
+            let start = self.i;
+            while self.i < self.b.len() && !matches!(self.b[self.i], b'"' | b'\\' | 0x00..=0x1f) {
+                self.i += 1;
+            }
+            if self.i > start {
+                out.push_str(std::str::from_utf8(&self.b[start..self.i]).ok()?);
+            }
+            let c = *self.b.get(self.i)?;
+            match c {
+                b'"' => {
+                    self.i += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    let e = *self.b.get(self.i + 1)?;
+                    self.i += 2;
+                    self.escape(e, &mut out)?;
+                }
+                _ => return None, // a control byte
+            }
+        }
+    }
+    /// One escape after its backslash (`e`, already consumed): appended to `out`; None for an unknown escape.
+    fn escape(&mut self, e: u8, out: &mut String) -> Option<()> {
+        match e {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{08}'),
+            b'f' => out.push('\u{0c}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let hi = self.hex4()?;
+                if (0xD800..0xDC00).contains(&hi) && self.b[self.i..].starts_with(b"\\u") {
+                    let save = self.i;
+                    self.i += 2;
+                    let lo = self.hex4()?;
+                    if (0xDC00..0xE000).contains(&lo) {
+                        let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                        out.push(char::from_u32(cp)?);
+                        return Some(());
+                    }
+                    self.i = save;
+                }
+                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    /// The earlier string parser, kept unchanged as the tests' reference.
+    #[cfg(test)]
+    fn string_reference(&mut self) -> Option<String> {
         self.i += 1; // opening quote
         let mut out = String::new();
         loop {
@@ -535,6 +610,114 @@ mod py_tests {
         assert!(loads("{\"a\": \"x\ny\"}").is_none());
         assert!(loads("[1] x").is_none());
         assert_eq!(loads(r#""😀""#).unwrap(), Py::Str("😀".into()));
+    }
+
+    /// loads with the earlier string parser (Parser::string_reference).
+    fn loads_reference(s: &str) -> Option<Py> {
+        let b = s.as_bytes();
+        let mut p = Parser { b, i: 0, reference: true };
+        p.ws();
+        let v = p.value()?;
+        p.ws();
+        if p.i == b.len() { Some(v) } else { None }
+    }
+
+    /// The run copy gives what the old per-character copy gave, accepted or refused, on every case below.
+    /// (loads takes a &str, so its input is always valid UTF-8: qwen4_prompt's from_utf8 refuses an invalid body
+    /// before loads sees it, and falls back to the parsed Value.)
+    #[test]
+    fn run_copy_matches_the_reference_parser() {
+        let deep = format!("{}\"x\"{}", "[".repeat(200), "]".repeat(200));
+        let cases: Vec<String> = [
+            r#""""#, r#""plain ascii""#, r#""é ü ß 中文 😀 🇩🇪""#, r#""mixed é then \n then 😀 then \"q\"""#,
+            r#""\" \\ \/ \b \f \n \r \t""#, r#""\u0041\u00e9\u4e2d""#, r#""\ud83d\ude00""#, r#""lone high \ud83d end""#,
+            r#""lone low \ude00 end""#, r#""high then non-low \ud83d\u0041""#, r#""high at end \ud83d""#, r#""\u0000 nul""#,
+            r#""bad escape \x""#, r#""bad hex \u12g4""#, r#""short hex \u12""#, "\"raw control \u{1} byte\"", "\"raw tab \t\"",
+            "\"raw newline \n\"", "\"del \u{7f} ok\"", r#""unterminated"#, r#""ends in backslash \"#, r#""é"#,
+            r#"{"k\u00e9y": ["a", "b\"c", {"d": "😀\n"}], "k": "v"}"#, r#"{"a": "x", "a": "y"}"#, r#"["a" "b"]"#,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([deep])
+        .collect();
+        for c in &cases {
+            assert_eq!(loads(c), loads_reference(c), "case {c:?}");
+        }
+        assert_eq!(loads(r#""\ud83d\ude00 é""#), Some(Py::Str("😀 é".into())));
+        assert_eq!(loads("\"a\u{1}b\""), None);
+    }
+
+    /// Linear-time parse: parse time grows linearly with the body (the old copy was quadratic). Best of 3
+    /// per size; a body 4x larger must parse within 6x the time.
+    #[test]
+    fn parse_time_is_linear_in_the_body() {
+        let body = |lines: usize| -> String {
+            let text: String = (0..lines).map(|i| format!("Entry {i:06}: é 中 value {:05} on this line.\n", (i * 7919) % 100003)).collect();
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": text}]}).to_string()
+        };
+        let best = |s: &str| -> f64 {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    assert!(loads(s).is_some());
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, large) = (body(4000), body(16000));
+        let (ts, tl) = (best(&small), best(&large));
+        assert!(tl <= 6.0 * ts.max(1e-4), "{} bytes {ts:.4} s, {} bytes {tl:.4} s: {:.1}x for a 4x body", small.len(), large.len(), tl / ts.max(1e-4));
+    }
+
+    /// Random JSON through serde_json's writer, and through a writer that escapes every non-ASCII
+    /// character as \uXXXX (surrogate pairs above U+FFFF), parses to the same value as Py::from_json of the
+    /// source, and the same as the reference parser.
+    #[test]
+    fn random_json_matches_serde_json() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        const CH: &[char] = &['a', 'Z', '0', ' ', '"', '\\', '/', '\n', '\t', '\u{1}', '\u{1f}', '\u{7f}', 'é', 'ß', '中', '😀', '\u{10ffff}', '\u{fffd}'];
+        fn rand_value(r: &mut dyn FnMut(u64) -> u64, depth: u32) -> serde_json::Value {
+            use serde_json::Value as V;
+            let s = |r: &mut dyn FnMut(u64) -> u64| -> String { (0..r(40)).map(|_| CH[r(CH.len() as u64) as usize]).collect() };
+            match if depth == 0 { r(4) } else { r(6) } {
+                0 => V::Null,
+                1 => V::Bool(r(2) == 1),
+                2 => V::from(r(1_000_000) as i64 - 500_000),
+                3 => V::String(s(r)),
+                4 => V::Array((0..r(5)).map(|_| rand_value(r, depth - 1)).collect()),
+                _ => V::Object((0..r(5)).map(|_| (s(r), rand_value(r, depth - 1))).collect()),
+            }
+        }
+        fn ascii_escaped(s: &str) -> String {
+            let mut o = String::new();
+            for ch in s.chars() {
+                if ch.is_ascii() {
+                    o.push(ch);
+                } else {
+                    let mut u = [0u16; 2];
+                    for w in ch.encode_utf16(&mut u) {
+                        o.push_str(&format!("\\u{w:04x}"));
+                    }
+                }
+            }
+            o
+        }
+        for i in 0..400 {
+            let v = rand_value(&mut rnd, 4);
+            let want = Py::from_json(&v);
+            let text = serde_json::to_string(&v).unwrap();
+            let esc = ascii_escaped(&text);
+            for t in [&text, &esc] {
+                assert_eq!(loads(t).as_ref(), Some(&want), "case {i}: {t}");
+                assert_eq!(loads(t), loads_reference(t), "case {i}: {t}");
+            }
+        }
     }
 
     #[test]

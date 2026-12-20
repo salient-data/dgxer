@@ -42,6 +42,10 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 
 ## Build
 
+**One-line install.** `curl -fsSL https://dgxer.com/install.sh | sh` builds the newest release from source on the
+Spark and installs it under your prefix (default `~/.local`). Run `sh install.sh --help`, or read the script's header,
+for `--version`, `--prefix`, `--model`, `--dry-run`, `--uninstall` and `--rollback`. To build by hand instead:
+
 A build serves one model, and `DGX_MODEL` picks it: `qwen38` or `qwen4`. A build without it, or with any other
 value, stops with one line naming `DGX_MODEL`. From the repository root, on the Spark, build the model you serve:
 
@@ -257,6 +261,15 @@ What step 2 does, inside the prep image like the Qwen3.8 steps:
 3. **pack** runs `dgx-weights cold` on the GPU and writes `$W4/packed/qwen4-35b-nvidia-8e5a3e90.dgxw`. The packed
    file records revision 8e5a3e90, and the server refuses it with any other checkpoint.
 
+**BF16 dense weights (experimental).** FP8 is the default and the tested configuration. To keep the checkpoint's
+BF16 weights outside the routed experts in BF16 instead, prepare a second weights directory with `--dense bf16` and
+serve from its weights.env:
+`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer-prep:qwen4 --out /data/dgxer-weights-qwen4-bf16`.
+Its packed file, `qwen4-35b-nvidia-8e5a3e90-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
+correspondingly more memory. Its weights.env sets `DENSE_PRECISION=bf16`, which `tools/serve-engine.sh` passes to the
+server as `--qwen4-dense-precision bf16`. The server refuses a BF16 pack served as FP8, and an FP8 pack served as
+BF16. This option may change or be removed in a later release.
+
 ### Clients
 
 - **OpenAI SDKs and tools:** base URL `http://<host>:8100/v1`, API key = the key file's contents, model
@@ -330,6 +343,17 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   Under load, more than `DGX_MAX_WAITING` queued requests (default 256) get HTTP 429 with `Retry-After`. With
   `DGX_QUEUE_TIMEOUT_S` set (default off), a request still queued past it gets 503, or an error event if it is
   already streaming.
+- **When a stream starts.** A streamed request sends no bytes, headers included, until it is validated, rendered and
+  tokenized, so every error found up to then keeps its HTTP status (400, 413, 429, 503), as for a non-streamed
+  request. That silence grows with the prompt's length: the server reads, renders and tokenizes the whole prompt
+  before it sends the headers.
+  Then the headers and a first event go out at once: one `:` comment on `/v1/chat/completions` and
+  `/v1/completions`, `message_start` and a `ping` on `/v1/messages`, `response.created` and `response.in_progress`
+  on `/v1/responses`. After that, the OpenAI-style routes and `/v1/responses` send a `:` comment after every
+  `sse_ping_s` seconds (default 10) without an event; `/v1/messages` sends a `ping` event every `sse_ping_s` seconds
+  until the generation ends. The preparation runs off the server's async workers, as do
+  `/tokenize`, `/detokenize` and `/v1/messages/count_tokens`, so one long prompt does not delay other streams' events
+  or `/health`.
 - **Structured output limits.** A JSON schema, regex, choice list or Lark grammar is checked before it is compiled.
   One over a limit gets HTTP 400 with a message that names the limit:
   - Lark: 1 MiB, 20,000 rules, and a reference chain of 5,000 (weighted by the rules' sizes).

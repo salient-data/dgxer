@@ -184,6 +184,24 @@ pub struct AppState {
     /// The tokenizer's id limit (max id + 1): a client-sent token id at or above it is a 400. dgx-serve-cuda sets it
     /// from the tokenizer; tests and tools use `dgx_engine::VOCAB`-sized values (no padding) via [`DEFAULT_REAL_VOCAB`].
     pub real_vocab: usize,
+    /// Test hook: a blocking pause, in milliseconds, at the start of every render or tokenize step of a
+    /// request (render_chat_raw, /tokenize's prompt, /detokenize), so a test can show those steps run off the runtime
+    /// workers. 0 at construction; no setting or flag reaches it (tests set it with [`AppState::set_prep_delay`]).
+    pub prep_delay_ms: AtomicU64,
+}
+
+impl AppState {
+    /// Sets [`AppState::prep_delay_ms`] (tests only).
+    pub fn set_prep_delay(&self, d: std::time::Duration) {
+        self.prep_delay_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn prep_pause(&self) {
+        let ms = self.prep_delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
 }
 
 /// The padded vocabulary of the engine (`dgx_engine::VOCAB`): [`AppState::real_vocab`] when no tokenizer limit is known.
@@ -296,15 +314,42 @@ pub fn retry_after_s() -> u64 {
     *V.get_or_init(|| dgx_model::env_setting("DGX_RETRY_AFTER_S", RETRY_AFTER_S))
 }
 
-/// Seconds between keep-alive events on a streaming response (Anthropic `ping` events, Responses SSE
-/// comments), which keep a client's idle timer from firing during a long prefill or a long tool call. The
-/// default of [`sse_ping`].
+/// Seconds between keep-alive events on a streaming response (Anthropic `ping` events; SSE comments on the
+/// Responses, chat completions and completions streams), which keep a client's idle timer from firing during
+/// a long prefill or a long tool call. The default of [`sse_ping`].
 pub const SSE_PING_S: u64 = 10;
 
 /// The keep-alive interval: `DGX_SSE_PING_S` seconds (at least 1), else [`SSE_PING_S`] (read once).
 pub fn sse_ping() -> std::time::Duration {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::time::Duration::from_secs(*V.get_or_init(|| dgx_model::env_setting("DGX_SSE_PING_S", SSE_PING_S).max(1)))
+}
+
+/// The response of an OpenAI-style stream (`/v1/chat/completions`, `/v1/completions`): the headers, one
+/// `:` comment at once, then a `:` comment after every [`sse_ping`] of silence, as `/v1/responses` sends. Before,
+/// these streams sent nothing until the first token, so a long cold prefill could trip a client's or a proxy's idle
+/// timeout. The opening comment closes the interval's first wait: without it, the first byte after the headers came
+/// a full [`sse_ping`] later. The comments are the
+/// `:` lines SSE clients skip; the data events are unchanged.
+///
+/// The headers go out only after the request is validated, rendered and tokenized (its errors keep their HTTP
+/// status: 400, 429, 503), so a long prompt has a silence before the headers that grows with its length.
+fn sse_response(rx: crate::stream_budget::SseBody) -> Response {
+    use tokio_stream::StreamExt as _;
+    let open = tokio_stream::once(Ok::<_, std::convert::Infallible>(axum::response::sse::Event::DEFAULT_KEEP_ALIVE));
+    Sse::new(open.chain(rx)).keep_alive(axum::response::sse::KeepAlive::new().interval(sse_ping())).into_response()
+}
+
+/// A failed [`tokio::task::spawn_blocking`] of request preparation (a panic in it): 500.
+pub(crate) fn prep_join_error(e: tokio::task::JoinError) -> ApiError {
+    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("request preparation failed: {e}"), param: None }
+}
+
+/// The tokens of a completion prompt, encoded on a blocking thread (a long prompt takes seconds of CPU, which on a
+/// runtime worker would stall the other connections' tasks there, keep-alives included).
+async fn encode_blocking(st: &Arc<AppState>, text: String) -> Result<Vec<u32>, ApiError> {
+    let st = st.clone();
+    tokio::task::spawn_blocking(move || st.tok.encode(&text)).await.map_err(prep_join_error)
 }
 
 /// Adds `Retry-After` to a 429 or 503 response.
@@ -738,6 +783,7 @@ fn left_out_tools(tools: &[Value], idx: &[usize]) -> String {
 
 /// [`render_chat`] for a body received as `raw`.
 pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -> Result<ChatPrep, ApiError> {
+    st.prep_pause();
     let messages = body.get("messages").and_then(Value::as_array).ok_or_else(|| ApiError::bad_param("messages is required", "messages"))?;
     if messages.is_empty() {
         return Err(ApiError::bad_param("messages must not be empty", "messages"));
@@ -1664,7 +1710,12 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonRaw {
 
 async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> ApiResult {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let ChatRun { prep, handle, stops, opt, want_lp, min_tokens } = start_chat(&st, &body, Some(&raw), false)?;
+    // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker.
+    let (run, body) = {
+        let st = st.clone();
+        tokio::task::spawn_blocking(move || (start_chat(&st, &body, Some(&raw), false), body)).await.map_err(prep_join_error)?
+    };
+    let ChatRun { prep, handle, stops, opt, want_lp, min_tokens } = run?;
     let as_ids = body.get("return_tokens_as_token_ids").and_then(Value::as_bool).unwrap_or(false);
     let return_ids = body.get("return_token_ids").and_then(Value::as_bool).unwrap_or(false);
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -1841,7 +1892,7 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         }
         tx.send_data("[DONE]".into());
     });
-    Ok(Sse::new(rx).into_response())
+    Ok(sse_response(rx))
 }
 
 /// The serialized size, estimated, of one held token's logprobs with `k` top alternatives in a chat chunk (the token, its
@@ -1894,12 +1945,12 @@ fn chat_message(prep: &ChatPrep, p: Parsed) -> Value {
 async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let prompt: Vec<u32> = match body.get("prompt") {
-        Some(Value::String(s)) => st.tok.encode(s),
+        Some(Value::String(s)) => encode_blocking(&st, s.clone()).await?,
         Some(Value::Array(a)) if a.iter().all(Value::is_u64) => {
             check_prompt_ids(a.iter().map(|v| v.as_u64().unwrap()), st.real_vocab)?;
             st.tok.without_media(a.iter().map(|v| v.as_u64().unwrap() as u32).collect())
         }
-        Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => st.tok.encode(a[0].as_str().unwrap()),
+        Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => encode_blocking(&st, a[0].as_str().unwrap().to_owned()).await?,
         _ => return Err(ApiError::bad_param("prompt must be a string or a list of token ids (one prompt)", "prompt")),
     };
     if body.get("prompt_logprobs").is_some_and(|v| !v.is_null()) {
@@ -2006,19 +2057,27 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
         }
         tx.send_data("[DONE]".into());
     });
-    Ok(Sse::new(rx).into_response())
+    Ok(sse_response(rx))
 }
 
 // ── /tokenize, /detokenize ───────────────────────────────────────────────────
 
+// Rendering and tokenizing (and decoding) run on a blocking thread, not a runtime worker: a 250K-token prompt takes
+// seconds of CPU.
 async fn tokenize(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> ApiResult {
-    let tokens = if body.get("messages").is_some() {
-        prepare_chat(&st, &body, Some(&raw))?.prompt
-    } else if let Some(Value::String(p)) = body.get("prompt") {
-        st.tok.encode(p)
-    } else {
-        return Err(ApiError::bad("tokenize needs messages or prompt"));
-    };
+    let st_b = st.clone();
+    let tokens = tokio::task::spawn_blocking(move || -> Result<Vec<u32>, ApiError> {
+        if body.get("messages").is_some() {
+            Ok(prepare_chat(&st_b, &body, Some(&raw))?.prompt)
+        } else if let Some(Value::String(p)) = body.get("prompt") {
+            st_b.prep_pause();
+            Ok(st_b.tok.encode(p))
+        } else {
+            Err(ApiError::bad("tokenize needs messages or prompt"))
+        }
+    })
+    .await
+    .map_err(prep_join_error)??;
     Ok(Json(json!({"count": tokens.len(), "max_model_len": st.cfg.max_model_len, "tokens": tokens, "token_strs": null})).into_response())
 }
 
@@ -2037,7 +2096,14 @@ async fn detokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) ->
         e
     })?;
     let ids: Vec<u32> = raw.into_iter().map(|x| x as u32).collect();
-    Ok(Json(json!({"prompt": st.tok.decode(&ids)})).into_response())
+    let st_b = st.clone();
+    let text = tokio::task::spawn_blocking(move || {
+        st_b.prep_pause();
+        st_b.tok.decode(&ids)
+    })
+    .await
+    .map_err(prep_join_error)?;
+    Ok(Json(json!({"prompt": text})).into_response())
 }
 
 #[cfg(test)]

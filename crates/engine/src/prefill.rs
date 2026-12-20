@@ -36,7 +36,7 @@
 //! decode path leaves it, so [`Engine::step`] continues from the new position.
 use std::collections::HashMap;
 
-use dgx_gpu::{DeviceBuffer, Function, LaunchConfig, args, sys::CUdeviceptr};
+use dgx_gpu::{DeviceBuffer, Function, LaunchConfig, args, memtrace, sys::CUdeviceptr};
 use dgx_kernels::{dense, names, prefill as pfk};
 use dgx_model::config::LayerType;
 use dgx_moe::{MoeLayerRef, prefill as moepf};
@@ -234,6 +234,8 @@ pub(crate) struct Prefill {
     sxa: DeviceBuffer<f32>,
     act: DeviceBuffer<u16>,
     rrms: DeviceBuffer<f32>,
+    /// The bf16 dense mode's hc norm outputs, BF16 [cap][10240] (the FP8 path's `fq` and `sx`); None otherwise.
+    xn16: Option<DeviceBuffer<u16>>,
     y: DeviceBuffer<u16>,
     /// Per dense weight: transposed scales and the TMA map (weights are fixed).
     dense: HashMap<String, DenseW>,
@@ -277,10 +279,33 @@ impl Seq {
 }
 
 struct DenseW {
+    /// Transposed scales; 0 for a BF16 entry (`bf16`), which has none.
     swt: CUdeviceptr,
     strips: usize,
     k: usize,
     map: dgx_gpu::sys::CUtensorMap,
+    /// A BF16 strip entry (a bf16 dense pack's target weights, not the MTP head's): `map` is
+    /// `weight_map_bf16`'s, and its GEMMs run the w16 kernels ([`PfW16`]) on BF16 activations.
+    bf16: bool,
+}
+
+/// The bf16 dense mode's prefill kernels: BF16 activations through `act_map_bf16`, BF16-packed weights, no
+/// activation quantisation and no scales. Each takes the arguments of its FP8 counterpart in [`PfKernels`] less the
+/// FP8 activations' and weights' scales.
+struct PfW16 {
+    gemm: Named,
+    swiglu: Named,
+    hc_norm: Named,
+    hc_combine: Named,
+    moe_finalize_hc: Named,
+    hc_down: Named,
+    hc_up: Named,
+}
+
+/// A kernel handle and the name it was loaded from, which the dispatch log prints.
+struct Named {
+    f: Function,
+    name: &'static std::ffi::CStr,
 }
 
 struct PfKernels {
@@ -309,6 +334,8 @@ struct PfKernels {
     attend_rows: usize,
     attend_smem: u32,
     moe: moepf::PrefillKernels,
+    /// Set on a bf16 dense pack: its target entries' GEMMs and the hc norms run these.
+    w16: Option<PfW16>,
 }
 
 /// An open layer-major pass: its rows, sequences, next layer and timing.
@@ -320,6 +347,8 @@ pub(crate) struct Pass {
     packed: bool,
     next: usize,
     prof: Option<Prof>,
+    /// DGX_MEM_TRACE: MemAvailable samples at the pass's begin, after each layer is enqueued, and at its end.
+    mem: Option<memtrace::AvailMin>,
 }
 
 /// Per-phase timing of a pass (DGX_PREFILL_PROFILE=1): events between phases,
@@ -398,6 +427,9 @@ impl Engine {
                 (k, dgx_kernels::QSA_PF_TOPK_SB_SMEM)
             }
         };
+        // A bf16 dense pack: its target strip entries are BF16 (the MTP head's stay FP8, dgx_loader::plan).
+        let bf16 = self.dk == crate::DenseKernels::Bf16;
+        let is16 = |name: &str| bf16 && !name.starts_with("mtp.");
         let gemm_fn = |n: &std::ffi::CStr| -> Result<Function> {
             let g = f(n)?;
             g.set_max_dynamic_shared_mem(pfk::GEMM_SMEM_BYTES)?;
@@ -445,6 +477,25 @@ impl Engine {
             attend_rows,
             attend_smem,
             moe: moepf::PrefillKernels::load(&self.module)?,
+            w16: if bf16 {
+                let gemm16 = |n: &'static std::ffi::CStr| -> Result<Named> { Ok(Named { f: gemm_fn(n)?, name: n }) };
+                let plain16 = |n: &'static std::ffi::CStr| -> Result<Named> { Ok(Named { f: f(n)?, name: n }) };
+                Some(PfW16 {
+                    gemm: gemm16(names::PF_GEMM_BF16_W16)?,
+                    swiglu: gemm16(names::PF_GEMM_SWIGLU_W16)?,
+                    hc_norm: plain16(names::PF_HC_NORM_W16)?,
+                    hc_combine: plain16(names::PF_HC_COMBINE_NORM_W16)?,
+                    moe_finalize_hc: plain16(names::PF_MOE_FINALIZE_HC_W16)?,
+                    hc_down: gemm16(names::PF_HC_DOWN_W16)?,
+                    hc_up: {
+                        let g = plain16(names::PF_HC_UP_W16)?;
+                        g.f.set_max_dynamic_shared_mem(pfk::UP_SMEM_BYTES)?;
+                        g
+                    },
+                })
+            } else {
+                None
+            },
         };
         // Every dense weight the pass multiplies: (entry, strips, K, TMA box strips).
         let mut ws: Vec<(String, usize, usize, u32)> = Vec::new();
@@ -466,19 +517,26 @@ impl Engine {
         if self.weights.ptr("mtp.fc_hidden").is_some() {
             ws.extend(mtp::dense_weights());
         }
-        let total: usize = ws.iter().map(|w| pfk::swt_floats(w.1, w.2)).sum();
-        let swt_buf: DeviceBuffer<f32> = zeros(ctx, total)?;
+        let total: usize = ws.iter().filter(|w| !is16(&w.0)).map(|w| pfk::swt_floats(w.1, w.2)).sum();
+        let swt_buf: DeviceBuffer<f32> = zeros(ctx, total.max(1))?;
         let scales_t = f(names::PF_SCALES_T)?;
         let mut dense_w = HashMap::new();
         let mut at = 0usize;
         for (name, strips, kk, boxs) in ws {
+            if is16(&name) {
+                // SAFETY: the packed weight lives as long as the engine.
+                let map = unsafe { pfk::weight_map_bf16(self.w(&name), strips, kk, boxs) }
+                    .map_err(|e| Error::Other(format!("weight map {name}: {e:?}")))?;
+                dense_w.insert(name, DenseW { swt: 0, strips, k: kk, map, bf16: true });
+                continue;
+            }
             let swt = swt_buf.device_ptr() + (at * 4) as u64;
             at += pfk::swt_floats(strips, kk);
             let (sp, si, ksb, swp, ldsw) = (self.w(&format!("{name}_scales")), strips as i32, pfk::ksb(kk) as i32, swt, pfk::ldsw(strips) as i32);
             unsafe { self.stream.launch(&scales_t, &LaunchConfig::linear(48, 256), &mut args![sp, si, ksb, swp, ldsw])? };
             // SAFETY: the packed weight lives as long as the engine.
             let map = unsafe { pfk::weight_map(self.w(&name), strips, kk, boxs) }.map_err(|e| Error::Other(format!("weight map {name}: {e:?}")))?;
-            dense_w.insert(name, DenseW { swt, strips, k: kk, map });
+            dense_w.insert(name, DenseW { swt, strips, k: kk, map, bf16: false });
         }
         self.stream.synchronize()?;
         self.pf = None;  // free the old buffers first
@@ -512,6 +570,7 @@ impl Engine {
             sxa: zeros(ctx, pfk::sx_floats(cap, dense::HC_RANK))?,
             act: zeros(ctx, cap * dense::HC_RANK)?,
             rrms: zeros(ctx, cap * dgx_shapes::HC)?,
+            xn16: if bf16 { Some(zeros(ctx, cap * XW)?) } else { None },
             y: zeros(ctx, cap * HID)?,
             dense: dense_w,
             _swt: swt_buf,
@@ -612,6 +671,13 @@ impl Engine {
         if self.ple_layer.is_some() && n > self.ple.max_round_tokens() {
             return Err(Error::Other(format!("a pass of {n} rows exceeds the PLE round bound of {} tokens", self.ple.max_round_tokens())));
         }
+        // DGX_MEM_TRACE: the mark comes before prefill_buffers, so a pass that grows the buffers shows the growth.
+        let mem = memtrace::enabled().then(|| {
+            memtrace::global().mark();
+            let mut a = memtrace::AvailMin::default();
+            a.add(memtrace::mem_available_kib());
+            a
+        });
         self.prefill_buffers(n)?;
         // The pass's own inputs, uploaded in stream order (no host wait: rounds may be queued).
         {
@@ -629,7 +695,7 @@ impl Engine {
         let r = unsafe { self.prefill_start(&mut pf, &tokens, seqs, &list, &mut prof) };
         self.pf = Some(pf);
         r?;
-        self.pass = Some(Pass { n, seqs: list, packed, next: 0, prof });
+        self.pass = Some(Pass { n, seqs: list, packed, next: 0, prof, mem });
         Ok(())
     }
 
@@ -656,7 +722,13 @@ impl Engine {
     /// Allocates the pass buffers for passes of up to `cap` rows now, so that no
     /// later pass reallocates (which waits for the stream).
     pub fn prefill_reserve(&mut self, cap: usize) -> Result<()> {
-        self.prefill_buffers(cap)
+        if !memtrace::enabled() {
+            return self.prefill_buffers(cap);
+        }
+        memtrace::global().mark();
+        self.prefill_buffers(cap)?;
+        self.mem_boot_lines(cap);
+        Ok(())
     }
 
     /// Whether decode steps may run between this pass's layers: the pass has
@@ -679,6 +751,10 @@ impl Engine {
         let r = unsafe { self.prefill_one_layer(&pf, pass.n, &pass.seqs, pass.next, &mut pass.prof) };
         self.pf = Some(pf);
         pass.next += 1;
+        if let Some(m) = pass.mem.as_mut() {
+            // At host enqueue, not at kernel run time: a 1 s MemAvailable sampler stays the authority.
+            m.add(memtrace::mem_available_kib());
+        }
         let more = pass.next < self.layer_types.len();
         self.pass = Some(pass);
         r?;
@@ -715,9 +791,63 @@ impl Engine {
         if !pass.packed {
             self.pos = pf.seqs[0].pos0 + pass.n;
         }
+        let cap = pf.cap;
         self.pf = Some(pf);
         r?;
+        if let Some(mut m) = pass.mem.take() {
+            m.add(memtrace::mem_available_kib());
+            let (seqs, lane, pos0) = self.pf.as_ref().map_or((0, 0, 0), |p| (p.seqs.len(), p.seqs.first().map_or(0, |s| s.lane), p.seqs.first().map_or(0, |s| s.pos0)));
+            self.mem_pass_line(pass.n, seqs, lane, pos0, cap, &m);
+        }
         Ok(pass.prof)
+    }
+
+    /// DGX_MEM_TRACE: one `[mem-pf]` line per finished pass. `peak_above_*` is the highest live
+    /// allocation level since the pass began, minus the level at its begin: runtime growth during the pass. The
+    /// reserved pass buffers are in the `[mem-boot]` line, not here.
+    /// `t` is the PLE trace clock (the `[loop-t]` lines' clock), taken when the pass's last layer and end are enqueued;
+    /// `lane` and `pos0` are the first sequence's, so a parser can place each pass of a long prompt by position.
+    fn mem_pass_line(&self, rows: usize, seqs: usize, lane: usize, pos0: usize, cap: usize, avail: &memtrace::AvailMin) {
+        let m = memtrace::global().since_mark();
+        let kib = |k: Option<u64>| k.map_or("na".to_string(), |k| memtrace::mib(k << 10));
+        let cu_free = self.ctx.mem_info().map_or("na".to_string(), |(f, _)| memtrace::mib(f as u64));
+        eprintln!(
+            "[mem-pf] t {:.3} rows {rows} seqs {seqs} lane {lane} pos0 {pos0} cap {cap} live_dev_mib {} live_host_mib {} peak_above_dev_mib {} peak_above_host_mib {} allocs {} frees {} largest_new {} avail_first_mib {} avail_min_mib {} avail_samples {} cu_free_mib {cu_free}",
+            dgx_ple::trace::ms(),
+            memtrace::mib(m.now.device),
+            memtrace::mib(m.now.host),
+            memtrace::mib(m.peak_above.device),
+            memtrace::mib(m.peak_above.host),
+            m.allocs,
+            m.frees,
+            m.largest_new.map_or("none".to_string(), |b| b.describe()),
+            kib(avail.first_kib),
+            kib(avail.min_kib),
+            avail.samples,
+        );
+    }
+
+    /// DGX_MEM_TRACE: the `[mem-boot]` line after [`prefill_reserve`](Self::prefill_reserve), and up to 8
+    /// `[mem-owner]` lines (live bytes summed per allocating source line, largest first).
+    fn mem_boot_lines(&self, cap: usize) {
+        let t = memtrace::global();
+        let m = t.since_mark();
+        let largest = |k| t.largest_live(k).map_or("none".to_string(), |b: memtrace::Block| b.describe());
+        let avail = memtrace::mem_available_kib().map_or("na".to_string(), |k| memtrace::mib(k << 10));
+        let cu_free = self.ctx.mem_info().map_or("na".to_string(), |(f, _)| memtrace::mib(f as u64));
+        eprintln!(
+            "[mem-boot] pass_cap {cap} pass_buffers_dev_mib {} pass_buffers_host_mib {} pass_largest {} live_dev_mib {} live_host_mib {} largest_dev {} largest_host {} avail_mib {avail} cu_free_mib {cu_free}",
+            memtrace::mib(m.now.device.saturating_sub(m.at_mark.device)),
+            memtrace::mib(m.now.host.saturating_sub(m.at_mark.host)),
+            m.largest_new.map_or("none".to_string(), |b| b.describe()),
+            memtrace::mib(m.now.device),
+            memtrace::mib(m.now.host),
+            largest(memtrace::Kind::Device),
+            largest(memtrace::Kind::Host),
+        );
+        for (bytes, blocks, kind, file, line) in t.top_owners(8) {
+            eprintln!("[mem-owner] {} mib {} blocks {blocks} {file}:{line}", kind.name(), memtrace::mib(bytes));
+        }
     }
 
     unsafe fn prefill_start(&mut self, pf: &mut Prefill, tokens: &[u32], seqs: &[(usize, usize, &[u32], &[i32])], list: &[Seq], prof: &mut Option<Prof>) -> Result<()> {
@@ -865,6 +995,21 @@ impl Engine {
     /// FP8 activations per row per 128 inputs, BF16 h and shared_y.
     unsafe fn pf_shared_expert(&self, pf: &Prefill, m: usize, l: usize) -> Result<()> {
         let gu = &pf.dense[&format!("L{l}.moe.shared_gu")];
+        if gu.bf16 {
+            // The bf16 dense mode: block_in's BF16 rows straight into pf_gemm_swiglu_w16.
+            let w16 = pf.k.w16.as_ref().expect("a BF16 entry needs the w16 kernels");
+            let x = pf.block_in.device_ptr();
+            let amap = unsafe { pfk::act_map_bf16(x, m, HID, HID, pfk::TILE_M as u32) }.map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, mm, kk, st, band) = (gu.map, m as i32, HID as i32, gu.strips as i32, pfk::band_for(HID));
+            let (hp, ldh) = (pf.sh_h.device_ptr(), SHARED_INTER as i32);
+            let cfg = self.pf_cfg((pfk::swiglu_grid(m, gu.strips), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
+            let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(&format!("L{l}.moe.shared_gu")));
+            self.bf16_reached(w16.swiglu.name);
+            unsafe {
+                dgx_gpu::launch_plus!(self.stream, &w16.swiglu.f, &cfg, q4, rs; amap, bmap, mm, kk, st, hp, ldh, band)?;
+                return self.pf_gemm(pf, m, &format!("L{l}.moe.shared_down"), pf.sh_h.device_ptr(), SHARED_INTER, pf.shared_y.device_ptr());
+            }
+        }
         let (x, ldx, mm, kk, q, sx, ldsx) = (pf.block_in.device_ptr(), HID as i32, m as i32, HID as i32, pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32);
         unsafe {
             self.stream.launch(&pf.k.quant, &self.pf_cfg((pfk::quant_grid(m, HID), 1, 1), pfk::QUANT_THREADS, 0), &mut args![x, ldx, mm, kk, q, sx, ldsx])?;
@@ -936,11 +1081,15 @@ impl Engine {
             let (bp, ldb, inj, eps) = (self.b.block_in.device_ptr(), HID as i32, self.b.inj_final.device_ptr(), EPS);
             let (pp, rp, ap, barp) = (self.b.hc_p.device_ptr(), self.b.hc_rrms.device_ptr(), self.b.hc_act.device_ptr(), self.b.hc_bar.device_ptr());
             let cfg = self.pf_cfg((dense::GRID, 1, 1), dense::HC_PRE_THREADS, self.k.hc_smem);
+            self.bf16_reached(self.k.dense_names.hc_pre[0]);
+            self.bf16_reached(self.k.dense_names.lm_head[0]);
             self.stream.launch(&self.k.hc_pre[0], &cfg, &mut args![xl, ldx, mm, np, wd, sd, strips, wu, su, bp, ldb, inj, eps, pp, rp, ap, barp])?;
             let (wp, sp, vocab) = (self.w("lm_head"), self.w("lm_head_scales"), crate::VOCAB as i32);
             let (lg, ldl) = (self.b.logits.device_ptr(), crate::VOCAB as i32);
             let (ck, ci, stp, ctr) = (self.b.lm_key.device_ptr(), self.b.lm_idx.device_ptr(), self.b.lm_stats.device_ptr(), self.b.lm_ctr.device_ptr());
             let (tl, ti, lse) = (self.b.top_logit.device_ptr(), self.b.top_idx.device_ptr(), self.b.lse.device_ptr());
+            // real_vocab is the kernel's 16th parameter (gemv.cu, gemv_lm_head*): the decode launch passes it
+            // (lib.rs, `real_vocab` as there); without it the driver reads past the argument array.
             let real_vocab = self.opts.real_vocab.min(crate::VOCAB) as i32;
             self.stream.launch(
                 &self.k.lm_head[0],
@@ -965,6 +1114,9 @@ impl Engine {
         pending: Option<(CUdeviceptr, CUdeviceptr)>,
         norm_done: bool,
     ) -> Result<()> {
+        if pf.dense[&format!("{name}.down")].bf16 {
+            return unsafe { self.pf_hc_w16(pf, m, name, inj, pending, norm_done) };
+        }
         let (xp, ldx, mm, eps) = (pf.x.device_ptr(), XW as i32, m as i32, EPS);
         let np = self.w(&format!("{name}.norm"));
         let (q, sx, ldsx, rr) = (pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32, pf.rrms.device_ptr());
@@ -996,6 +1148,53 @@ impl Engine {
         Ok(())
     }
 
+    /// [`pf_hc`](Self::pf_hc) for a mixer with BF16 weights (a bf16 dense pack's target mixers): the norm writes BF16
+    /// outputs (xn16) and the rank-320 activations go to the up GEMM as BF16, with no quantisation. With `norm_done`
+    /// xn16 already holds the norm outputs (pf_moe_finalize_hc_w16).
+    unsafe fn pf_hc_w16(
+        &self,
+        pf: &Prefill,
+        m: usize,
+        name: &str,
+        inj: CUdeviceptr,
+        pending: Option<(CUdeviceptr, CUdeviceptr)>,
+        norm_done: bool,
+    ) -> Result<()> {
+        let w16 = pf.k.w16.as_ref().expect("a BF16 entry needs the w16 kernels");
+        let xn = pf.xn16.as_ref().expect("the bf16 dense mode allocates xn16").device_ptr();
+        let (xp, ldx, mm, eps) = (pf.x.device_ptr(), XW as i32, m as i32, EPS);
+        let (np, rr) = (self.w(&format!("{name}.norm")), pf.rrms.device_ptr());
+        let norm_cfg = self.pf_cfg((m as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
+        let (d, u) = (&pf.dense[&format!("{name}.down")], &pf.dense[&format!("{name}.up")]);
+        debug_assert!(d.bf16 && u.bf16 && d.k == XW);
+        unsafe {
+            if norm_done {
+                debug_assert!(pending.is_none());
+            } else if let Some((yp, ip)) = pending {
+                let ldy = HID as i32;
+                self.bf16_reached(w16.hc_combine.name);
+                self.stream.launch(&w16.hc_combine.f, &norm_cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, xn, rr])?;
+            } else {
+                self.bf16_reached(w16.hc_norm.name);
+                self.stream.launch(&w16.hc_norm.f, &norm_cfg, &mut args![xp, ldx, mm, np, eps, xn, rr])?;
+            }
+            let amap = pfk::act_map_bf16(xn, m, d.k, XW, pfk::TILE_M as u32).map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, st, band) = (d.map, d.strips as i32, pfk::band_for(d.k));
+            let (ap, ldact) = (pf.act.device_ptr(), dense::HC_RANK as i32);
+            let gcfg = self.pf_cfg((pfk::gemm_grid(m, pfk::n_tiles(d.strips)), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
+            self.bf16_reached(w16.hc_down.name);
+            self.stream.launch(&w16.hc_down.f, &gcfg, &mut args![amap, bmap, mm, st, ap, ldact, inj, band])?;
+            let amap = pfk::act_map_bf16(ap, m, u.k, dense::HC_RANK, pfk::UP_TILE_M as u32)
+                .map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, band) = (u.map, pfk::band_for(u.k));
+            let (bp, ldb) = (pf.block_in.device_ptr(), HID as i32);
+            let up_cfg = self.pf_cfg((pfk::up_grid(m), 1, 1), pfk::GEMM_THREADS, pfk::UP_SMEM_BYTES);
+            self.bf16_reached(w16.hc_up.name);
+            self.stream.launch(&w16.hc_up.f, &up_cfg, &mut args![amap, bmap, mm, xp, ldx, rr, np, bp, ldb, band])?;
+        }
+        Ok(())
+    }
+
     /// Whether the MoE finalize runs fused with the next hc_pre: DGX_HC_FUSE is
     /// not 0 and y_moe comes from the prefill MoE, not the decode-MoE debug path.
     fn hc_fused(&self, pf: &Prefill) -> bool {
@@ -1011,10 +1210,17 @@ impl Engine {
         let (xp, ldx, mm, eps) = (ptr16(&pf.x, r0 * XW), XW as i32, rows as i32, EPS);
         let ip = pf.inj_mlp.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64;
         let np = self.w(norm);
-        let q = pf.fq.device_ptr() + (r0 * XW) as u64;
-        let (sx, ldsx) = (pf.sx.device_ptr() + (r0 * 4) as u64, pfk::ldsx(n) as i32);
         let rr = pf.rrms.device_ptr() + (r0 * dgx_shapes::HC * 4) as u64;
         let cfg = self.pf_cfg((rows as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
+        // The bf16 dense mode: every target mixer is BF16, so the norm outputs go to xn16 as BF16.
+        if let Some(w16) = pf.k.w16.as_ref() {
+            let xn = pf.xn16.as_ref().expect("the bf16 dense mode allocates xn16").device_ptr() + (r0 * XW * 2) as u64;
+            self.bf16_reached(w16.moe_finalize_hc.name);
+            unsafe { self.stream.launch(&w16.moe_finalize_hc.f, &cfg, &mut args![y, po, w, sy, ldsy, sw, xp, ldx, mm, ip, np, eps, xn, rr])? };
+            return Ok(());
+        }
+        let q = pf.fq.device_ptr() + (r0 * XW) as u64;
+        let (sx, ldsx) = (pf.sx.device_ptr() + (r0 * 4) as u64, pfk::ldsx(n) as i32);
         unsafe { self.stream.launch(&pf.k.moe_finalize_hc, &cfg, &mut args![y, po, w, sy, ldsy, sw, xp, ldx, mm, ip, np, eps, q, sx, ldsx, rr])? };
         Ok(())
     }
@@ -1027,6 +1233,13 @@ impl Engine {
         let (yp, ldy, ip) = (pending.0 + (r0 * HID * 2) as u64, HID as i32, pending.1 + (r0 * dgx_shapes::HC * 2) as u64);
         let (np, q, sx, ldsx, rr) = (self.w(norm), pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32, pf.rrms.device_ptr());
         let cfg = self.pf_cfg((m as u32, 1, 1), pfk::HC_NORM_THREADS, 0);
+        // The bf16 dense mode: BF16 norm outputs into xn16 (scratch here, as in the FP8 path).
+        if let Some(w16) = pf.k.w16.as_ref() {
+            let xn = pf.xn16.as_ref().expect("the bf16 dense mode allocates xn16").device_ptr();
+            self.bf16_reached(w16.hc_combine.name);
+            unsafe { self.stream.launch(&w16.hc_combine.f, &cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, xn, rr])? };
+            return Ok(());
+        }
         unsafe { self.stream.launch(&pf.k.hc_combine, &cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, q, sx, ldsx, rr])? };
         Ok(())
     }
@@ -1035,6 +1248,17 @@ impl Engine {
     unsafe fn pf_gemm(&self, pf: &Prefill, m: usize, w: &str, x: CUdeviceptr, kx: usize, out: CUdeviceptr) -> Result<()> {
         let d = &pf.dense[w];
         debug_assert_eq!(d.k, kx);
+        if d.bf16 {
+            // The bf16 dense mode: x's BF16 rows straight into pf_gemm_bf16_w16.
+            let w16 = pf.k.w16.as_ref().expect("a BF16 entry needs the w16 kernels");
+            let amap = unsafe { pfk::act_map_bf16(x, m, kx, kx, pfk::TILE_M as u32) }.map_err(|e| Error::Other(format!("act map: {e:?}")))?;
+            let (bmap, mm, kk, st, ldo, band) = (d.map, m as i32, kx as i32, d.strips as i32, (d.strips * 8) as i32, pfk::band_for(kx));
+            let cfg = self.pf_cfg((pfk::gemm_grid(m, pfk::n_tiles(d.strips)), 1, 1), pfk::GEMM_THREADS, pfk::GEMM_SMEM_BYTES);
+            let (q4, rs) = (dgx_shapes::IS_QWEN4, self.rs(w));
+            self.bf16_reached(w16.gemm.name);
+            unsafe { dgx_gpu::launch_plus!(self.stream, &w16.gemm.f, &cfg, q4, rs; amap, bmap, mm, kk, st, out, ldo, band)? };
+            return Ok(());
+        }
         let (mm, kk, q, sx, ldsx) = (m as i32, kx as i32, pf.fq.device_ptr(), pf.sx.device_ptr(), pfk::ldsx(m) as i32);
         let ldx = kx as i32;
         unsafe {

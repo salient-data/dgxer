@@ -130,6 +130,15 @@ static_assert(MOE_KT8_GU / 4 == MOE_KT8_DN, "a shared gate-up K quarter and a sh
 #define MOE_EXP_U4 (MOE_EXP_GU_U4 + MOE_EXP_DN_U4)
 #define MOE_SH_GU_U4 (MOE_A_UNITS * MOE_KT8_GU * MOE_T8_U4)
 #define MOE_SH_DN_U4 (MOE_B_UNITS * MOE_KT8_DN * MOE_T8_U4)
+// BF16 T16 tiles (bf16 dense mode): 32 rows x 32 K, 128 uint4, no scales. The shared expert, and each T16 routed
+// expert, in the T8 slice order: gate-up MOE_A_UNITS slices x MOE_KT16_GU tiles, then down MOE_B_UNITS x MOE_KT16_DN.
+#define MOE_T16_U4 128
+#define MOE_KT16_GU (MOE_HID / 32)
+#define MOE_KT16_DN (MOE_INTER / 32)
+static_assert(MOE_KT16_GU / 4 == MOE_KT16_DN, "a T16 shared gate-up K quarter and a T16 down slice have the same tile count");
+static_assert(MOE_HID % 128 == 0 && MOE_INTER % 32 == 0, "T16 K quarters and slices are whole tiles");
+#define MOE_SH16_GU_U4 (MOE_A_UNITS * MOE_KT16_GU * MOE_T16_U4)
+#define MOE_SH16_DN_U4 (MOE_B_UNITS * MOE_KT16_DN * MOE_T16_U4)
 #define MOE_ROUTE_THREADS 128
 #define MOE_HO_BLOCKS 48  // moe_experts grid size
 // Not-yet-written marker for logits and hand-off words (a NaN no
@@ -497,6 +506,38 @@ struct Fp8 {
             for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) acc[r][j][i] = fmaf(sc[j], p[r][j][i], acc[r][j][i]);
+    }
+};
+
+// BF16 T16 tiles (the bf16 dense mode: the shared expert, and the MTP head's routed experts, as native BF16; no
+// scales). 32 output rows x 32 K, 128 uint4: uint4 [j*32 + lane] holds tile row 8j+g (n-tile j) at tile K positions
+// 8t .. 8t+7 as plain BF16 (x: 8t, 8t+1; y: 8t+2, 8t+3; z, w: 8t+4 .. 8t+7), the activations' own physical order, so
+// x and y are the first mma step's B pair and z and w the second's (Fragment convention above). Stage.s is unused.
+struct Bf16 {
+    static constexpr int TU4 = MOE_T16_U4;
+    static constexpr int KT = 32;
+    __device__ __forceinline__ static void load(Stage& st, const uint4* tile, int lane) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) st.w[i] = ld_stream_u4(tile + i * 32 + lane);
+    }
+    template <int RT, bool CG>
+    __device__ __forceinline__ static void compute(float (&acc)[RT][4][4], const Stage& st,
+                                                   const uint16_t* const (&xp)[RT][2], int kt, int lane) {
+        const int koff = kt * KT + 8 * (lane & 3);
+        uint4 xa[RT][2];
+#pragma unroll
+        for (int r = 0; r < RT; ++r)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) xa[r][h] = xp[r][h] ? ldx<CG>(xp[r][h] + koff) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 wv = st.w[j];
+#pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                mma(acc[r][j], xa[r][0].x, xa[r][1].x, xa[r][0].y, xa[r][1].y, wv.x, wv.y);
+                mma(acc[r][j], xa[r][0].z, xa[r][1].z, xa[r][0].w, xa[r][1].w, wv.z, wv.w);
+            }
+        }
     }
 };
 
@@ -974,6 +1015,115 @@ __device__ __forceinline__ void unit_shared_a_wide(const A& a, int q, int s, int
     warp_signal(&a.sync->ready[0], lane);
 }
 
+// unit_shared_a and unit_shared_a_wide for a T16 (BF16) shared expert (bf16 dense mode): the same K quarters,
+// partials, sh_done / ready signals and quarter-order sum; MOE_KT16_GU / 4 tiles per quarter, no row scales.
+// Separate copies, so the FP8 units' code is unchanged.
+template <int RT, class A>
+__device__ __forceinline__ void unit_shared_a_w16(const A& a, int q, int s, int rows, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    const uint4* tiles = a.wsh + (size_t)s * MOE_KT16_GU * MOE_T16_U4 + (size_t)q * (MOE_KT16_GU / 4) * MOE_T16_U4;
+    const uint16_t* xp[RT][2];
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int m = 16 * r + 8 * h + g;
+            xp[r][h] = m < rows ? a.x + (size_t)m * MOE_HID + q * (MOE_HID / 4) : nullptr;
+        }
+    float acc[RT][4][4];
+    run<Bf16, RT, false, MOE_EXPERT_STAGES>(acc, tiles, MOE_KT16_GU / 4, xp, nullptr, lane);
+    auto at = [&](int qq, int m, int j) { return a.shp + ((size_t)(qq * MOE_A_UNITS + s) * A::MAXR + m) * 32 + 8 * j + 2 * t; };
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int m = 16 * r + 8 * h + g;
+            if (m >= rows) continue;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                __stcg(reinterpret_cast<float2*>(at(q, m, j)), make_float2(acc[r][j][2 * h], acc[r][j][2 * h + 1]));
+        }
+    if (warp_signal(&a.sync->sh_done[s], lane) != 3) return;
+    moe::fence_ar();
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int m = 16 * r + 8 * h + g;
+            if (m >= rows) continue;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 v = __ldcg(reinterpret_cast<const float2*>(at(0, m, j)));
+#pragma unroll
+                for (int qq = 1; qq < 4; ++qq) {
+                    const float2 w = __ldcg(reinterpret_cast<const float2*>(at(qq, m, j)));
+                    v.x += w.x;
+                    v.y += w.y;
+                }
+                acc[r][j][2 * h] = v.x;
+                acc[r][j][2 * h + 1] = v.y;
+            }
+        }
+    swiglu_store<RT>(a, acc, 1.f, 1.f, 0, rows, s, lane DGX_RS_NULL);
+    warp_signal(&a.sync->ready[0], lane);
+}
+
+template <class A>
+__device__ __forceinline__ void unit_shared_a_w16_wide(const A& a, int q, int s, int rows, int lane) {
+    constexpr int RT = 2;
+    const int g = lane >> 2, t = lane & 3;
+    const uint4* tiles = a.wsh + (size_t)s * MOE_KT16_GU * MOE_T16_U4 + (size_t)q * (MOE_KT16_GU / 4) * MOE_T16_U4;
+    auto at = [&](int qq, int m, int j) { return a.shp + ((size_t)(qq * MOE_A_UNITS + s) * A::MAXR + m) * 32 + 8 * j + 2 * t; };
+    for (int m0 = 0; m0 < rows; m0 += 32) {
+        const uint16_t* xp[RT][2];
+#pragma unroll
+        for (int r = 0; r < RT; ++r)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int m = m0 + 16 * r + 8 * h + g;
+                xp[r][h] = m < rows ? a.x + (size_t)m * MOE_HID + q * (MOE_HID / 4) : nullptr;
+            }
+        float acc[RT][4][4];
+        run<Bf16, RT, false, MOE_EXPERT_STAGES>(acc, tiles, MOE_KT16_GU / 4, xp, nullptr, lane);
+#pragma unroll
+        for (int r = 0; r < RT; ++r)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int m = m0 + 16 * r + 8 * h + g;
+                if (m >= rows) continue;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    __stcg(reinterpret_cast<float2*>(at(q, m, j)), make_float2(acc[r][j][2 * h], acc[r][j][2 * h + 1]));
+            }
+    }
+    if (warp_signal(&a.sync->sh_done[s], lane) != 3) return;
+    moe::fence_ar();
+    for (int m0 = 0; m0 < rows; m0 += 32) {
+        float acc[RT][4][4];
+#pragma unroll
+        for (int r = 0; r < RT; ++r)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int m = m0 + 16 * r + 8 * h + g;
+                if (m >= rows) continue;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 v = __ldcg(reinterpret_cast<const float2*>(at(0, m, j)));
+#pragma unroll
+                    for (int qq = 1; qq < 4; ++qq) {
+                        const float2 w = __ldcg(reinterpret_cast<const float2*>(at(qq, m, j)));
+                        v.x += w.x;
+                        v.y += w.y;
+                    }
+                    acc[r][j][2 * h] = v.x;
+                    acc[r][j][2 * h + 1] = v.y;
+                }
+            }
+        swiglu_store<RT>(a, acc, 1.f, 1.f, m0, min(32, rows - m0), s, lane DGX_RS_NULL);
+    }
+    warp_signal(&a.sync->ready[0], lane);
+}
+
 // Down projection for one 32-row output slice of one item, members
 // ms .. ms+mc-1 (mc <= 32; the shared expert's member m is row m).
 template <class F, int RT, class A>
@@ -1212,6 +1362,89 @@ __device__ void expert_unit(const A& a, int u, int lane) {
         if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp8, 2>(a, tiles, MOE_KT8_DN, sd, item, false, ms + m0, n, s, lane DGX_RS_PASS(rs_ed));
         else if (mc > 16) unit_b<Fp8, 2>(a, tiles, MOE_KT8_DN, sd, item, false, ms, mc, s, lane DGX_RS_PASS(rs_ed));
         else unit_b<Fp8, 1>(a, tiles, MOE_KT8_DN, sd, item, false, ms, mc, s, lane DGX_RS_PASS(rs_ed));
+    } else {
+        const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + MOE_EXP_GU_U4 + (size_t)s * MOE_KT4_DN * MOE_T4_U4;
+        if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp4, 2>(a, tiles, MOE_KT4_DN, sd, item, false, ms + m0, n, s, lane DGX_RS_NULL);
+        else if (mc > 16) unit_b<Fp4, 2>(a, tiles, MOE_KT4_DN, sd, item, false, ms, mc, s, lane DGX_RS_NULL);
+        else unit_b<Fp4, 1>(a, tiles, MOE_KT4_DN, sd, item, false, ms, mc, s, lane DGX_RS_NULL);
+    }
+    if (warp_signal(&a.sync->slice_done[s], lane) == bp.n_items - 1) finish_slice(a, bp.rows, s, lane);
+}
+
+// expert_unit for the bf16 dense mode: a T16 (BF16) shared expert, and routed experts in T4 (T16 = false: NVFP4,
+// moe_experts_w16) or T16 (T16 = true: BF16 in the shared expert's T16 layout, MOE_SH16_GU_U4 + MOE_SH16_DN_U4 uint4
+// per expert, s2 optional; the MTP head's, moe_experts_t16). Unit numbering, signals and summation order are
+// expert_unit's; no row scales. A separate copy, so expert_unit's code is unchanged.
+template <bool T16, class A>
+__device__ void expert_unit_w16(const A& a, int u, int lane) {
+    constexpr int MAXR = A::MAXR;
+    BlockPlan<MAXR>& bp = *a.bp;
+    if (u < 4 * MOE_A_UNITS) {
+        if constexpr (MAXR > 32) {
+            if (bp.rows > 32) {
+                unit_shared_a_w16_wide(a, u / MOE_A_UNITS, u % MOE_A_UNITS, bp.rows, lane);
+                return;
+            }
+        }
+        if (bp.rows > 16) unit_shared_a_w16<2>(a, u / MOE_A_UNITS, u % MOE_A_UNITS, bp.rows, lane);
+        else unit_shared_a_w16<1>(a, u / MOE_A_UNITS, u % MOE_A_UNITS, bp.rows, lane);
+        return;
+    }
+    if (u < MOE_SH_UNITS) {
+        const int s = u - 4 * MOE_A_UNITS;
+        const uint4* tiles = a.wsh + MOE_SH16_GU_U4 + (size_t)s * MOE_KT16_DN * MOE_T16_U4;
+        if (MAXR > 32 && bp.rows > 32) MOE_CHUNKS(bp.rows) unit_b<Bf16, 2>(a, tiles, MOE_KT16_DN, 1.f, 0, true, m0, n, s, lane DGX_RS_NULL);
+        else if (bp.rows > 16) unit_b<Bf16, 2>(a, tiles, MOE_KT16_DN, 1.f, 0, true, 0, bp.rows, s, lane DGX_RS_NULL);
+        else unit_b<Bf16, 1>(a, tiles, MOE_KT16_DN, 1.f, 0, true, 0, bp.rows, s, lane DGX_RS_NULL);
+        const int old = warp_signal(&a.sync->slice_done[s], lane);
+        get_plan(bp, a.plan, a.sync, lane);
+        if (old == bp.n_items - 1) finish_slice(a, bp.rows, s, lane);
+        return;
+    }
+    get_plan(bp, a.plan, a.sync, lane);
+    constexpr int AU = routed_a_units<T16>();
+    const int nr = bp.n_items - 1, v = u - MOE_SH_UNITS;
+    if (v < AU * nr) {
+        const int item = 1 + v / AU, s = (v % AU) / (AU / MOE_A_UNITS), part = v % (AU / MOE_A_UNITS);
+        const int e = bp.item_expert[item], ms = bp.item_start[item], mc = bp.item_count[item];
+        const float sg = a.s2 ? a.s2[e * 3] : 1.f, su = a.s2 ? a.s2[e * 3 + 1] : 1.f;
+        if constexpr (T16) {
+            const uint4* tiles = a.wexp + (size_t)e * (MOE_SH16_GU_U4 + MOE_SH16_DN_U4) + (size_t)s * MOE_KT16_GU * MOE_T16_U4;
+            if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_a<Bf16, 2>(a, tiles, MOE_KT16_GU, sg, su, ms + m0, n, s, lane DGX_RS_NULL);
+            else if (mc > 16) unit_a<Bf16, 2>(a, tiles, MOE_KT16_GU, sg, su, ms, mc, s, lane DGX_RS_NULL);
+            else unit_a<Bf16, 1>(a, tiles, MOE_KT16_GU, sg, su, ms, mc, s, lane DGX_RS_NULL);
+        } else {
+            const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + (size_t)s * MOE_KT4_GU * MOE_T4_U4;
+            if constexpr (MOE_A_SPLIT == 1) {
+                if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_a<Fp4, 2>(a, tiles, MOE_KT4_GU, sg, su, ms + m0, n, s, lane DGX_RS_NULL);
+                else if (mc > 16) unit_a<Fp4, 2>(a, tiles, MOE_KT4_GU, sg, su, ms, mc, s, lane DGX_RS_NULL);
+                else unit_a<Fp4, 1>(a, tiles, MOE_KT4_GU, sg, su, ms, mc, s, lane DGX_RS_NULL);
+            } else {
+                bool last;
+                if constexpr (MAXR > 32) {
+                    if (mc > 32) last = unit_a_part_wide(a, tiles, sg, su, item, ms, mc, s, part, lane);
+                    else last = mc > 16 ? unit_a_part<2>(a, tiles, sg, su, item, ms, mc, s, part, lane)
+                                        : unit_a_part<1>(a, tiles, sg, su, item, ms, mc, s, part, lane);
+                } else {
+                    last = mc > 16 ? unit_a_part<2>(a, tiles, sg, su, item, ms, mc, s, part, lane)
+                                   : unit_a_part<1>(a, tiles, sg, su, item, ms, mc, s, part, lane);
+                }
+                if (!last) return;
+            }
+        }
+        warp_signal(&a.sync->ready[item], lane);
+        return;
+    }
+    const int w = v - AU * nr;
+    const int item = 1 + w / MOE_B_UNITS, s = w % MOE_B_UNITS;
+    const int e = bp.item_expert[item], ms = bp.item_start[item], mc = bp.item_count[item];
+    const float sd = a.s2 ? a.s2[e * 3 + 2] : 1.f;
+    if constexpr (T16) {
+        const uint4* tiles =
+            a.wexp + (size_t)e * (MOE_SH16_GU_U4 + MOE_SH16_DN_U4) + MOE_SH16_GU_U4 + (size_t)s * MOE_KT16_DN * MOE_T16_U4;
+        if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Bf16, 2>(a, tiles, MOE_KT16_DN, sd, item, false, ms + m0, n, s, lane DGX_RS_NULL);
+        else if (mc > 16) unit_b<Bf16, 2>(a, tiles, MOE_KT16_DN, sd, item, false, ms, mc, s, lane DGX_RS_NULL);
+        else unit_b<Bf16, 1>(a, tiles, MOE_KT16_DN, sd, item, false, ms, mc, s, lane DGX_RS_NULL);
     } else {
         const uint4* tiles = a.wexp + (size_t)e * MOE_EXP_U4 + MOE_EXP_GU_U4 + (size_t)s * MOE_KT4_DN * MOE_T4_U4;
         if (MAXR > 32 && mc > 32) MOE_CHUNKS(mc) unit_b<Fp4, 2>(a, tiles, MOE_KT4_DN, sd, item, false, ms + m0, n, s, lane DGX_RS_NULL);
@@ -1609,6 +1842,61 @@ __device__ __forceinline__ void experts_body(const uint16_t* __restrict__ x, con
     stream::pdl_wait_after_issue();
 
 }
+
+// experts_body for the bf16 dense mode (moe_experts_w16, moe_experts_t16 and their 64-row instances): a T16 shared
+// expert and expert_unit_w16; the prefetch takes T16 tiles. Otherwise experts_body's code, a separate copy.
+template <bool T16, int MAXR>
+__device__ __forceinline__ void experts_body_w16(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
+            const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
+            uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
+            int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    const int lane = threadIdx.x & 31;
+    const int nw = gridDim.x * (blockDim.x / 32);
+    const int gw = (threadIdx.x >> 5) * gridDim.x + blockIdx.x;
+    // As experts_body: with one row, all of a shared unit's tiles towards L2; with more, the first 4.
+    {
+        const uint4* t = nullptr;
+        if (gw < 4 * MOE_A_UNITS) t = wsh + ((size_t)(gw % MOE_A_UNITS) * MOE_KT16_GU + (gw / MOE_A_UNITS) * (MOE_KT16_GU / 4)) * MOE_T16_U4;
+        else if (rows == 1 && gw < MOE_SH_UNITS) t = wsh + MOE_SH16_GU_U4 + (size_t)(gw - 4 * MOE_A_UNITS) * MOE_KT16_DN * MOE_T16_U4;
+        if (t)
+            for (int i = lane; i < (rows == 1 ? MOE_KT16_DN : 4) * MOE_T16_U4 * 16 / 128; i += 32) prefetch_l2(reinterpret_cast<const char*>(t) + i * 128);
+    }
+    __shared__ BlockPlan<MAXR> bp;
+    if (threadIdx.x == 0) {
+        bp.state = 0;
+        bp.rows = rows;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        unsigned ns = 32;
+        GUARD_INIT
+        int seq;
+        while ((seq = ld_flag(&S->x_ready)) == 0) {
+            GUARD()
+            __nanosleep(ns);
+            ns = min(ns * 2, 256u);
+        }
+        fence_ar();
+        if (threadIdx.x == 0) bp.seq = seq;
+    }
+    __syncwarp();
+    // No row scales in this mode: the pointers are accepted (one host launch path) and not used.
+    const ExpertArgs<MAXR> a{x, P, S, wexp, s2, wsh, hbuf, part, shp, out, &bp DGX_RS_ONLY(, nullptr, nullptr)};
+    __syncthreads();
+    pdl_launch_dependents();
+    int u = gw;
+    for (;;) {
+        if (u >= MOE_SH_UNITS) {
+            get_plan(bp, P, S, lane);
+            if (u >= MOE_SH_UNITS + (bp.n_items - 1) * (routed_a_units<T16>() + MOE_B_UNITS)) break;
+        }
+        expert_unit_w16<T16>(a, u, lane);
+        int nx = 0;
+        if (lane == 0) nx = nw + atomicAdd(&S->unit_ctr, 1);
+        u = __shfl_sync(0xffffffffu, nx, 0);
+    }
+    stream::pdl_wait_after_issue();
+}
 }  // namespace moe
 
 extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
@@ -1652,6 +1940,42 @@ moe_experts_t8_w64(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P
                    uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp,
                    float* __restrict__ out, int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
     moe::experts_body<true, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
+}
+
+// bf16 dense mode: the instances above, each with a T16 (BF16, moe_pack_bf16) shared expert. moe_experts_w16 and
+// moe_experts_w16_w64 take NVFP4 routed experts as moe_experts does; moe_experts_t16 and moe_experts_t16_w64 take T16
+// routed experts (the MTP head's, MOE_SH16_GU_U4 + MOE_SH16_DN_U4 uint4 per expert; s2 may be null). Same parameters
+// as moe_experts (row scales accepted and ignored), grid, block, plan, scratch and summation order.
+extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
+moe_experts_w16(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
+                const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
+                uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
+                int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body_w16<false, MOE_MAX_ROWS>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
+}
+
+extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
+moe_experts_w16_w64(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
+                    const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
+                    uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
+                    int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body_w16<false, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
+}
+
+extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
+moe_experts_t16(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
+                const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
+                uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
+                int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body_w16<true, MOE_MAX_ROWS>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
+}
+
+extern "C" __global__ void __maxnreg__(MOE_EXPERT_REGS)
+moe_experts_t16_w64(const uint16_t* __restrict__ x, const MoePlan* __restrict__ P, MoeSync* __restrict__ S,
+                    const uint4* __restrict__ wexp, const float* __restrict__ s2, const uint4* __restrict__ wsh,
+                    uint16_t* __restrict__ hbuf, float* __restrict__ part, float* __restrict__ shp, float* __restrict__ out,
+                    int rows DGX_RS_ONLY(, const float* __restrict__ rs_sh, const float* __restrict__ rs_exp)) {
+    moe::experts_body_w16<true, MOE_MAX_ROWS_WIDE>(x, P, S, wexp, s2, wsh, hbuf, part, shp, out, rows DGX_RS_ONLY(, rs_sh, rs_exp));
 }
 
 // ---------------------------------------------------------------------------
@@ -1796,6 +2120,25 @@ extern "C" __global__ void moe_pack_fp8(uint4* __restrict__ dst, const uint16_t*
             }
         }
         dst[i] = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+
+// moe_pack_bf16(dst, w_lo [N][K] bf16, w_hi, n_slices, K): BF16 weights into T16 tiles (bf16 dense mode), the values
+// unchanged. With w_hi != null (gate-up), slice s takes rows 16s.. of lo as tile rows 0..15 and rows 16s.. of hi as
+// 16..31; otherwise rows 32s.. of lo. Tile kt of slice s is uint4 (s * K/32 + kt) * 128 onward; uint4 [j*32 + lane]
+// = tile row 8j + (lane >> 2), K positions 32 kt + 8 (lane & 3) .. +7. One thread per output uint4.
+extern "C" __global__ void moe_pack_bf16(uint4* __restrict__ dst, const uint16_t* __restrict__ w_lo,
+                                         const uint16_t* __restrict__ w_hi, int n_slices, int K) {
+    const int kt16 = K / 32;
+    const size_t total = (size_t)n_slices * kt16 * MOE_T16_U4;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int idx = i % MOE_T16_U4;
+        const int tile = i / MOE_T16_U4, kt = tile % kt16, s = tile / kt16;
+        const int j = idx / 32, l = idx % 32, r = 8 * j + (l >> 2), k = kt * 32 + 8 * (l & 3);
+        const uint16_t* w;
+        if (w_hi) w = (r < 16 ? w_lo : w_hi) + (size_t)(16 * s + (r & 15)) * K;
+        else w = w_lo + (size_t)(32 * s + r) * K;
+        dst[i] = *reinterpret_cast<const uint4*>(w + k);
     }
 }
 

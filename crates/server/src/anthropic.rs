@@ -611,16 +611,25 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     }
     let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let cbody = chat_body(&st, &req, true)?;
-    let mut prep = render_chat(&st, &cbody)?;
-    if prep.thinking {
-        prep.think_budget = budget_tokens(&req)?;
-    }
-    if prep.prompt.len() >= st.cfg.max_model_len {
-        // Claude Code recognises this wording (and then compacts).
-        return Err(AnthropicError::invalid(format!("prompt is too long: {} tokens > {} maximum", prep.prompt.len(), st.cfg.max_model_len - 1)));
-    }
-    let ChatRun { prep, handle, stops, opt, .. } = submit_chat(&st, &cbody, prep, true)?;
+    // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker
+    // (blocking thread). Its errors keep their HTTP status: no byte is sent before this returns.
+    let st_b = st.clone();
+    let run = tokio::task::spawn_blocking(move || -> Result<ChatRun> {
+        let st = st_b;
+        let cbody = chat_body(&st, &req, true)?;
+        let mut prep = render_chat(&st, &cbody)?;
+        if prep.thinking {
+            prep.think_budget = budget_tokens(&req)?;
+        }
+        if prep.prompt.len() >= st.cfg.max_model_len {
+            // Claude Code recognises this wording (and then compacts).
+            return Err(AnthropicError::invalid(format!("prompt is too long: {} tokens > {} maximum", prep.prompt.len(), st.cfg.max_model_len - 1)));
+        }
+        Ok(submit_chat(&st, &cbody, prep, true)?)
+    })
+    .await
+    .map_err(crate::api::prep_join_error)??;
+    let ChatRun { prep, handle, stops, opt, .. } = run;
     let prompt_len = prep.prompt.len();
     let id = format!("msg_{}", random_hex());
 
@@ -816,12 +825,16 @@ impl BlockWriter {
 // ── /v1/messages/count_tokens ────────────────────────────────────────────────
 
 pub async fn count_tokens(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
-    let run = || -> Result<Response> {
+    // Rendering and tokenizing on a blocking thread, not a runtime worker.
+    let run = move || -> Result<Response> {
         let req = parse_body(&body)?;
         let prep = render_chat(&st, &chat_body(&st, &req, false)?)?;
         Ok(Json(json!({"input_tokens": prep.prompt.len()})).into_response())
     };
-    run().unwrap_or_else(IntoResponse::into_response)
+    match tokio::task::spawn_blocking(run).await {
+        Ok(r) => r.unwrap_or_else(IntoResponse::into_response),
+        Err(e) => AnthropicError::from(crate::api::prep_join_error(e)).into_response(),
+    }
 }
 
 #[cfg(test)]

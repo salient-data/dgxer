@@ -1,0 +1,2 @@
+install.sh: --prefix must be an absolute path (got 'opt')
+rc=1

@@ -151,6 +151,7 @@ pub fn app_state_with_files(
         generation_tokens_total: AtomicU64::new(0),
         requests_total: AtomicU64::new(0),
         real_vocab: rv,
+        prep_delay_ms: AtomicU64::new(0),
     }))
 }
 

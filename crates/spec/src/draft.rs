@@ -72,6 +72,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[track_caller] // DGX_MEM_TRACE names the line that called zeros, not this one.
 fn zeros<T: Copy>(ctx: &Arc<Context>, n: usize) -> Result<DeviceBuffer<T>> {
     let mut b = DeviceBuffer::alloc(ctx, n.max(1))?;
     b.memset_u8(0)?;
@@ -287,7 +288,8 @@ impl DraftHead {
             head: [f(names::MTP_HEAD[0])?, f(names::MTP_HEAD[1])?],
             sample_prep: f(names::SAMPLE_PREP)?,
             pick: f(names::MTP_DRAFT_PICK)?,
-            moe: MoeKernels::load(module)?,
+            // A bf16 dense pack's MTP experts and shared expert are T16: moe_experts_t16 (MoeKernels::w16).
+            moe: if weights.manifest.dense_bf16() { MoeKernels::load(module)?.with_bf16(module)? } else { MoeKernels::load(module)? },
         };
         let w: Vec<(String, CUdeviceptr)> =
             weights.manifest.entries.iter().filter_map(|e| weights.ptr(&e.name).map(|p| (e.name.clone(), p))).collect();

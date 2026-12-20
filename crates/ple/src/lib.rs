@@ -10,6 +10,7 @@ pub mod reader;
 pub mod round;
 pub mod stall;
 pub mod table;
+pub mod trace;
 pub mod wait;
 
 #[cfg(test)]

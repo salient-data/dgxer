@@ -314,6 +314,47 @@ fn nvidia_plan_builds_for_bf16_dense_x2_too() {
     assert!(p.jobs.iter().any(|j| matches!(j.work, Work::Fp8x2 { .. })));
 }
 
+/// The bf16 dense mode ([`DenseFormat::Bf16`]): the marker; every target strip-layout entry (dense and
+/// shared-expert prefill copies) is twice its FP8 bytes with the FP8-size scales, packed by `Work::Bf16` jobs; the MTP
+/// head's strip-layout entries stay FP8 (`Work::Fp8`, as in the x2 pack); the decode shared experts (target and MTP)
+/// and the fused MTP experts are T16 (`Work::Shared16`); routed NVFP4 experts, router and PLE are unchanged; and the
+/// FP8 plan's entry names are all present.
+#[test]
+fn nvidia_plan_builds_for_bf16_dense() {
+    let tensors = nvidia();
+    let (a, p) = (plan_of("bf-a", &tensors, DenseFormat::Fp8).unwrap(), plan_of("bf", &tensors, DenseFormat::Bf16).unwrap());
+    assert!(p.manifest.dense_bf16() && !p.manifest.dense_x2() && !a.manifest.dense_bf16());
+    assert_eq!(p.dense, DenseFormat::Bf16);
+    for e in &a.manifest.entries {
+        assert!(p.manifest.get(&e.name).is_some(), "{}: in the FP8 plan, not in the bf16 one", e.name);
+    }
+    for name in ["L0.gdn.in", "L0.gdn.out", "L3.qsa.in", "L3.qsa.out", "L0.moe.shared_gu", "L0.moe.shared_down", "L0.hc_attn.down", "L0.hc_attn.up", "lm_head", "final.hc.down"] {
+        let (w8, w) = (a.manifest.get(name).unwrap(), p.manifest.get(name).unwrap_or_else(|| panic!("{name}")));
+        assert_eq!(w.bytes, 2 * w8.bytes, "{name}: BF16 strip bytes");
+        let sc = format!("{name}_scales");
+        assert_eq!(p.manifest.get(&sc).unwrap().bytes, a.manifest.get(&sc).unwrap().bytes, "{sc}: FP8 size, unread");
+        assert!(p.jobs.iter().any(|j| matches!(j.work, Work::Bf16 { w: x, .. } if p.manifest.entries[x].name == name)), "{name}: no Bf16 job");
+    }
+    for name in ["mtp.fc_embedding", "mtp.fc_hidden", "mtp.L0.qsa.in", "mtp.L0.qsa.out", "mtp.L0.hc_attn.down", "mtp.hc_final.up", "mtp.L0.moe.shared_gu", "mtp.L0.moe.shared_down"] {
+        assert_eq!(p.manifest.get(name).unwrap().bytes, a.manifest.get(name).unwrap().bytes, "{name}: MTP head stays FP8");
+        assert!(p.jobs.iter().any(|j| matches!(j.work, Work::Fp8 { w: x, .. } if p.manifest.entries[x].name == name)), "{name}: no Fp8 job");
+    }
+    let fp8_names: Vec<&str> = p.jobs.iter().filter_map(|j| match j.work { Work::Fp8 { w, .. } => Some(p.manifest.entries[w].name.as_str()), _ => None }).collect();
+    assert!(fp8_names.iter().all(|n| n.starts_with("mtp.")), "an Fp8 job outside the MTP head: {:?}", fp8_names.iter().find(|n| !n.starts_with("mtp.")));
+    assert!(!p.jobs.iter().any(|j| matches!(j.work, Work::Fp8x2 { .. } | Work::Shared { .. })), "an FP8x2 or T8 shared job in a bf16 plan");
+    for name in ["L0.moe.shared", "mtp.L0.moe.shared"] {
+        assert_eq!(p.manifest.get(name).unwrap().bytes, dgx_moe::SHARED16_BYTES as u64, "{name}");
+    }
+    let n_mtp = a.manifest.get("mtp.L0.moe.experts").unwrap().bytes as usize / dgx_moe::SHARED_BYTES;
+    assert_eq!(p.manifest.get("mtp.L0.moe.experts").unwrap().bytes, (n_mtp * dgx_moe::SHARED16_BYTES) as u64);
+    let shared16 = p.jobs.iter().filter(|j| matches!(j.work, Work::Shared16 { .. })).count();
+    let shared8 = a.jobs.iter().filter(|j| matches!(j.work, Work::Shared { .. })).count();
+    assert_eq!(shared16, shared8, "one T16 job for each FP8 T8 shared or fused MTP expert job");
+    for name in ["L0.moe.experts", "L0.moe.scale2", "L0.moe.router", "L1.ple.kv"] {
+        assert_eq!(p.manifest.get(name).unwrap().bytes, a.manifest.get(name).unwrap().bytes, "{name}: unchanged");
+    }
+}
+
 #[test]
 fn fused_mtp_experts_with_wrong_headers_are_refused() {
     let (inter, hid, n) = (s::INTER, s::HIDDEN, s::NEXP);

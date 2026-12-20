@@ -141,6 +141,11 @@ impl Manifest {
     pub fn dense_x2(&self) -> bool {
         self.get(plan::DENSE_X2_MARKER).is_some()
     }
+
+    /// Whether the pack holds native BF16 dense weights (the bf16 dense mode, [`plan::DenseFormat::Bf16`]).
+    pub fn dense_bf16(&self) -> bool {
+        self.get(plan::DENSE_BF16_MARKER).is_some()
+    }
 }
 
 /// The device regions and the manifest that names their contents.

@@ -17,6 +17,8 @@ use std::sync::Arc;
 pub use cudarc::driver::sys;
 use sys::{CUresult, CUstream};
 
+pub mod memtrace;
+
 /// A failed driver call: the function name and its `CUresult`.
 #[derive(Debug, thiserror::Error)]
 #[error("{call} failed: {name} ({code})")]
@@ -78,6 +80,15 @@ impl Context {
     /// Makes this context current on the calling thread.
     pub fn bind(&self) -> Result<()> {
         cu!(cuCtxSetCurrent(self.ctx))
+    }
+
+    /// `cuMemGetInfo`: (free, total) bytes as the driver reports them. On GB10 unified memory this is the driver's
+    /// view of system memory, not a separate device pool; trace lines label it `cu_free`.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        self.bind()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        cu!(cuMemGetInfo_v2(&mut free, &mut total))?;
+        Ok((free, total))
     }
 
     pub fn attribute(&self, attr: sys::CUdevice_attribute) -> Result<i32> {
@@ -516,11 +527,18 @@ unsafe impl<T: Copy> Send for DeviceBuffer<T> {}
 unsafe impl<T: Copy> Sync for DeviceBuffer<T> {}
 
 impl<T: Copy> DeviceBuffer<T> {
-    /// Allocates `len` elements, uninitialised.
+    /// Allocates `len` elements, uninitialised. With `DGX_MEM_TRACE=1` the block is recorded against the caller's
+    /// line ([`memtrace`]).
+    #[track_caller]
     pub fn alloc(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        let at = std::panic::Location::caller();
         ctx.bind()?;
         let mut ptr = 0;
-        cu!(cuMemAlloc_v2(&mut ptr, (len * size_of::<T>()).max(1)))?;
+        let bytes = (len * size_of::<T>()).max(1);
+        cu!(cuMemAlloc_v2(&mut ptr, bytes))?;
+        if memtrace::enabled() {
+            memtrace::global().alloc(memtrace::Kind::Device, ptr as u64, bytes as u64, at);
+        }
         Ok(Self { ctx: ctx.clone(), ptr, len, _t: PhantomData })
     }
 
@@ -587,6 +605,9 @@ impl<T: Copy> DeviceBuffer<T> {
 
 impl<T: Copy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
+        if memtrace::enabled() {
+            memtrace::global().free(memtrace::Kind::Device, self.ptr as u64);
+        }
         let _ = self.ctx.bind();
         unsafe { sys::cuMemFree_v2(self.ptr) };
     }
@@ -606,11 +627,16 @@ unsafe impl<T: Copy> Send for HostBuffer<T> {}
 unsafe impl<T: Copy> Sync for HostBuffer<T> {}
 
 impl<T: Copy> HostBuffer<T> {
+    #[track_caller]
     pub fn alloc_zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        let at = std::panic::Location::caller();
         ctx.bind()?;
         let bytes = (len * size_of::<T>()).max(1);
         let mut host = ptr::null_mut();
         cu!(cuMemHostAlloc(&mut host, bytes, sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP))?;
+        if memtrace::enabled() {
+            memtrace::global().alloc(memtrace::Kind::Host, host as u64, bytes as u64, at);
+        }
         // SAFETY: fresh allocation of `bytes` bytes.
         unsafe { ptr::write_bytes(host.cast::<u8>(), 0, bytes) };
         let mut dev = 0;
@@ -645,6 +671,9 @@ impl<T: Copy> HostBuffer<T> {
 
 impl<T: Copy> Drop for HostBuffer<T> {
     fn drop(&mut self) {
+        if memtrace::enabled() {
+            memtrace::global().free(memtrace::Kind::Host, self.host as u64);
+        }
         let _ = self.ctx.bind();
         unsafe { sys::cuMemFreeHost(self.host.cast()) };
     }

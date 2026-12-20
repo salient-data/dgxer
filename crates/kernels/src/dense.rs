@@ -158,6 +158,93 @@ pub const HC_P_FLOATS: usize = HC_KSLICES * MAX_ROWS * (HC_DOWN_STRIPS * STRIP_R
 pub const HC_RRMS_FLOATS: usize = MAX_ROWS * HC_STREAMS;
 pub const HC_ACT_ELEMS: usize = MAX_ROWS * HC_RANK;
 
+/// Native BF16 weights in the BF16 strip layout (the bf16 dense mode; device side `gemv_pack_bf16` and the
+/// `_bf16` kernels, layout notes in `kernels/stream.cuh`). A chunk (8 rows x 64 inputs) is 1024 bytes, two
+/// 512-byte halves; no scales. This module is the host reference for the GPU tests.
+pub mod bf16w {
+    /// Bytes of a BF16 strip-layout weight with `strips` strips and `k` inputs: twice the FP8 codes.
+    pub fn packed_bytes(strips: usize, k: usize) -> usize {
+        2 * super::packed_bytes(strips, k)
+    }
+
+    /// The index of BF16 element W[r][k] in the weight viewed as u16 values, for `kch` chunks per strip
+    /// (byte offset / 2): chunk half h = (k % 64) / 32, lane 4g + q, word 2u + j, low or high half.
+    pub fn index(kch: usize, r: usize, k: usize) -> usize {
+        let (s, g) = (r / 8, r % 8);
+        let (c, kk) = (k / 64, k % 64);
+        let (t, p) = (kk / 16, kk % 16);
+        let (h, u) = (t / 2, t % 2);
+        let (q, j, lo_hi) = ((p % 8) / 2, p / 8, p % 2);
+        let lane = 4 * g + q;
+        ((((s * kch + c) * 2 + h) * 32 + lane) * 16 + 4 * (2 * u + j)) / 2 + lo_hi
+    }
+
+    /// Packs a row-major BF16 `[rows][k]` matrix (bit patterns) into the BF16 strip layout, as
+    /// `gemv_pack_bf16` with strip0 0 does; rows past `rows` up to the strip boundary are zero.
+    pub fn pack(w: &[u16], rows: usize, k: usize) -> Vec<u16> {
+        assert_eq!(w.len(), rows * k);
+        let kch = k / super::CHUNK_K;
+        let mut out = vec![0u16; packed_bytes(super::strips(rows), k) / 2];
+        for r in 0..rows {
+            for c in 0..k {
+                out[index(kch, r, c)] = w[r * k + c];
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Every element of a padded weight has its own slot: the index map is a bijection onto the layout.
+        #[test]
+        fn index_is_a_bijection() {
+            for (rows, k) in [(8, 64), (16, 128), (24, 2560), (8, 320)] {
+                let kch = k / 64;
+                let mut seen = vec![false; packed_bytes(crate::dense::strips(rows), k) / 2];
+                for r in 0..rows {
+                    for c in 0..k {
+                        let i = index(kch, r, c);
+                        assert!(!seen[i], "rows {rows} k {k}: W[{r}][{c}] collides at {i}");
+                        seen[i] = true;
+                    }
+                }
+                assert!(seen.iter().all(|&s| s), "rows {rows} k {k}: unfilled slots");
+            }
+        }
+
+        /// The layout notes' fragment order: lane 4g + q's first word of half 0 is { W[g][2q], W[g][2q + 1] },
+        /// its second { W[g][2q + 8], W[g][2q + 9] }, its third (step 1) { W[g][16 + 2q], ... }, and half 1
+        /// starts at step 2 (input 32).
+        #[test]
+        fn fragments_match_the_mma_b_layout() {
+            let kch = 1;
+            for g in 0..8 {
+                for q in 0..4 {
+                    let lane = 4 * g + q;
+                    let word = |h: usize, w: usize| ((h * 32 + lane) * 16 + 4 * w) / 2;
+                    assert_eq!(index(kch, g, 2 * q), word(0, 0));
+                    assert_eq!(index(kch, g, 2 * q + 1), word(0, 0) + 1);
+                    assert_eq!(index(kch, g, 2 * q + 8), word(0, 1));
+                    assert_eq!(index(kch, g, 16 + 2 * q + 9), word(0, 3) + 1);
+                    assert_eq!(index(kch, g, 32 + 2 * q), word(1, 0));
+                    assert_eq!(index(kch, g, 48 + 2 * q + 8), word(1, 3));
+                }
+            }
+        }
+
+        #[test]
+        fn pack_pads_to_the_strip() {
+            let w: Vec<u16> = (0..5 * 64).map(|i| i as u16 + 1).collect();
+            let p = pack(&w, 5, 64);
+            assert_eq!(p.len(), 8 * 64);
+            assert_eq!(p.iter().filter(|&&v| v == 0).count(), 3 * 64);
+            assert_eq!(packed_bytes(256, 4096), 2 * 256 * 8 * 4096);
+        }
+    }
+}
+
 /// FP8x2: a BF16 weight stored as two FP8 terms, the layout of the BF16-dense
 /// option (device side `gemv_pack_fp8x2` and the `_x2` kernels, layout
 /// notes in `kernels/stream.cuh`).
