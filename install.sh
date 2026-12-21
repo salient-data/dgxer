@@ -31,12 +31,13 @@
 repo_url_default() { echo https://github.com/salient-data/dgxer.git; }
 
 # The newest release this script installs by default.
-default_version() { echo v1.2; }
+default_version() { echo v1.3; }
 
 # The commit each release tag must point to. The script refuses a tag it does not list, and a tag whose commit
 # differs. A release adds its line here after it is tagged (the tagged tree cannot contain its own commit).
 pinned_sha() {
 	case "$1" in
+	v1.3) echo 8cadef71872322302236dd9384dade296c2fd7d6 ;;
 	v1.2) echo aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;;
 	v1.1.1) echo a491300bdb06bb209f59301f891763befed982a7 ;;
 	v1.1) echo e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;;
@@ -499,7 +500,7 @@ main() {
 	if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
 		die "--version must look like vX.Y.Z (got '$VERSION')"
 	fi
-	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.2 v1.1.1 v1.1"
+	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.3 v1.2 v1.1.1 v1.1"
 	VDIR=$SHARE/versions/$VERSION
 	say "installing dgxer $VERSION ($MODELS) into $PREFIX"
 	preflight

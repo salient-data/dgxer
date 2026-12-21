@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.2 (qwen4) into <W>/home/.local
+installing dgxer v1.3 (qwen4) into <W>/home/.local
 install.sh: requirement: an aarch64 (arm64) host is required, as on a DGX Spark (this host is x86_64)
 install.sh: requirement: nvidia-smi was not found: the NVIDIA driver is required, with a GB10 GPU
 install.sh: requirement: nvcc was not found (looked in <W>/cuda/bin and PATH): CUDA 13.0 or newer is required; set CUDA_HOME if it is elsewhere

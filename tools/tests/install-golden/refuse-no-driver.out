@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.2 (qwen4) into <W>/home/.local
+installing dgxer v1.3 (qwen4) into <W>/home/.local
 install.sh: requirement: nvidia-smi was not found: the NVIDIA driver is required, with a GB10 GPU
 install.sh: 1 requirement(s) not met; nothing was changed
 rc=1

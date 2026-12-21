@@ -1,27 +1,27 @@
 dry run: nothing will be changed
-installing dgxer v1.2 (qwen38) into <W>/opt/dgxer
+installing dgxer v1.3 (qwen38) into <W>/opt/dgxer
 host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at <W>, 119 GiB memory
 rust: cargo found (<W>/path/cargo)
-source: https://github.com/salient-data/dgxer.git tag v1.2 = aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 (pinned)
-would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.2
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.2/src <W>/opt/dgxer/share/dgxer/versions/v1.2/src.tmp
-would run: git clone --quiet --depth 1 --branch v1.2 https://github.com/salient-data/dgxer.git <W>/opt/dgxer/share/dgxer/versions/v1.2/src.tmp
-would check: the clone's HEAD is aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608
-would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.2/src.tmp <W>/opt/dgxer/share/dgxer/versions/v1.2/src
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38
-would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38/bin
+source: https://github.com/salient-data/dgxer.git tag v1.3 = 8cadef71872322302236dd9384dade296c2fd7d6 (pinned)
+would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.3
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.3/src <W>/opt/dgxer/share/dgxer/versions/v1.3/src.tmp
+would run: git clone --quiet --depth 1 --branch v1.3 https://github.com/salient-data/dgxer.git <W>/opt/dgxer/share/dgxer/versions/v1.3/src.tmp
+would check: the clone's HEAD is 8cadef71872322302236dd9384dade296c2fd7d6
+would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.3/src.tmp <W>/opt/dgxer/share/dgxer/versions/v1.3/src
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38
+would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin
 note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.2/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38 cargo build --release --locked -p dgx-server --bin dgx-serve
-would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38/release/dgx-serve <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38/bin/dgx-serve
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.2/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
-would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38/release/dgx-serve-cuda <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38/bin/dgx-serve-cuda
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.2/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38 cargo build --release --locked -p dgx-loader --example weights
-would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38/release/examples/weights <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38/bin/dgx-weights
-would write: <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38/COMPLETE (v1.2 aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608)
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.2/qwen38
-would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.2/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.2/qwen38
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.2/.target-qwen38
-would run: ln -sfn versions/v1.2 <W>/opt/dgxer/share/dgxer/.current.tmp
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-server --bin dgx-serve
+would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38/release/dgx-serve <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin/dgx-serve
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
+would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38/release/dgx-serve-cuda <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin/dgx-serve-cuda
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-loader --example weights
+would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38/release/examples/weights <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin/dgx-weights
+would write: <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/COMPLETE (v1.3 8cadef71872322302236dd9384dade296c2fd7d6)
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.3/qwen38
+would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.3/qwen38
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38
+would run: ln -sfn versions/v1.3 <W>/opt/dgxer/share/dgxer/.current.tmp
 would run: mv -Tf <W>/opt/dgxer/share/dgxer/.current.tmp <W>/opt/dgxer/share/dgxer/current
 would run: mkdir -p <W>/opt/dgxer/bin
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-serve <W>/opt/dgxer/bin/dgx-serve-qwen38
@@ -31,9 +31,9 @@ would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-serve-cuda <
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-weights <W>/opt/dgxer/bin/dgx-weights-qwen38
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-weights <W>/opt/dgxer/bin/dgx-weights
 
-dgxer v1.2 is installed in <W>/opt/dgxer/share/dgxer/versions/v1.2, linked from <W>/opt/dgxer/bin.
+dgxer v1.3 is installed in <W>/opt/dgxer/share/dgxer/versions/v1.3, linked from <W>/opt/dgxer/bin.
 Add <W>/opt/dgxer/bin to PATH, for example: export PATH="<W>/opt/dgxer/bin:$PATH"
-This release has no dgxer command. Its README (<W>/opt/dgxer/share/dgxer/versions/v1.2/src/README.md) prepares the weights and
+This release has no dgxer command. Its README (<W>/opt/dgxer/share/dgxer/versions/v1.3/src/README.md) prepares the weights and
 serves them with Docker images built from that source tree; this script did not build the images.
 Give each request "max_tokens": 2048 or more: at the default reasoning effort, thinking counts toward max_tokens.
 This script downloaded no model.
