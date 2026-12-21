@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.3 (qwen4) into <W>/home/.local
+installing dgxer v1.4 (qwen4) into <W>/home/.local
 install.sh: requirement: 20 GiB of free disk is required at <W>/home, which has 10 GiB free (--model qwen4). Why: a model's release build directory measured 2.1-3.2 GB while it builds, and the floor adds room for the sources, Rust's crates, the binaries and the previous version kept for --rollback
 install.sh: 1 requirement(s) not met; nothing was changed
 rc=1

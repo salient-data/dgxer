@@ -52,7 +52,7 @@ setup_stubs() {
 	stub nvidia-smi 'case "$*" in *name*) echo "${STUB_GPU:-NVIDIA GB10}" ;; *driver_version*) echo "${STUB_DRIVER:-580.196.07}" ;; esac'
 	stub nvcc 'echo "nvcc: NVIDIA (R) Cuda compiler driver"; echo "Cuda compilation tools, release ${STUB_NVCC:-13.0}, V${STUB_NVCC:-13.0}.88"'
 	stub df 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo "/dev/nvme0n1p2 3900000000 3400000000 ${STUB_DISK_KB:-438000000} 89% /"'
-	stub git 'case "$1" in -C) case "$3" in rev-parse) echo "${STUB_SRC_HEAD:-}" ;; esac ;; ls-remote) case "${STUB_TAG_SHA:-pinned}" in none) exit 0 ;; pinned) case "$3" in *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac ;; *) s=$STUB_TAG_SHA ;; esac; printf "%s\t%s\n" "$s" "$3" ;; esac'
+	stub git 'case "$1" in -C) case "$3" in rev-parse) echo "${STUB_SRC_HEAD:-}" ;; esac ;; ls-remote) case "${STUB_TAG_SHA:-pinned}" in none) exit 0 ;; pinned) case "$3" in *v1.4*) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac ;; *) s=$STUB_TAG_SHA ;; esac; printf "%s\t%s\n" "$s" "$3" ;; esac'
 	for t in curl cc cargo sudo rustup; do stub "$t" 'exit 0'; done
 	[ "${STUB_RUSTUP:-}" = 1 ] || rm -f "$C/path/rustup"
 	printf 'MemTotal:       %s kB\n' "${STUB_MEM_KB:-125000000}" >"$C/meminfo"
@@ -219,10 +219,10 @@ clone)
 	for a; do dest=$a; done
 	tag=; prev=
 	for a; do [ "$prev" = --branch ] && tag=$a; prev=$a; done
-	case "$tag" in v1.3) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; v1.2) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; v1.1.1) s=a491300bdb06bb209f59301f891763befed982a7 ;; v1.1) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
+	case "$tag" in v1.4) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; v1.3) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; v1.2) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; v1.1.1) s=a491300bdb06bb209f59301f891763befed982a7 ;; v1.1) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
 	mkdir -p "$dest/.git" && echo "${STUB_CLONE_SHA:-$s}" > "$dest/.git/HEAD_SHA" && echo "$tag" > "$dest/TAG" ;;
 ls-remote)
-	case "$3" in *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
+	case "$3" in *v1.4*) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
 	printf '%s\t%s\n' "$s" "$3" ;;
 esac
 STUB
@@ -364,6 +364,7 @@ if [ "$cut_bad" = 0 ]; then pass "truncated-download ($((lines - 1)) cut points)
 
 # Optional: the real tags on the public repo still point to the pinned commits.
 if [ "$LIVE" = 1 ]; then
+	(LIVE_GIT=1 check live-ls-remote-v1.4 0 --dry-run --version v1.4)
 	(LIVE_GIT=1 check live-ls-remote-v1.3 0 --dry-run --version v1.3)
 	(LIVE_GIT=1 check live-ls-remote-v1.2 0 --dry-run --version v1.2)
 	(LIVE_GIT=1 check live-ls-remote-v1.1.1 0 --dry-run --version v1.1.1)
