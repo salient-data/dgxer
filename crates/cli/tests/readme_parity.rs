@@ -1,0 +1,72 @@
+//! The built-in recipes against the README: the same checkpoint, the same prepare command, and the same serve
+//! choices as the quickstart commands. The serve settings are compared value by value through the serve binaries
+//! in `serve_parity.rs`; this file needs no binary.
+
+use dgx_cli::plan::{self, Context};
+use dgx_cli::readme::quickstart;
+use dgx_cli::store::Store;
+use std::path::PathBuf;
+
+fn readme() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap()
+}
+
+fn env(k: &str) -> Option<String> {
+    (k == "HOME").then(|| "/usr/u".to_string())
+}
+
+fn ctx() -> Context<'static> {
+    Context { repo: PathBuf::from("."), env: &env, serve_bin: None }
+}
+
+/// Recipe name, then the README quickstart's checkpoint repository.
+const CASES: &[(&str, &str)] = &[("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local"), ("qwen4", "nvidia/Qwen4-35B-NVFP4")];
+
+#[test]
+fn checkpoint_and_prepare_match_the_readme() {
+    let text = readme();
+    let st = Store::load(None).unwrap();
+    for (name, repo) in CASES {
+        let q = quickstart(&text, repo).unwrap();
+        let r = st.resolve(name).unwrap();
+        assert_eq!(r.str("model", "repo"), Some(*repo), "{name}: repo");
+        assert_eq!(r.str("model", "revision"), Some(q.revision.as_str()), "{name}: revision");
+        assert_eq!(r.str("prepare", "out"), Some(q.weights_dir.as_str()), "{name}: weights directory");
+        let p = plan::prepare_plan(&r, &ctx()).unwrap();
+        assert_eq!(p.argv[0], "tools/prepare-weights.sh");
+        assert_eq!(p.argv[1..], q.prepare_args[..], "{name}: prepare-weights.sh arguments");
+    }
+}
+
+#[test]
+fn bf16_prepare_matches_the_readme() {
+    let text = readme();
+    let start = text.find("`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16").expect("README names the BF16 prepare command");
+    let rest = &text[start + 1..];
+    let cmd = &rest[..rest.find('`').unwrap()];
+    let st = Store::load(None).unwrap();
+    let p = plan::prepare_plan(&st.resolve("qwen4-bf16").unwrap(), &ctx()).unwrap();
+    assert_eq!(p.shell(), cmd);
+}
+
+#[test]
+fn serve_choices_match_the_readme() {
+    let text = readme();
+    let st = Store::load(None).unwrap();
+    for (name, repo) in CASES {
+        let q = quickstart(&text, repo).unwrap();
+        let r = st.resolve(name).unwrap();
+        let family = r.family().unwrap();
+        let get = |k: &str| q.serve_env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("NAME"), Some(plan::container_name(family).as_str()), "{name}: container name");
+        assert_eq!(get("IMAGE"), Some(plan::engine_image(family).as_str()), "{name}: image");
+        assert_eq!(get("ENGINE"), Some("cuda"));
+        assert_eq!(get("MAXLEN").map(|v| v.parse::<i64>().unwrap()), r.get("serve", "max_model_len").and_then(|v| v.as_integer()));
+        assert_eq!(get("BIND_HOST"), r.str("serve", "host"), "{name}: host");
+        assert_eq!(
+            get("API_KEY_FILE").map(|v| v.replace("$HOME", "~")),
+            r.str("serve", "api_key_file").map(String::from),
+            "{name}: API key file"
+        );
+    }
+}

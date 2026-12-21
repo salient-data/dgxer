@@ -389,10 +389,10 @@ next_steps() {
 	*) say "Add $BIN to PATH, for example: export PATH=\"$BIN:\$PATH\"" ;;
 	esac
 	if [ -e "$BIN/dgxer" ] || grep -qs '[[:space:]]dgxer$' "$vdir/src/tools/install-bins.txt"; then
-		say "Next:"
+		say "Next: prepare the weights and serve them as the README's quickstart shows ($vdir/src/README.md)."
+		say "To see the settings each configuration uses:"
 		say "  dgxer recipe list"
-		say "  dgxer prepare <recipe>"
-		say "  dgxer start <recipe>"
+		say "  dgxer recipe show qwen4"
 	else
 		say "This release has no dgxer command. Its README ($vdir/src/README.md) prepares the weights and"
 		say "serves them with Docker images built from that source tree; this script did not build the images."

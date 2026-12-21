@@ -11,15 +11,16 @@ with `tools/build-engine-image.sh` carry this file, `LICENSE`, `NOTICE` and the 
 
 ## Rust crates
 
-`tools/collect-licenses.py` lists the crates.io crates in the Cargo.lock closure of `dgx-server`, `dgx-serving` and
-`dgx-loader`: 142 crates on 2026-11-04, including build-time-only crates such as `syn`, `cc` and the derive macros.
+`tools/collect-licenses.py` lists the crates.io crates in the Cargo.lock closure of `dgx-server`, `dgx-serving`,
+`dgx-loader` and `dgx-cli` (the `dgxer` command): 153 crates on 2026-12-20, including build-time-only crates such as
+`syn`, `cc` and the derive macros.
 Each image build copies their license files into `/opt/dgxer/licenses/<crate>-<version>/`, with an index in
 `/opt/dgxer/licenses/INDEX.tsv`.
 
 | Declared license | Crates |
 |---|---|
-| MIT OR Apache-2.0 (and the same pair written `MIT/Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`) | 88, among them `anyhow`, `cudarc`, `io-uring`, `libc`, `memmap2`, `rayon`, `regex`, `serde`, `serde_json`, `thiserror` |
-| MIT | 31, among them `axum`, `hyper`, `tokio`, `tower`, and `llguidance`, `toktrie` and `derivre` (Copyright (c) Microsoft Corporation) |
+| MIT OR Apache-2.0 (and the same pair written `MIT/Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`) | 98, among them `anyhow`, `clap`, `cudarc`, `io-uring`, `libc`, `memmap2`, `rayon`, `regex`, `serde`, `serde_json`, `thiserror`, `toml` |
+| MIT | 32, among them `axum`, `winnow`, `hyper`, `tokio`, `tower`, and `llguidance`, `toktrie` and `derivre` (Copyright (c) Microsoft Corporation) |
 | Apache-2.0 | 7: `tokenizers`, `safetensors`, `spm_precompiled` (Hugging Face), `minijinja`, `minijinja-contrib`, `esaxx-rs`, `sync_wrapper` |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 3: `rustix`, `linux-raw-sys`, `wit-bindgen` |
 | Zlib OR Apache-2.0 OR MIT | 4: `bytemuck`, `bytemuck_derive`, `macro_rules_attribute`, `macro_rules_attribute-proc_macro` |

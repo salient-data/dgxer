@@ -1,6 +1,7 @@
 //! OpenAI-compatible server on the GPU engine.
 //!
-//! usage: dgx-serve-cuda [--config FILE] [--print-config] [--host 127.0.0.1] [--port 8011] [--checkpoint DIR]
+//! usage: dgx-serve-cuda --settings-json   (prints the settings table as JSON and exits; no other argument)
+//!        dgx-serve-cuda [--config FILE] [--print-config] [--host 127.0.0.1] [--port 8011] [--checkpoint DIR]
 //!                       [--model qwen3.8-flash-next] [--packed FILE.dgxw]
 //!                       [--max-model-len 262144] [--lanes 8] [--snapshots 16]
 //!                       [--kv-tokens 600000] [--pass-rows 16384]
@@ -85,6 +86,10 @@ mod load;
 fn main() -> anyhow::Result<()> {
     // Settings first, before any thread: the command line, the environment and the config file.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == config::SETTINGS_JSON_FLAG {
+        print!("{}", config::settings_json());
+        return Ok(());
+    }
     let cfg = config::resolve(&args, &|k: &str| std::env::var(k).ok(), &|p: &std::path::Path| std::fs::read_to_string(p))?;
     if cfg.print {
         print!("{}", cfg.table());

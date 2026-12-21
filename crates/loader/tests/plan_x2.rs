@@ -1,7 +1,8 @@
 //! The BF16-dense (FP8x2) plan, built from checkpoint headers alone: no GPU and
 //! no tensor data. Checks which entries double and which stay FP8, the marker
 //! entry, the jobs, and the refusal of an MXFP8 checkpoint. Each test skips when
-//! its checkpoint is not on this machine.
+//! its checkpoint is not on this machine; `DGX_TEST_FP4LOCAL` names the decoded
+//! FP4-Local snapshot directory.
 
 use std::path::Path;
 
@@ -12,9 +13,20 @@ use dgx_loader::{
 };
 use dgx_model::{CheckpointIndex, ModelConfig};
 
-/// FP4-Local with its CSF scales decoded (the release checkpoint; dense GDN,
-/// attention and shared-expert weights in MXFP8).
-const FP4_LOCAL: &str = "/var/tmp/qwen38fn-fp4local-decoded-hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local-csfdecoded/snapshots/b9ce18a6887e18c089fdea8509a33e63429a3300";
+/// The variable naming the FP4-Local snapshot directory with its CSF scales decoded (the release checkpoint, as
+/// `tools/prepare-weights.sh` writes it; dense GDN, attention and shared-expert weights in MXFP8).
+const FP4_LOCAL_VAR: &str = "DGX_TEST_FP4LOCAL";
+
+/// The decoded FP4-Local snapshot directory, or None (with a skip message) when the variable is unset.
+fn fp4_local_dir() -> Option<std::path::PathBuf> {
+    match std::env::var_os(FP4_LOCAL_VAR).filter(|v| !v.is_empty()) {
+        Some(d) => Some(std::path::PathBuf::from(d)),
+        None => {
+            eprintln!("skipped: set {FP4_LOCAL_VAR} to the decoded FP4-Local snapshot directory");
+            None
+        }
+    }
+}
 
 fn open(dir: &Path) -> Option<(CheckpointIndex, ModelConfig)> {
     if !dir.join("config.json").exists() {
@@ -109,7 +121,8 @@ fn x2_doubles_the_target_dense_entries_only() {
 
 #[test]
 fn x2_refuses_an_mxfp8_checkpoint() {
-    let Some((index, cfg)) = open(Path::new(FP4_LOCAL)) else { return };
+    let Some(dir) = fp4_local_dir() else { return };
+    let Some((index, cfg)) = open(&dir) else { return };
     let tc = &cfg.text_config;
     // Layer 0 is a GDN layer: its hyper-connections are BF16, its in_proj_qkv MXFP8.
     let opts = plan::Options { layers: vec![0], experts: 0..1, embed: false, lm_head: false, final_mixer: false, mtp: false };

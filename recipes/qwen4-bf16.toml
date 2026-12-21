@@ -1,0 +1,16 @@
+# Built-in recipe (experimental): qwen4 with the checkpoint's BF16 weights outside the routed experts kept in BF16
+# instead of FP8. It needs its own prepared weights (a BF16 pack, about 25.8 GB) and more memory. FP8 is the default
+# and the tested configuration; this recipe may change or be removed in a later release.
+
+[recipe]
+name = "qwen4-bf16"
+extends = "qwen4"
+description = "Qwen4-35B-A3B, NVIDIA NVFP4 checkpoint, BF16 dense weights (experimental)"
+experimental = true
+
+[prepare]
+dense = "bf16"
+out = "/data/dgxer-weights-qwen4-bf16"
+
+[serve]
+qwen4_dense_precision = "bf16"

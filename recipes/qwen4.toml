@@ -1,0 +1,35 @@
+# Built-in recipe: Qwen4-35B-A3B from NVIDIA's NVFP4 checkpoint with FP8 dense weights, the README Qwen4
+# configuration and the default recipe. Extend it with `extends = "qwen4"` in a file under
+# ~/.config/dgxer/recipes/ and set only the keys you change.
+
+[recipe]
+name = "qwen4"
+description = "Qwen4-35B-A3B, NVIDIA NVFP4 checkpoint, FP8 dense weights"
+
+[model]
+family = "qwen4"
+repo = "nvidia/Qwen4-35B-NVFP4"
+revision = "8e5a3e908c39c939720386f56dccabdcc4da79d1"
+
+[build]
+kernels_gencode = "sm_121a"
+
+[prepare]
+checkpoint = "qwen4"
+dense = "fp8"
+out = "/data/dgxer-weights-qwen4"
+
+[serve]
+host = "127.0.0.1"
+port = 8100
+model = "qwen4-35b-nvidia"
+max_model_len = 262144
+lanes = 8
+snapshots = 16
+kv_tokens = 1000000
+qwen4_dense_precision = "fp8"
+api_key_file = "~/.config/dgxer/api-key"
+
+[requires]
+gpu_arch = "sm_121a"
+mem_available_gib = 100

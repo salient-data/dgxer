@@ -302,6 +302,53 @@ fn retired(name: &str, how: &str) -> Option<anyhow::Error> {
     RETIRED.iter().find(|(r, _)| *r == name).map(|(_, why)| anyhow!("{how}: the setting {name} was {why}"))
 }
 
+/// The flag that prints [`settings_json`] and exits. It must be the only argument: dgx-serve-cuda checks for it
+/// before it reads the environment or a config file, so the output describes the table, never a resolved value.
+pub const SETTINGS_JSON_FLAG: &str = "--settings-json";
+
+/// The version of [`settings_json`]'s layout. A reader refuses a version it does not know.
+pub const SETTINGS_JSON_VERSION: u32 = 1;
+
+/// The settings table as JSON, for tools that write config files (the `dgxer` recipe resolver): this build's
+/// model family, every setting's name, type, bounds, default, variable, flags and documentation, and the retired
+/// names. Read only: it touches no GPU state and no environment.
+pub fn settings_json() -> String {
+    use serde_json::{Value as J, json};
+    let rows: Vec<J> = SETTINGS
+        .iter()
+        .map(|s| {
+            let kind = match s.kind {
+                Kind::Bool => json!({ "type": "bool" }),
+                Kind::Presence => json!({ "type": "presence" }),
+                Kind::Int { min, max } => json!({ "type": "int", "min": min, "max": max }),
+                Kind::Float { min, max } => json!({ "type": "float", "min": min, "max": max }),
+                Kind::Str => json!({ "type": "str", "checked": s.check.is_some() }),
+                Kind::Enum(words) => json!({ "type": "enum", "values": words }),
+            };
+            let aliases: Vec<J> = s.aliases.iter().map(|a| json!({ "flag": a.flag, "value": a.value })).collect();
+            json!({
+                "name": s.name,
+                "kind": kind,
+                "default": s.default,
+                "lands": match s.lands { Lands::Env => "env", Lands::Binary => "binary" },
+                "env": env_name(s.name),
+                "flag": flag_name(s.name),
+                "aliases": aliases,
+                "secret": s.secret,
+                "doc": s.doc,
+            })
+        })
+        .collect();
+    let retired: Vec<&str> = RETIRED.iter().map(|(n, _)| *n).collect();
+    let out = json!({
+        "version": SETTINGS_JSON_VERSION,
+        "family": if dgx_shapes::IS_QWEN4 { "qwen4" } else { "qwen38" },
+        "settings": rows,
+        "retired": retired,
+    });
+    serde_json::to_string_pretty(&out).expect("the settings table serializes") + "\n"
+}
+
 /// The row of setting `name`.
 pub fn find(name: &str) -> Option<usize> {
     SETTINGS.iter().position(|s| s.name == name)
@@ -448,6 +495,9 @@ pub fn resolve(args: &[String], env: &dyn Fn(&str) -> Option<String>, read_file:
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (a, None),
         };
+        if flag == SETTINGS_JSON_FLAG {
+            bail!("{SETTINGS_JSON_FLAG} takes no other argument");
+        }
         if flag == "--print-config" && inline.is_none() {
             print = true;
             continue;
@@ -1604,5 +1654,30 @@ mod tests {
         assert_eq!(check(1, 32), Ok(()));
         assert_eq!(check(64, 64), Ok(()));
         assert!(check(65, 64).is_err());
+    }
+
+    #[test]
+    fn settings_json_lists_every_row_in_order() {
+        let v: serde_json::Value = serde_json::from_str(&settings_json()).unwrap();
+        assert_eq!(v["version"], SETTINGS_JSON_VERSION);
+        assert_eq!(v["family"], if dgx_shapes::IS_QWEN4 { "qwen4" } else { "qwen38" });
+        let rows = v["settings"].as_array().unwrap();
+        assert_eq!(rows.len(), SETTINGS.len());
+        for (row, s) in rows.iter().zip(SETTINGS) {
+            assert_eq!(row["name"], s.name);
+            assert_eq!(row["default"], s.default);
+            assert_eq!(row["env"], env_name(s.name));
+            assert_eq!(row["flag"], flag_name(s.name));
+            assert_eq!(row["secret"], s.secret);
+        }
+        let lanes = rows.iter().find(|r| r["name"] == "lanes").unwrap();
+        assert_eq!(lanes["kind"], serde_json::json!({ "type": "int", "min": 1, "max": 64 }));
+        assert_eq!(v["retired"].as_array().unwrap().len(), RETIRED.len());
+    }
+
+    #[test]
+    fn settings_json_flag_is_refused_beside_other_arguments() {
+        let e = run(&["--settings-json", "--lanes", "4"], &[], None).unwrap_err().to_string();
+        assert!(e.contains("--settings-json takes no other argument"), "{e}");
     }
 }

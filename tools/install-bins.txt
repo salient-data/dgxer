@@ -1,0 +1,6 @@
+# The binaries install.sh builds for each model, one per line: kind (bin or example), cargo package, cargo target,
+# installed name. install.sh links each as <name>-<model> and, for the default model, as <name>.
+bin dgx-server dgx-serve dgx-serve
+bin dgx-serving dgx-serve-cuda dgx-serve-cuda
+example dgx-loader weights dgx-weights
+bin dgx-cli dgxer dgxer

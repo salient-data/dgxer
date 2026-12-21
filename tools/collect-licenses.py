@@ -6,7 +6,7 @@ dgx-serve-cuda in the release image, dgx-weights in the prep image) into one dir
   tools/collect-licenses.py OUT_DIR
 
 The dependency set is the closure, through Cargo.lock, of the [dependencies] and [build-dependencies] of the
-workspace crates dgx-server, dgx-serving and dgx-loader (dev-dependencies excluded). Cargo.lock does not record
+workspace crates dgx-server, dgx-serving, dgx-loader and dgx-cli (dev-dependencies excluded). Cargo.lock does not record
 which target or feature pulled a crate in, so the set can only be larger than what is linked, never smaller;
 Windows-, WASI-, WASM-, Redox- and UEFI-only crates are left out. Each crate's LICENSE*, LICENCE*, COPYING*, NOTICE*,
 AUTHORS* and COPYRIGHT* files are copied from the Cargo registry source ($CARGO_HOME/registry/src), plus the
@@ -18,7 +18,7 @@ registry has no license file, unless it is listed in NO_FILE_OK with the reason.
 import glob, os, re, shutil, sys, tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ROOTS = ["dgx-server", "dgx-serving", "dgx-loader"]
+ROOTS = ["dgx-server", "dgx-serving", "dgx-loader", "dgx-cli"]
 TARGET_ONLY = re.compile(r"^(windows|winapi|wasi|wasm|js-sys|web-sys|hermit|redox|r-efi)")
 LICENSE_FILE = re.compile(r"(?i)^(licen[sc]e|copying|notice|authors|copyright)")
 BUNDLED = {"onig_sys": ["oniguruma/COPYING", "oniguruma/AUTHORS"]}
