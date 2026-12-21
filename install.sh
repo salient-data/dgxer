@@ -283,7 +283,7 @@ build_model() {
 		example) flag=--example out=$target/release/examples/$tgt ;;
 		*) die "tools/install-bins.txt: unknown kind '$kind'" ;;
 		esac
-		run env -C "$VDIR/src" DGX_MODEL="$m" CARGO_TARGET_DIR="$target" cargo build --release --locked -p "$pkg" "$flag" "$tgt" ||
+		run env -C "$VDIR/src" DGX_MODEL="$m" DGXER_VERSION="$VERSION" CARGO_TARGET_DIR="$target" cargo build --release --locked -p "$pkg" "$flag" "$tgt" ||
 			die "the $m build of $tgt failed; the installed version is unchanged"
 		run cp "$out" "$stage/bin/$name" || die "could not copy $out; the installed version is unchanged"
 		if [ "$DRY_RUN" != 1 ] && [ ! -x "$stage/bin/$name" ]; then

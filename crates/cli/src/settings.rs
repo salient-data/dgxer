@@ -135,22 +135,74 @@ fn kind_word(k: &Kind) -> &'static str {
     }
 }
 
-/// Where to find the serve binary of `family`, in order: `explicit` (the `--serve-bin` option), then the
-/// variable `DGXER_SERVE_BIN_<FAMILY>`, then the installer's `versions/<tag>/<family>/bin/dgx-serve-cuda` next to the
-/// running `dgxer`'s own model directory, then `dgx-serve-cuda-<family>` beside the running `dgxer` and on `PATH`.
+/// A per-model binary that dgxer runs: the serve binary or the packer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// dgx-serve-cuda.
+    Serve,
+    /// dgx-weights (the cargo example `weights`), which `dgxer prepare` runs to pack the weights.
+    Weights,
+}
+
+impl Tool {
+    /// The installed name (install.sh links it as `<name>-<family>`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Serve => "dgx-serve-cuda",
+            Tool::Weights => "dgx-weights",
+        }
+    }
+    fn option(self) -> &'static str {
+        match self {
+            Tool::Serve => "--serve-bin",
+            Tool::Weights => "--weights-bin",
+        }
+    }
+    fn var(self, family: &str) -> String {
+        let f = family.to_ascii_uppercase();
+        match self {
+            Tool::Serve => format!("DGXER_SERVE_BIN_{f}"),
+            Tool::Weights => format!("DGXER_WEIGHTS_BIN_{f}"),
+        }
+    }
+    /// Where a native build leaves it under a target directory.
+    pub fn built(self, target: &Path) -> PathBuf {
+        match self {
+            Tool::Serve => target.join("release/dgx-serve-cuda"),
+            Tool::Weights => target.join("release/examples/weights"),
+        }
+    }
+}
+
+/// Where to find the serve binary of `family`: [`find_tool`] for [`Tool::Serve`], without a source tree.
 pub fn find_serve_bin(family: &str, explicit: Option<&Path>) -> Result<PathBuf> {
+    find_tool(Tool::Serve, family, explicit, None)
+}
+
+/// Where to find `tool` for `family`, in order: `explicit` (the `--serve-bin` or `--weights-bin` option), then the
+/// variable `DGXER_SERVE_BIN_<FAMILY>` or `DGXER_WEIGHTS_BIN_<FAMILY>`, then a native build in `build_target`
+/// (`dgxer build`'s `<repo>/target-<family>`, when the command has a source tree), then the installer's
+/// `versions/<tag>/<family>/bin/<name>` next to the running `dgxer`'s own model directory, then `<name>-<family>`
+/// beside the running `dgxer` and on `PATH`.
+pub fn find_tool(tool: Tool, family: &str, explicit: Option<&Path>, build_target: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    let var = format!("DGXER_SERVE_BIN_{}", family.to_ascii_uppercase());
+    let var = tool.var(family);
     if let Some(p) = std::env::var_os(&var).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    let name = format!("dgx-serve-cuda-{family}");
+    if let Some(t) = build_target {
+        let b = tool.built(t);
+        if b.is_file() {
+            return Ok(b);
+        }
+    }
+    let name = format!("{}-{family}", tool.name());
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         // The installer's layout: versions/<tag>/<family>/bin/ holds each family's binaries without a suffix.
-        let installed = d.join("../..").join(family).join("bin/dgx-serve-cuda");
+        let installed = d.join("../..").join(family).join("bin").join(tool.name());
         if installed.is_file() {
             return Ok(installed);
         }
@@ -165,7 +217,11 @@ pub fn find_serve_bin(family: &str, explicit: Option<&Path>) -> Result<PathBuf> 
             return Ok(p);
         }
     }
-    bail!("no serve binary for {family}: pass --serve-bin, set {var}, or put {name} beside dgxer or on PATH")
+    let what = match tool {
+        Tool::Serve => "serve binary",
+        Tool::Weights => "dgx-weights binary",
+    };
+    bail!("no {what} for {family}: run dgxer build --backend native, pass {}, set {var}, or put {name} beside dgxer or on PATH", tool.option())
 }
 
 /// Loads the schema of `family`'s serve binary and checks that the binary was built for that family.

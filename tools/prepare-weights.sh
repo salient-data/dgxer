@@ -36,6 +36,11 @@
 #
 # Every step runs inside the dgxer prep image (docker/prep.Dockerfile: python3, NumPy, the decode and repack scripts
 # and the dgx-weights binary), so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit.
+# With --native the same steps run on the host instead (what `dgxer prepare --backend native` uses): the scripts
+# under tools/ with the host's python3 (NumPy too for fp4local's ple step), and the pack with a dgx-weights binary
+# built for the checkpoint's model (--weights-bin; install.sh installs it as dgx-weights-<model>). The checks, the
+# step markers and weights.env are the same; a pack marker names the dgx-weights binary's sha256 where the container
+# path names the image.
 #
 #   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4|qwen4] [--hub SNAPSHOT_DIR] [--image IMAGE] [options]
 #
@@ -46,7 +51,9 @@
 #                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
 #                      .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...
 #                      or .../models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e90...)
-#   --image IMAGE      the prep image (default $PREP_IMAGE; required one way or the other)
+#   --image IMAGE      the prep image (default $PREP_IMAGE; required one way or the other, unless --native)
+#   --native           run every step on the host, without Docker (see above)
+#   --weights-bin PATH --native only: the dgx-weights binary for the checkpoint's model (default: dgx-weights on PATH)
 #   --skip-hub-verify  do not hash the Hub snapshot (95 GiB read; 124 GiB for nvfp4, 44 GiB for qwen4); sizes are
 #                      still checked
 #   --redo STEP        run STEP again even if it is marked done (fp4local: hub-verify, decode, ple, pack; nvfp4:
@@ -91,7 +98,7 @@ SECCOMP="$ROOT/docker/seccomp-io-uring.json"
 SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the server container (tools/serve-engine.sh's NAME)
 STEPS=(hub-verify decode ple pack)
 
-OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local DENSE=fp8
+OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local DENSE=fp8 NATIVE=0 WEIGHTS_BIN=""
 COLD_ARGS=()   # extra dgx-weights cold arguments (--dense bf16: --dense-bf16-native)
 MIN_MEM_GIB="${MIN_MEM_GIB:-90}"   # the pack step's MemAvailable floor
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -106,6 +113,8 @@ while (( $# )); do
     --redo) REDO="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
+    --native) NATIVE=1; shift ;;
+    --weights-bin) WEIGHTS_BIN="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     -h|--help) usage 0 ;;
     *) echo "prepare-weights: unknown argument $1" >&2; usage 64 >&2 ;;
   esac
@@ -144,7 +153,8 @@ case "$DENSE" in
   *) echo "prepare-weights: --dense takes fp8 or bf16, not '$DENSE'" >&2; exit 64 ;;
 esac
 [[ -n "$OUT" ]] || { echo "prepare-weights: --out DIR is required" >&2; exit 64; }
-[[ -n "$IMAGE" ]] || { echo "prepare-weights: --image IMAGE (or PREP_IMAGE) is required" >&2; exit 64; }
+(( NATIVE )) || [[ -n "$IMAGE" ]] || { echo "prepare-weights: --image IMAGE (or PREP_IMAGE) is required (or --native)" >&2; exit 64; }
+(( NATIVE )) || [[ -z "$WEIGHTS_BIN" ]] || { echo "prepare-weights: --weights-bin is for --native only" >&2; exit 64; }
 [[ -z "$REDO" || " ${STEPS[*]} " == *" $REDO "* ]] || { echo "prepare-weights: --redo takes one of: ${STEPS[*]}" >&2; exit 64; }
 [[ -f "$MANIFEST" ]] || { echo "prepare-weights: no manifest at $MANIFEST" >&2; exit 3; }
 HUB="${HUB:-${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}/models--${REPO//\//--}/snapshots/$REV}"
@@ -162,11 +172,19 @@ DEC_REPO="$OUT/$DEC_REPO_NAME"; DEC="$DEC_REPO/snapshots/$REV"; PK="$OUT/packed"
 # as the snapshot itself.
 if [[ "$(basename "$(dirname "$HUB")")" == snapshots ]]; then HUB_MOUNT=(-v "$(dirname "$(dirname "$HUB")"):/hub:ro")
 else HUB_MOUNT=(-v "$HUB:/hub/snapshots/$REV:ro"); fi
-C_DEC="/out/$DEC_REPO_NAME/snapshots/$REV"
+# The paths a step sees: the container's mount points, or (--native) the host's own paths.
+if (( NATIVE )); then P_HUB="$HUB" P_OUT="$OUT" P_TOOLS="$ROOT/tools"
+else P_HUB="/hub/snapshots/$REV" P_OUT=/out P_TOOLS=/opt/dgxer/tools; fi
+C_DEC="$P_OUT/$DEC_REPO_NAME/snapshots/$REV"
 # What the pack reads: the decoded snapshot (fp4local), or the Hub snapshot itself (nvfp4).
-C_CKPT="$C_DEC"; [[ "$CHECKPOINT" != fp4local ]] && C_CKPT="/hub/snapshots/$REV"
+C_CKPT="$C_DEC"; [[ "$CHECKPOINT" != fp4local ]] && C_CKPT="$P_HUB"
 # One step at a time (the lock below), so one container name: `docker rm -f dgxer-prep` stops a step.
 RUN=(docker run --rm --name dgxer-prep --user "$(id -u):$(id -g)" -e HOME=/tmp "${HUB_MOUNT[@]}" -v "$OUT:/out")
+# step_py SCRIPT ARGS: a prep script, in the prep image or (--native) with the host's python3. No GPU either way.
+step_py() {
+  if (( NATIVE )); then run env CUDA_VISIBLE_DEVICES= python3 "$P_TOOLS/$1" "${@:2}"
+  else run "${RUN[@]}" --entrypoint python3 "$IMAGE" "$P_TOOLS/$1" "${@:2}"; fi
+}
 
 # --- manifest helpers --------------------------------------------------------------------------------------------
 mf() { awk -F'\t' -v k="$1" '!/^#/ && $1 == k' "$MANIFEST"; }              # rows of one kind
@@ -214,15 +232,35 @@ is_done() {
 }
 
 # --- preflight ---------------------------------------------------------------------------------------------------
-command -v docker >/dev/null || { echo "prepare-weights: docker is not installed" >&2; exit 3; }
-IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" || {
-  (( DRY )) || { echo "prepare-weights: image $IMAGE is not present (build it: PREP=1 tools/build-engine-image.sh)" >&2; exit 3; }
-  IMAGE_ID="(not present)"; }
+if (( NATIVE )); then
+  # IMAGE_ID names what made a pack (the pack marker's "image" line): here the dgx-weights binary, by sha256.
+  command -v python3 >/dev/null || { echo "prepare-weights: --native runs the prep scripts with the host's python3, which is not installed" >&2; exit 3; }
+  if [[ "$CHECKPOINT" == fp4local ]] && ! python3 -c 'import numpy' 2>/dev/null; then
+    echo "prepare-weights: --native --checkpoint fp4local needs NumPy for the ple step (python3-numpy)" >&2; exit 3; fi
+  [[ -n "$WEIGHTS_BIN" ]] || WEIGHTS_BIN="$(command -v dgx-weights || true)"
+  if [[ -n "$WEIGHTS_BIN" && -x "$WEIGHTS_BIN" && -f "$WEIGHTS_BIN" ]]; then
+    WEIGHTS_BIN="$(realpath "$WEIGHTS_BIN")"; IMAGE_ID="native dgx-weights sha256:$(sha256sum "$WEIGHTS_BIN" | cut -c1-64)"
+  else
+    (( DRY )) || { echo "prepare-weights: --native needs a dgx-weights binary built for $CHECKPOINT's model: --weights-bin PATH (${WEIGHTS_BIN:-none on PATH})" >&2; exit 3; }
+    WEIGHTS_BIN="${WEIGHTS_BIN:-dgx-weights}"; IMAGE_ID="(dgx-weights not found)"
+  fi
+else
+  command -v docker >/dev/null || { echo "prepare-weights: docker is not installed (or use --native)" >&2; exit 3; }
+  IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" || {
+    (( DRY )) || { echo "prepare-weights: image $IMAGE is not present (build it: PREP=1 tools/build-engine-image.sh)" >&2; exit 3; }
+    IMAGE_ID="(not present)"; }
+fi
 (( DRY )) || { mkdir -p "$ST" "$PK"; exec 9>"$ST/lock"; flock -n 9 || { echo "prepare-weights: another run holds $ST/lock" >&2; exit 2; }; }
 log "prepare-weights: checkpoint $CHECKPOINT: $REPO @ $REV"
-log "hub snapshot $HUB; out $OUT; image $IMAGE ($IMAGE_ID)"
-# The image's apt packages are not pinned (docker/prep.Dockerfile), so log the two that the outputs depend on.
-(( DRY )) || log "image packages: $("${RUN[@]}" --network none "$IMAGE" grep -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
+if (( NATIVE )); then
+  log "hub snapshot $HUB; out $OUT; native: dgx-weights $WEIGHTS_BIN ($IMAGE_ID)"
+  # The host's python3 and NumPy are not pinned either: log their versions.
+  (( DRY )) || log "host packages: $(python3 -c 'import sys; print("python3", sys.version.split()[0])' 2>&1)$([[ "$CHECKPOINT" == fp4local ]] && python3 -c 'import numpy; print("; numpy", numpy.__version__)' 2>&1 | tr -d '\n')"
+else
+  log "hub snapshot $HUB; out $OUT; image $IMAGE ($IMAGE_ID)"
+  # The image's apt packages are not pinned (docker/prep.Dockerfile), so log the two that the outputs depend on.
+  (( DRY )) || log "image packages: $("${RUN[@]}" --network none "$IMAGE" grep -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
+fi
 # One checkpoint per --out directory. An nvfp4 or qwen4 preparation leaves its name in prepare/checkpoint; an
 # fp4local one leaves its decode and ple markers or its decoded snapshot.
 PREV_CKPT="$(cat "$ST/checkpoint" 2>/dev/null || true)"
@@ -269,8 +307,7 @@ if (( SKIP_HUB_VERIFY )); then log "step hub-verify: skipped (--skip-hub-verify)
 elif is_done hub-verify; then log "step hub-verify: done earlier, skipped"
 else
   begin hub-verify
-  if run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/csf_decode.py --verify "/hub/snapshots/$REV" \
-       /out/prepare/expected-hub.sha256 --jobs "$JOBS"; then
+  if step_py csf_decode.py --verify "$P_HUB" "$P_OUT/prepare/expected-hub.sha256" --jobs "$JOBS"; then
     finish hub-verify done; mark hub-verify
   else finish hub-verify failed; log "the Hub snapshot does not match the pinned sha256 (see above); download it again"; exit 5; fi
 fi
@@ -281,10 +318,9 @@ elif is_done decode; then log "step decode: done earlier, skipped"
 else
   begin decode
   (( DRY )) || mkdir -p "$DEC"
-  if run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/csf_decode.py "/hub/snapshots/$REV" "$C_DEC" \
-       --expect /out/prepare/expected-decoded-shards.sha256 --sums-out "/out/$DEC_REPO_NAME/SHA256SUMS.decoded" &&
-     run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/csf_decode.py --verify "$C_DEC" \
-       /out/prepare/expected-decoded-other.sha256 --jobs "$JOBS" &&
+  if step_py csf_decode.py "$P_HUB" "$C_DEC" \
+       --expect "$P_OUT/prepare/expected-decoded-shards.sha256" --sums-out "$P_OUT/$DEC_REPO_NAME/SHA256SUMS.decoded" &&
+     step_py csf_decode.py --verify "$C_DEC" "$P_OUT/prepare/expected-decoded-other.sha256" --jobs "$JOBS" &&
      { (( DRY )) || outputs_ok decode; }; then
     finish decode done; mark decode
   else finish decode failed; exit 5; fi
@@ -304,7 +340,7 @@ if [[ "$CHECKPOINT" != fp4local ]]; then log "step ple: not needed for $CHECKPOI
 elif is_done ple; then log "step ple: done earlier, skipped"
 else
   begin ple
-  if run "${RUN[@]}" --entrypoint python3 "$IMAGE" /opt/dgxer/tools/ple_repack_nvfp4.py "$C_DEC" "/out/packed/$ROWS" &&
+  if step_py ple_repack_nvfp4.py "$C_DEC" "$P_OUT/packed/$ROWS" &&
      { (( DRY )) || outputs_ok ple || { log "$ROWS is $(fsize "$PK/$ROWS") bytes, want $(msize packed "$ROWS")"; false; }; } &&
      record_sha "$ROWS"; then
     finish ple done; mark ple "sha256 $(awk -v f="$ROWS" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
@@ -320,8 +356,9 @@ elif is_done tokenizer; then log "step tokenizer: done earlier, skipped"
 else
   begin tokenizer
   (( DRY )) || mkdir -p "$TK"
-  if run "${RUN[@]}" --runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --entrypoint python3 "$IMAGE" \
-       -I -B /opt/dgxer/tools/qwen4_tokenizer.py "/hub/snapshots/$REV" /out/tokenizer; then
+  if if (( NATIVE )); then run env CUDA_VISIBLE_DEVICES= python3 -I -B "$P_TOOLS/qwen4_tokenizer.py" "$P_HUB" "$P_OUT/tokenizer"
+     else run "${RUN[@]}" --runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --entrypoint python3 "$IMAGE" \
+       -I -B "$P_TOOLS/qwen4_tokenizer.py" "$P_HUB" "$P_OUT/tokenizer"; fi; then
     ok=1
     if (( ! DRY )); then
       while IFS=$'\t' read -r _ p s h; do
@@ -341,10 +378,17 @@ else
   if (( ! DRY )); then
     mem=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
     (( mem >= MIN_MEM_GIB )) || { log "step pack: MemAvailable is $mem GiB; the pack needs $MIN_MEM_GIB (stop other GPU or memory-heavy work)"; exit 2; }
-    # One GPU job at a time: the pack and the server do not fit in memory together.
-    if docker ps --format '{{.Names}}' | grep -qx "$SERVER_NAME"; then
+    # One GPU job at a time: the pack and the server do not fit in memory together. A native server is a process
+    # whose executable is a dgx-serve-cuda binary (installed as dgx-serve-cuda-<model>).
+    if command -v docker >/dev/null && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$SERVER_NAME"; then
       log "step pack: container $SERVER_NAME is running; stop it first (docker rm -f $SERVER_NAME)"; exit 2
     fi
+    for e in /proc/[0-9]*/exe; do
+      x="$(readlink "$e" 2>/dev/null)" || continue
+      case "${x##*/}" in dgx-serve-cuda|dgx-serve-cuda-*)
+        p="${e#/proc/}"; log "step pack: a dgxer server runs natively (pid ${p%/exe}, $x); stop it first (dgxer stop)"; exit 2 ;;
+      esac
+    done
     if command -v nvidia-smi >/dev/null; then
       gpu_users="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true)"
       if [[ -n "$gpu_users" ]]; then
@@ -357,8 +401,9 @@ else
   fi
   begin pack
   (( DRY )) || rm -f "$PK/$DGXW.partial"
-  if run "${RUN[@]}" --gpus all --ulimit memlock=-1:-1 --security-opt "seccomp=$SECCOMP" -e "DGX_CHECKPOINT=$C_CKPT" \
-       --entrypoint /usr/local/bin/dgx-weights "$IMAGE" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "/out/packed/$DGXW.partial"; then
+  if if (( NATIVE )); then run env "DGX_CHECKPOINT=$C_CKPT" "$WEIGHTS_BIN" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "$P_OUT/packed/$DGXW.partial"
+     else run "${RUN[@]}" --gpus all --ulimit memlock=-1:-1 --security-opt "seccomp=$SECCOMP" -e "DGX_CHECKPOINT=$C_CKPT" \
+       --entrypoint /usr/local/bin/dgx-weights "$IMAGE" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "$P_OUT/packed/$DGXW.partial"; fi; then
     ok=1
     if (( ! DRY )); then
       [[ "$(head -c 8 "$PK/$DGXW.partial")" == DGXW0001 ]] || { log "$DGXW.partial: bad magic"; ok=0; }

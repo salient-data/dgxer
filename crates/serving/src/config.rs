@@ -126,6 +126,24 @@ const BIG: i64 = i64::MAX;
 const B: Lands = Lands::Binary;
 const E: Lands = Lands::Env;
 
+/// `max_model_len`: at most the build's MAX_CTX (kernels/shapes.def). The attention kernels size their block ids,
+/// masks and score rows for MAX_CTX positions, so a longer context would index past them.
+fn check_max_model_len(v: &str) -> Result<(), String> {
+    max_model_len_fits(v.trim().parse().map_err(|_| format!("{v:?} is not an integer"))?, dgx_shapes::MAX_CTX)
+}
+
+/// [`check_max_model_len`] against a given limit. Values below 1 pass here; the row's range refuses them.
+fn max_model_len_fits(v: i64, max_ctx: usize) -> Result<(), String> {
+    if v <= max_ctx as i64 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{v} is above this build's limit of {max_ctx} tokens (MAX_CTX in kernels/shapes.def, fixed when the kernels are built); \
+             set max_model_len to {max_ctx} or less"
+        ))
+    }
+}
+
 /// `DGX_LANE_CAP`: off, on, or lo,hi,thr (crates/spec/src/driver.rs RoundDriver::new).
 fn check_lane_cap(v: &str) -> Result<(), String> {
     let p: Vec<&str> = v.split(',').collect();
@@ -180,7 +198,7 @@ pub static SETTINGS: &[Setting] = &[
     row("tokenizer", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Tokenizer file (Hugging Face tokenizer.json format). Unset: tokenizer.json in the checkpoint directory."),
     row("qwen4_default_effort", Kind::Enum(&["off", "low", "high", "xhigh"]), "high", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body)", "Qwen4 only: the reasoning effort when a request sets neither reasoning_effort nor enable_thinking. Operator decision 12-15: high."),
     row("qwen4_dense_precision", Kind::Enum(&["fp8", "bf16"]), "fp8", B, "crates/serving/src/config.rs (check_qwen4_dense_precision); crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Qwen4 only: the precision of the BF16 weights outside the routed experts: the dense weights and the MTP experts. fp8: both packed to FP8 128x128 blocks, the operator-approved 8-bit compression (today's behaviour); bf16: both kept BF16 (the MTP head's dense weights stay FP8), served from a native BF16 dense pack (weights cold --dense-bf16-native); a pack of the other format is refused at startup. A Qwen3.8 build ignores it, as it ignores the other qwen4_ settings."),
-    row("max_model_len", int(1, BIG), "262144", B, "crates/serving/src/bin/dgx-serve-cuda.rs:106 (main)", "The server's max_model_len and the engine's context per lane; at most 262,144 (a kernel ceiling, fixed at build).").with_aliases(&[Alias { flag: "--max-ctx", value: None }]),
+    row("max_model_len", int(1, dgx_shapes::MAX_CTX as i64), "262144", B, "crates/serving/src/bin/dgx-serve-cuda.rs:106 (main)", "The server's max_model_len and the engine's context per lane; at most the build's MAX_CTX (262,144: a kernel ceiling, fixed at build); a larger value fails at start.").with_aliases(&[Alias { flag: "--max-ctx", value: None }]).checked(check_max_model_len),
     row("api_key", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:128 (main)", "API key every route but /health requires. Unset: no key. Prefer api_key_file.").redacted(),
     row("api_key_file", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:129 (main)", "File holding the API key (trimmed); wins over api_key."),
     row("max_body_bytes", int(1, BIG), "67108864", E, "crates/server/src/api.rs:99 (max_body_bytes_from_env)", "Request body limit for every route, in bytes (64 MiB).").existed(),
@@ -397,6 +415,10 @@ pub fn check_value(s: &Setting, text: &str) -> Result<String, String> {
         }
         Kind::Int { min, max } => {
             let v: i64 = t.parse().map_err(|_| format!("{}: {text:?} is not an integer", s.name))?;
+            // A row's own check first: its message says why a value is out of range (max_model_len and MAX_CTX).
+            if let Some(f) = s.check {
+                f(t).map_err(|e| format!("{}: {e}", s.name))?;
+            }
             if v < min || v > max {
                 return Err(format!("{}: {v} is outside {min} to {max}", s.name));
             }
@@ -1526,6 +1548,36 @@ mod tests {
         assert!(on(&["--config", "/c.toml"], &[], Some("first_round_ahead = true")));
         assert!(!on(&["--no-first-round-ahead"], &[("DGX_FIRST_ROUND_AHEAD", "1")], None));
         assert!(run(&[], &[("DGX_FIRST_ROUND_AHEAD", "yes")], None).is_err());
+    }
+
+    /// max_model_len: up to the build's MAX_CTX is accepted; one more is refused at start with a message that names
+    /// the limit and its source, from the flag, its alias, the environment and the config file; the range the
+    /// settings JSON reports ends at MAX_CTX.
+    #[test]
+    fn max_model_len_above_max_ctx_is_refused_at_start() {
+        let mx = dgx_shapes::MAX_CTX;
+        let n = |a: &[&str], env: &[(&str, &str)], file: Option<&str>| run(a, env, file).map(|r| r.parse::<usize>("max_model_len").unwrap());
+        assert_eq!(n(&["--max-model-len", &mx.to_string()], &[], None).unwrap(), mx);
+        assert_eq!(n(&["--max-ctx", "40960"], &[], None).unwrap(), 40960);
+        let over = (mx + 1).to_string();
+        let file = format!("max_model_len = {over}");
+        for e in [
+            n(&["--max-model-len", &over], &[], None).unwrap_err(),
+            n(&["--max-ctx", &over], &[], None).unwrap_err(),
+            n(&[], &[("DGX_MAX_MODEL_LEN", &over)], None).unwrap_err(),
+            n(&["--config", "/c.toml"], &[], Some(&file)).unwrap_err(),
+        ] {
+            let e = format!("{e:#}");
+            assert!(e.contains(&format!("max_model_len: {over} is above this build's limit of {mx} tokens")), "{e}");
+            assert!(e.contains("MAX_CTX in kernels/shapes.def"), "{e}");
+        }
+        // Zero and negatives keep the range's own message.
+        assert!(format!("{:#}", n(&["--max-model-len", "0"], &[], None).unwrap_err()).contains("is outside 1 to"));
+        // The check against other limits (a 512K build).
+        assert!(max_model_len_fits(524_288, 524_288).is_ok());
+        assert!(max_model_len_fits(524_289, 524_288).unwrap_err().contains("above this build's limit of 524288 tokens"));
+        let spec = SETTINGS.iter().find(|s| s.name == "max_model_len").unwrap();
+        assert!(matches!(spec.kind, Kind::Int { min: 1, max } if max == mx as i64));
     }
 
     /// health_clean_rounds: 100 by default; every spelling parses; zero, negative, fractional and

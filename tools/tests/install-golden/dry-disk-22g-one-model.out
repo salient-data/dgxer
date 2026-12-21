@@ -11,11 +11,11 @@ would run: mv <W>/home/.local/share/dgxer/versions/v1.3/src.tmp <W>/home/.local/
 would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.3/.stage-qwen4 <W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4
 would run: mkdir -p <W>/home/.local/share/dgxer/versions/v1.3/.stage-qwen4/bin
 note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below
-would run: env -C <W>/home/.local/share/dgxer/versions/v1.3/src DGX_MODEL=qwen4 CARGO_TARGET_DIR=<W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4 cargo build --release --locked -p dgx-server --bin dgx-serve
+would run: env -C <W>/home/.local/share/dgxer/versions/v1.3/src DGX_MODEL=qwen4 DGXER_VERSION=v1.3 CARGO_TARGET_DIR=<W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4 cargo build --release --locked -p dgx-server --bin dgx-serve
 would run: cp <W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4/release/dgx-serve <W>/home/.local/share/dgxer/versions/v1.3/.stage-qwen4/bin/dgx-serve
-would run: env -C <W>/home/.local/share/dgxer/versions/v1.3/src DGX_MODEL=qwen4 CARGO_TARGET_DIR=<W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
+would run: env -C <W>/home/.local/share/dgxer/versions/v1.3/src DGX_MODEL=qwen4 DGXER_VERSION=v1.3 CARGO_TARGET_DIR=<W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
 would run: cp <W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4/release/dgx-serve-cuda <W>/home/.local/share/dgxer/versions/v1.3/.stage-qwen4/bin/dgx-serve-cuda
-would run: env -C <W>/home/.local/share/dgxer/versions/v1.3/src DGX_MODEL=qwen4 CARGO_TARGET_DIR=<W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4 cargo build --release --locked -p dgx-loader --example weights
+would run: env -C <W>/home/.local/share/dgxer/versions/v1.3/src DGX_MODEL=qwen4 DGXER_VERSION=v1.3 CARGO_TARGET_DIR=<W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4 cargo build --release --locked -p dgx-loader --example weights
 would run: cp <W>/home/.local/share/dgxer/versions/v1.3/.target-qwen4/release/examples/weights <W>/home/.local/share/dgxer/versions/v1.3/.stage-qwen4/bin/dgx-weights
 would write: <W>/home/.local/share/dgxer/versions/v1.3/.stage-qwen4/COMPLETE (v1.3 8cadef71872322302236dd9384dade296c2fd7d6)
 would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.3/qwen4

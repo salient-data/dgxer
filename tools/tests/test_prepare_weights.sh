@@ -181,4 +181,42 @@ elif (( S_F_RC != 0 )) || grep -q -- '--qwen4-dense-precision' <<<"$S_F"; then
 elif (( S_Q_RC != 3 || S_X_RC != 3 )); then fail T7 "bf16 on Qwen3.8 exited $S_Q_RC, int8 exited $S_X_RC (want 3, 3)"
 else pass T7 "DENSE_PRECISION=bf16 passes --qwen4-dense-precision bf16 on Qwen4 only; empty means fp8"; fi
 
+# --- T8: --native dry run --------------------------------------------------------------------------------------------
+# A fake dgx-weights (never run: a dry run only hashes it). The native steps run on the host's paths: no docker, no
+# /hub or /out, the tokenizer script under tools/ with python3 -I -B, the pack with the given binary; weights.env and
+# the step order equal the container dry run's.
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TMP/bin/fake-weights"; chmod +x "$TMP/bin/fake-weights"
+if [[ ! -d "$Q4_SNAP" ]]; then skip T8 "no snapshot"
+else
+  N8="$(PATH="$TMP/bin:$PATH" bash "$PREP" --native --weights-bin "$TMP/bin/fake-weights" --checkpoint qwen4 \
+    --out "$TMP/out" --hub "$Q4_SNAP" --dry-run 2>&1)"; N8_RC=$?
+  steps="$(sed -n 's/^== step \([a-z-]*\):.*/\1/p' <<<"$N8" | grep -xE 'hub-verify|tokenizer|pack' | uniq | tr '\n' ' ')"
+  wsha="$(sha256sum "$TMP/bin/fake-weights" | cut -c1-64)"
+  if (( N8_RC != 0 )); then fail T8 "native dry run exited $N8_RC: $(tail -1 <<<"$N8")"
+  elif [[ "$steps" != "hub-verify tokenizer pack " ]]; then fail T8 "native steps shown: '${steps% }'"
+  elif grep -qE '(^| )docker |[ =](/hub/|/out/|/opt/dgxer/)' <<<"$N8"; then fail T8 "native dry run names docker or a container path"
+  elif ! grep -qF -- "python3 -I -B $ROOT/tools/qwen4_tokenizer.py $Q4_SNAP $TMP/out/tokenizer" <<<"$N8"; then
+    fail T8 "native tokenizer command missing"
+  elif ! grep -qF -- "DGX_CHECKPOINT=$Q4_SNAP $TMP/bin/fake-weights cold $TMP/out/packed/qwen4-35b-nvidia-8e5a3e90.dgxw.partial" <<<"$N8"; then
+    fail T8 "native pack command missing"
+  elif ! grep -qF "native dgx-weights sha256:$wsha" <<<"$N8"; then fail T8 "the log does not name the dgx-weights sha256"
+  elif [[ "$(grep '^weights.env: ' <<<"$N8")" != "$(grep '^weights.env: ' <<<"$DRY_OUT")" ]]; then
+    fail T8 "native weights.env differs from the container dry run's"
+  else pass T8 "--native runs the same steps on host paths, the pack with --weights-bin; weights.env unchanged"; fi
+fi
+
+# --- T9: --native refusals ------------------------------------------------------------------------------------------
+# A real (not dry) native run without a dgx-weights binary stops at the preflight (exit 3) before it writes anything
+# but the --out directory; --weights-bin without --native is a usage error (64).
+if [[ ! -d "$Q4_SNAP" ]]; then skip T9 "no snapshot"
+else
+  N9="$(PATH="$TMP/bin:/usr/bin:/bin" bash "$PREP" --native --checkpoint qwen4 --out "$TMP/out9" --hub "$Q4_SNAP" 2>&1)"; N9_RC=$?
+  U9="$(PATH="$TMP/bin:$PATH" bash "$PREP" --weights-bin "$TMP/bin/fake-weights" --checkpoint qwen4 --out "$TMP/out9u" \
+    --image dgxer-prep:test --dry-run 2>&1)"; U9_RC=$?
+  if (( N9_RC != 3 )) || ! grep -q 'needs a dgx-weights binary' <<<"$N9"; then fail T9 "no dgx-weights: rc $N9_RC: $(tail -1 <<<"$N9")"
+  elif [[ -e "$TMP/out9/prepare" ]]; then fail T9 "the refused run wrote $TMP/out9/prepare"
+  elif (( U9_RC != 64 )); then fail T9 "--weights-bin without --native exited $U9_RC, want 64"
+  else pass T9 "--native without dgx-weights stops at the preflight; --weights-bin needs --native"; fi
+fi
+
 exit "$FAILED"

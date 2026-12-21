@@ -53,6 +53,8 @@ fn main() {
     let kernel_dir = manifest_dir.join("../../kernels").canonicalize().unwrap();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cuda_home = PathBuf::from(env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".into()));
+    // The toolkit's cuobjdump, for tests that read the fatbin's resource usage (dgx_kernels::CUOBJDUMP).
+    println!("cargo:rustc-env=DGX_KERNELS_CUOBJDUMP={}", cuda_home.join("bin/cuobjdump").display());
     let gencode = env::var("DGX_KERNELS_GENCODE").unwrap_or_else(|_| DEFAULT_GENCODE.into());
     let defines = define_args(&env::var("DGX_KERNELS_DEFINES").unwrap_or_default());
     if !defines.is_empty() {

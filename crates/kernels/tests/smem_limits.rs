@@ -1,14 +1,12 @@
-//! Every kernel whose dynamic shared memory the engine raises above the 48 KB default, at the size the
-//! engine sets (a `dgx_kernels` constant), fits the device's per-block opt-in limit together with the kernel's own
-//! static shared memory, and `cuFuncSetAttribute` accepts it. Both KV formats are listed, whichever one the engine
-//! runs. Sizes the engine computes from its options (hc_pre, the decode ple_kv kernels) are not listed: an engine
-//! load covers them.
+//! Every kernel whose dynamic shared memory the engine raises above the 48 KB default
+//! (`dgx_kernels::raised_smem`), at the size the engine sets, fits the device's per-block opt-in limit together with
+//! the kernel's own static shared memory, and `cuFuncSetAttribute` accepts it. tests/smem_fit.rs makes the same check
+//! on the CPU from `cuobjdump`, which counts the per-block reserve checked here as `dgx_kernels::SMEM_RESERVED`.
 
 mod common;
 
 use common::*;
 use dgx_gpu::sys;
-use dgx_kernels::{names, prefill as pfk};
 
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
@@ -18,40 +16,8 @@ fn engine_shared_memory_attributes_fit() {
     let reserved = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK).unwrap();
     println!("device: opt-in shared memory per block {optin} B, reserved per block {reserved} B; dgx_kernels::SMEM_OPTIN {}", dgx_kernels::SMEM_OPTIN);
     assert_eq!(optin as u32, dgx_kernels::SMEM_OPTIN, "dgx_kernels::SMEM_OPTIN is not this device's opt-in limit");
-    let mut list = vec![
-        (names::GDN_STEP, dgx_kernels::GDN_STEP_SMEM),
-        (names::GDN_STEP_GS, dgx_kernels::GDN_STEP_SMEM),
-        (names::QSA_SELECT_SCORE_IX8, dgx_kernels::QSA_SELECT_SCORE_IX8_SMEM),
-        (names::QSA_SELECT_SCORE_IX16, dgx_kernels::QSA_SELECT_SCORE_IX16_SMEM),
-        (names::GDN_CHUNK_FWD, dgx_kernels::GDN_CHUNK_SMEM),
-        (names::QSA_PF_SCORE_IX8, dgx_kernels::QSA_PF_SCORE_SMEM),
-        (names::QSA_PF_SCORE_IX16, dgx_kernels::QSA_PF_SCORE_SMEM),
-        (names::QSA_PF_ATTEND_KV8, dgx_kernels::QSA_PF_ATTEND_KV8_SMEM),
-        (names::QSA_PF_ATTEND_KV16, dgx_kernels::QSA_PF_ATTEND_KV16_SMEM),
-        (names::QSA_PF_TOPK_SB, dgx_kernels::QSA_PF_TOPK_SB_SMEM),
-        (names::PF_GEMM_BF16, pfk::GEMM_SMEM_BYTES),
-        (names::PF_GEMM_SWIGLU, pfk::GEMM_SMEM_BYTES),
-        (names::PF_HC_DOWN, pfk::GEMM_SMEM_BYTES),
-        (names::PF_HC_UP, pfk::UP_SMEM_BYTES),
-        (names::PLE_PF_KV, dgx_kernels::PLE_PF_KV_SMEM),
-    ];
-    for (kv8, kv16, smem8, smem16) in [
-        (names::QSA_ATTEND_KV8, names::QSA_ATTEND_KV16, dgx_kernels::QSA_ATTEND_KV8_SMEM, dgx_kernels::QSA_ATTEND_KV16_SMEM),
-        (names::QSA_ATTEND_KV8_P2, names::QSA_ATTEND_KV16_P2, dgx_kernels::QSA_ATTEND_KV8_SMEM, dgx_kernels::QSA_ATTEND_KV16_SMEM),
-        (names::QSA_ATTEND_KV8_P4, names::QSA_ATTEND_KV16_P4, dgx_kernels::QSA_ATTEND_KV8_SMEM, dgx_kernels::QSA_ATTEND_KV16_SMEM),
-        (names::QSA_ATTEND_KV8_GS, names::QSA_ATTEND_KV16_GS, dgx_kernels::QSA_ATTEND_KV8_SMEM, dgx_kernels::QSA_ATTEND_KV16_SMEM),
-    ] {
-        list.push((kv8, smem8));
-        list.push((kv16, smem16));
-    }
-    if dgx_shapes::PLE_BF16 {
-        // Qwen4: no NVFP4 ple_pf_kv.
-    } else {
-        list.push((names::PLE_PF_KV_NVFP4, dgx_kernels::PLE_PF_KV_SMEM));
-    }
-    if dgx_shapes::IS_QWEN4 {
-        list.push((names::PLE_PF_KV_F8, dgx_kernels::PLE_PF_KV_SMEM));
-    }
+    assert_eq!(reserved as u32, dgx_kernels::SMEM_RESERVED, "dgx_kernels::SMEM_RESERVED is not this device's per-block reserve");
+    let list = dgx_kernels::raised_smem();
     let mut bad = Vec::new();
     for (name, dynamic) in &list {
         let f = module.function(name).unwrap();

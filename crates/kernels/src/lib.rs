@@ -69,9 +69,10 @@ pub const QSA_ATTEND_KV16_SMEM: u32 = qsa_attend_smem(2) as u32;
 const _: () = assert!(QSA_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 87452 } else { 90140 }, "qsa_attend (fp8) shared memory mirror");
 const _: () = assert!(QSA_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 97132 } else { 99820 }, "qsa_attend (bf16) shared memory mirror");
 /// GB10's per-block opt-in shared memory (CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN; `pf_gemm_*` sets
-/// exactly this much). A kernel's static shared memory counts against it too, which only the device can report:
-/// tests/smem_limits.rs reads both and is the authority (gs_live's static list put qsa_attend_kv16_gs over
-/// on Qwen3.8). These asserts catch a dynamic size that cannot fit at all.
+/// exactly this much). A kernel's static shared memory counts against it too. tests/smem_fit.rs adds it on the CPU
+/// from `cuobjdump -res-usage` for every kernel of [`raised_smem`]; tests/smem_limits.rs reads both from the device
+/// and is the authority (gs_live's static list put qsa_attend_kv16_gs over on Qwen3.8). These asserts catch a
+/// dynamic size that cannot fit at all.
 pub const SMEM_OPTIN: u32 = 101_376;
 const _: () = assert!(
     QSA_ATTEND_KV8_SMEM <= SMEM_OPTIN && QSA_ATTEND_KV16_SMEM <= SMEM_OPTIN && GDN_STEP_SMEM <= SMEM_OPTIN
@@ -80,6 +81,53 @@ const _: () = assert!(
         && QSA_SELECT_SCORE_IX8_SMEM <= SMEM_OPTIN && QSA_SELECT_SCORE_IX16_SMEM <= SMEM_OPTIN,
     "a dynamic shared memory size above the per-block opt-in limit"
 );
+/// Shared memory the device reserves per block (CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK on GB10).
+/// `cuobjdump -res-usage` counts it in a kernel's SHARED figure; the driver's static size
+/// (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) and [`SMEM_OPTIN`] leave it out.
+pub const SMEM_RESERVED: u32 = 1024;
+/// The `cuobjdump` of the toolkit that compiled [`FATBIN`].
+pub const CUOBJDUMP: &str = env!("DGX_KERNELS_CUOBJDUMP");
+
+/// Every kernel whose dynamic shared memory the engine raises above the 48 KB default, with the size the engine
+/// sets. Both KV formats are listed, whichever one the engine runs. Sizes the engine computes from its options
+/// (hc_pre, the decode ple_kv kernels) are not listed: an engine load covers them. tests/smem_fit.rs checks each
+/// against [`SMEM_OPTIN`] on the CPU, tests/smem_limits.rs on the device.
+pub fn raised_smem() -> Vec<(&'static std::ffi::CStr, u32)> {
+    use prefill as pfk;
+    let mut list = vec![
+        (names::GDN_STEP, GDN_STEP_SMEM),
+        (names::GDN_STEP_GS, GDN_STEP_SMEM),
+        (names::QSA_SELECT_SCORE_IX8, QSA_SELECT_SCORE_IX8_SMEM),
+        (names::QSA_SELECT_SCORE_IX16, QSA_SELECT_SCORE_IX16_SMEM),
+        (names::GDN_CHUNK_FWD, GDN_CHUNK_SMEM),
+        (names::QSA_PF_SCORE_IX8, QSA_PF_SCORE_SMEM),
+        (names::QSA_PF_SCORE_IX16, QSA_PF_SCORE_SMEM),
+        (names::QSA_PF_ATTEND_KV8, QSA_PF_ATTEND_KV8_SMEM),
+        (names::QSA_PF_ATTEND_KV16, QSA_PF_ATTEND_KV16_SMEM),
+        (names::QSA_PF_TOPK_SB, QSA_PF_TOPK_SB_SMEM),
+        (names::PF_GEMM_BF16, pfk::GEMM_SMEM_BYTES),
+        (names::PF_GEMM_SWIGLU, pfk::GEMM_SMEM_BYTES),
+        (names::PF_HC_DOWN, pfk::GEMM_SMEM_BYTES),
+        (names::PF_HC_UP, pfk::UP_SMEM_BYTES),
+        (names::PLE_PF_KV, PLE_PF_KV_SMEM),
+    ];
+    for (kv8, kv16) in [
+        (names::QSA_ATTEND_KV8, names::QSA_ATTEND_KV16),
+        (names::QSA_ATTEND_KV8_P2, names::QSA_ATTEND_KV16_P2),
+        (names::QSA_ATTEND_KV8_P4, names::QSA_ATTEND_KV16_P4),
+        (names::QSA_ATTEND_KV8_GS, names::QSA_ATTEND_KV16_GS),
+    ] {
+        list.push((kv8, QSA_ATTEND_KV8_SMEM));
+        list.push((kv16, QSA_ATTEND_KV16_SMEM));
+    }
+    if !dgx_shapes::PLE_BF16 {
+        list.push((names::PLE_PF_KV_NVFP4, PLE_PF_KV_SMEM));
+    }
+    if dgx_shapes::IS_QWEN4 {
+        list.push((names::PLE_PF_KV_F8, PLE_PF_KV_SMEM));
+    }
+    list
+}
 /// Ints of `qsa_select_topk` scratch per row; zero it once, each launch leaves it zeroed.
 pub const QSA_TOPK_SCRATCH_PER_ROW: usize = 4096 + 2 * 8 + 1 + 8192;
 /// Floats of `qsa_attend_*` scratch per sequence: NKV kv heads x 24 splits x QROWS (ATT_ROWS x GROUP) query

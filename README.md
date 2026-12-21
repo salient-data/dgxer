@@ -18,6 +18,7 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 
 - [Prerequisites](#prerequisites)
 - [Build](#build)
+- [The dgxer command](#the-dgxer-command)
 - [Quickstart](#quickstart)
 - [API](#api)
 - [Known limits](#known-limits)
@@ -62,6 +63,33 @@ tree: the server image (`TAG`, here `dgxer-engine:qwen38`) and the weight-prepar
 `dgxer-prep` in place of `dgxer-engine`, here `dgxer-prep:qwen38`). Every build compiles the kernels for its model
 and takes a while; both runs use the same `target/` directory, so the second recompiles everything. Both images carry `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` and the
 third-party license texts in `/opt/dgxer/`.
+
+## The dgxer command
+
+`install.sh` also installs `dgxer`, which runs a model from a **recipe**: one TOML file that holds the model and
+checkpoint, the build, the weight preparation and the serve settings. The built-in recipes are `qwen4` (the default),
+`qwen38` and `qwen4-bf16` (experimental). Your own recipes go in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/` and
+can extend a built-in one with `extends = "qwen4"`.
+
+```bash
+[ -f ~/.config/dgxer/api-key ] || { install -d -m 0700 ~/.config/dgxer; ( umask 077; openssl rand -hex 32 > ~/.config/dgxer/api-key ); }   # the API key the recipes use (once)
+dgxer doctor                          # GPU, driver, memory, binaries, checkpoint, weights, disk, API key, port
+dgxer prepare --set prepare.out=/data/dgxer-weights-qwen4   # verify the checkpoint, convert, pack (once)
+dgxer start --detach                  # serve in the background; returns when /health answers 200
+dgxer status                          # the running server, its health and log; the recipe's stages
+dgxer stop
+```
+
+These run on the host (the native backend, the default): `dgxer prepare` runs the preparation steps with the
+host's `python3` and the installed `dgx-weights-<model>`, and `dgxer start` runs the installed
+`dgx-serve-cuda-<model>` with a config file written from the recipe's `[serve]` table. Without `--detach`, the server
+runs in the foreground in place of `dgxer`. From a source checkout, `dgxer build` builds both binaries into
+`target-<model>/`, and `prepare` and `start` run in that checkout use them.
+
+`dgxer recipe list`, `show NAME --resolved --origin`, `diff A B` and `validate` read and check recipes; `--set
+key=value` (a `[serve]` key) or `--set section.key=value` overrides one value for one command. `build`, `prepare` and
+`start` take `--dry-run`, which prints the commands and files and runs nothing. The container backend
+(`--backend container`) prints its Docker commands with `--dry-run` only; it runs them from v1.5.
 
 ## Quickstart
 

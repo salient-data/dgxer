@@ -157,7 +157,8 @@ pub fn shell_quote(s: &str) -> String {
 /// The prepared-weights directory, expanded.
 pub fn out_dir(r: &Resolved, ctx: &Context) -> Result<PathBuf> {
     let out = r.str("prepare", "out").ok_or_else(|| anyhow!("recipe {}: prepare.out is not set", r.name))?;
-    Ok(PathBuf::from(expand_path(out, ctx.env)?))
+    // Absolute, from the caller's working directory: the prepare step runs in the source tree, start reads from here.
+    Ok(std::path::absolute(expand_path(out, ctx.env)?)?)
 }
 
 /// The image tags the README builds: `dgxer-engine:<family>` and `dgxer-prep:<family>`.
@@ -261,7 +262,8 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             _ => v.clone(),
         };
         if k == "api_key_file" {
-            key_file = v.as_str().map(String::from);
+            // An empty value means no key, as `unset` does.
+            key_file = v.as_str().filter(|s| !s.is_empty()).map(String::from);
             continue;
         }
         pairs.push((k.to_string(), v));

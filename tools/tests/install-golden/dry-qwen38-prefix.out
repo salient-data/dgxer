@@ -11,11 +11,11 @@ would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.3/src.tmp <W>/opt/dgxer/shar
 would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38
 would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin
 note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-server --bin dgx-serve
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 DGXER_VERSION=v1.3 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-server --bin dgx-serve
 would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38/release/dgx-serve <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin/dgx-serve
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 DGXER_VERSION=v1.3 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
 would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38/release/dgx-serve-cuda <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin/dgx-serve-cuda
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-loader --example weights
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.3/src DGX_MODEL=qwen38 DGXER_VERSION=v1.3 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38 cargo build --release --locked -p dgx-loader --example weights
 would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.3/.target-qwen38/release/examples/weights <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/bin/dgx-weights
 would write: <W>/opt/dgxer/share/dgxer/versions/v1.3/.stage-qwen38/COMPLETE (v1.3 8cadef71872322302236dd9384dade296c2fd7d6)
 would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.3/qwen38

@@ -43,7 +43,16 @@ fn main() {
     let rev = dir.file_name().unwrap().to_string_lossy().into_owned();
     println!("MemAvailable at start: {:.1} GB", mem_available().unwrap() as f64 / 1e9);
     let t0 = Instant::now();
-    let ctx = Context::new(0).unwrap();
+    let ctx = match Context::new(0) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "weights: cannot open GPU 0 ({e}). The pack runs on the GPU: check that nvidia-smi lists it and that \
+                 CUDA_VISIBLE_DEVICES does not hide it."
+            );
+            std::process::exit(2);
+        }
+    };
     let module = Module::load(&ctx, FATBIN).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     println!("CUDA context and module: {:.2} s", t0.elapsed().as_secs_f64());
