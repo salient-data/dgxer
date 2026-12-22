@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.5 (qwen4) into <W>/home/.local
+installing dgxer v1.6 (qwen4) into <W>/home/.local
 install.sh: requirement: CUDA nvcc 13.0 or newer is required (found <W>/cuda/bin/nvcc: 12.8)
 install.sh: 1 requirement(s) not met; nothing was changed
 rc=1

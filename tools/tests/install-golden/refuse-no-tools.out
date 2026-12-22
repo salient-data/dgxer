@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.5 (qwen4) into <W>/home/.local
+installing dgxer v1.6 (qwen4) into <W>/home/.local
 install.sh: requirement: missing tools: git curl cc. Install them, then run this script again: sudo apt-get install -y git curl build-essential
 install.sh: 1 requirement(s) not met; nothing was changed
 rc=1

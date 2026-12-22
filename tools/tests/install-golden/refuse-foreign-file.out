@@ -1,12 +1,12 @@
 dry run: nothing will be changed
-installing dgxer v1.5 (qwen4) into <W>/home/.local
+installing dgxer v1.6 (qwen4) into <W>/home/.local
 host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at <W>/home/.local, 119 GiB memory
 rust: cargo found (<W>/path/cargo)
-source: https://github.com/salient-data/dgxer.git tag v1.5 = 1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 (pinned)
-would run: mkdir -p <W>/home/.local/share/dgxer/versions/v1.5
-would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.5/src <W>/home/.local/share/dgxer/versions/v1.5/src.tmp
-would run: git clone --quiet --depth 1 --branch v1.5 https://github.com/salient-data/dgxer.git <W>/home/.local/share/dgxer/versions/v1.5/src.tmp
-would check: the clone's HEAD is 1c56acf3e7306bd2e6d2d492a0b13730a98c26c2
-would run: mv <W>/home/.local/share/dgxer/versions/v1.5/src.tmp <W>/home/.local/share/dgxer/versions/v1.5/src
+source: https://github.com/salient-data/dgxer.git tag v1.6 = 9e86cfeb338d237b3b32907f4de5d382de1c3ece (pinned)
+would run: mkdir -p <W>/home/.local/share/dgxer/versions/v1.6
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.6/src <W>/home/.local/share/dgxer/versions/v1.6/src.tmp
+would run: git clone --quiet --depth 1 --branch v1.6 https://github.com/salient-data/dgxer.git <W>/home/.local/share/dgxer/versions/v1.6/src.tmp
+would check: the clone's HEAD is 9e86cfeb338d237b3b32907f4de5d382de1c3ece
+would run: mv <W>/home/.local/share/dgxer/versions/v1.6/src.tmp <W>/home/.local/share/dgxer/versions/v1.6/src
 install.sh: these exist and were not installed by this script; move them away, then run again: <W>/home/.local/bin/dgx-serve
 rc=1

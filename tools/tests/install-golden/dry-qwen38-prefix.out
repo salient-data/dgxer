@@ -1,27 +1,27 @@
 dry run: nothing will be changed
-installing dgxer v1.5 (qwen38) into <W>/opt/dgxer
+installing dgxer v1.6 (qwen38) into <W>/opt/dgxer
 host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at <W>, 119 GiB memory
 rust: cargo found (<W>/path/cargo)
-source: https://github.com/salient-data/dgxer.git tag v1.5 = 1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 (pinned)
-would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.5
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.5/src <W>/opt/dgxer/share/dgxer/versions/v1.5/src.tmp
-would run: git clone --quiet --depth 1 --branch v1.5 https://github.com/salient-data/dgxer.git <W>/opt/dgxer/share/dgxer/versions/v1.5/src.tmp
-would check: the clone's HEAD is 1c56acf3e7306bd2e6d2d492a0b13730a98c26c2
-would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.5/src.tmp <W>/opt/dgxer/share/dgxer/versions/v1.5/src
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38
-would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38/bin
+source: https://github.com/salient-data/dgxer.git tag v1.6 = 9e86cfeb338d237b3b32907f4de5d382de1c3ece (pinned)
+would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.6
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.6/src <W>/opt/dgxer/share/dgxer/versions/v1.6/src.tmp
+would run: git clone --quiet --depth 1 --branch v1.6 https://github.com/salient-data/dgxer.git <W>/opt/dgxer/share/dgxer/versions/v1.6/src.tmp
+would check: the clone's HEAD is 9e86cfeb338d237b3b32907f4de5d382de1c3ece
+would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.6/src.tmp <W>/opt/dgxer/share/dgxer/versions/v1.6/src
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38
+would run: mkdir -p <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38/bin
 note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.5/src DGX_MODEL=qwen38 DGXER_VERSION=v1.5 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38 RUSTFLAGS=--remap-path-prefix=<W>/home/.cargo=/cargo --remap-path-prefix=<W>/home/.rustup=/rustup --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target CFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target CXXFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target cargo build --release --locked -p dgx-server --bin dgx-serve
-would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38/release/dgx-serve <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38/bin/dgx-serve
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.5/src DGX_MODEL=qwen38 DGXER_VERSION=v1.5 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38 RUSTFLAGS=--remap-path-prefix=<W>/home/.cargo=/cargo --remap-path-prefix=<W>/home/.rustup=/rustup --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target CFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target CXXFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
-would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38/release/dgx-serve-cuda <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38/bin/dgx-serve-cuda
-would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.5/src DGX_MODEL=qwen38 DGXER_VERSION=v1.5 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38 RUSTFLAGS=--remap-path-prefix=<W>/home/.cargo=/cargo --remap-path-prefix=<W>/home/.rustup=/rustup --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target CFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target CXXFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38=/dgxer/target cargo build --release --locked -p dgx-loader --example weights
-would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38/release/examples/weights <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38/bin/dgx-weights
-would write: <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38/COMPLETE (v1.5 1c56acf3e7306bd2e6d2d492a0b13730a98c26c2)
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.5/qwen38
-would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.5/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.5/qwen38
-would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.5/.target-qwen38
-would run: ln -sfn versions/v1.5 <W>/opt/dgxer/share/dgxer/.current.tmp
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.6/src DGX_MODEL=qwen38 DGXER_VERSION=v1.6 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38 RUSTFLAGS=--remap-path-prefix=<W>/home/.cargo=/cargo --remap-path-prefix=<W>/home/.rustup=/rustup --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target CFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target CXXFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target cargo build --release --locked -p dgx-server --bin dgx-serve
+would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38/release/dgx-serve <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38/bin/dgx-serve
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.6/src DGX_MODEL=qwen38 DGXER_VERSION=v1.6 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38 RUSTFLAGS=--remap-path-prefix=<W>/home/.cargo=/cargo --remap-path-prefix=<W>/home/.rustup=/rustup --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target CFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target CXXFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda
+would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38/release/dgx-serve-cuda <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38/bin/dgx-serve-cuda
+would run: env -C <W>/opt/dgxer/share/dgxer/versions/v1.6/src DGX_MODEL=qwen38 DGXER_VERSION=v1.6 CARGO_TARGET_DIR=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38 RUSTFLAGS=--remap-path-prefix=<W>/home/.cargo=/cargo --remap-path-prefix=<W>/home/.rustup=/rustup --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer --remap-path-prefix=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target CFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target CXXFLAGS=-ffile-prefix-map=<W>/home/.cargo=/cargo -ffile-prefix-map=<W>/home/.rustup=/rustup -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/src=/dgxer -ffile-prefix-map=<W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38=/dgxer/target cargo build --release --locked -p dgx-loader --example weights
+would run: cp <W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38/release/examples/weights <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38/bin/dgx-weights
+would write: <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38/COMPLETE (v1.6 9e86cfeb338d237b3b32907f4de5d382de1c3ece)
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.6/qwen38
+would run: mv <W>/opt/dgxer/share/dgxer/versions/v1.6/.stage-qwen38 <W>/opt/dgxer/share/dgxer/versions/v1.6/qwen38
+would run: rm -rf <W>/opt/dgxer/share/dgxer/versions/v1.6/.target-qwen38
+would run: ln -sfn versions/v1.6 <W>/opt/dgxer/share/dgxer/.current.tmp
 would run: mv -Tf <W>/opt/dgxer/share/dgxer/.current.tmp <W>/opt/dgxer/share/dgxer/current
 would run: mkdir -p <W>/opt/dgxer/bin
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-serve <W>/opt/dgxer/bin/dgx-serve-qwen38
@@ -31,9 +31,9 @@ would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-serve-cuda <
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-weights <W>/opt/dgxer/bin/dgx-weights-qwen38
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-weights <W>/opt/dgxer/bin/dgx-weights
 
-dgxer v1.5 is installed in <W>/opt/dgxer/share/dgxer/versions/v1.5, linked from <W>/opt/dgxer/bin.
+dgxer v1.6 is installed in <W>/opt/dgxer/share/dgxer/versions/v1.6, linked from <W>/opt/dgxer/bin.
 Add <W>/opt/dgxer/bin to PATH, for example: export PATH="<W>/opt/dgxer/bin:$PATH"
-This release has no dgxer command. Its README (<W>/opt/dgxer/share/dgxer/versions/v1.5/src/README.md) prepares the weights and
+This release has no dgxer command. Its README (<W>/opt/dgxer/share/dgxer/versions/v1.6/src/README.md) prepares the weights and
 serves them with Docker images built from that source tree; this script did not build the images.
 Give each request "max_tokens": 2048 or more: at the default reasoning effort, thinking counts toward max_tokens.
 This script downloaded no model.
