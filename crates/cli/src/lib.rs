@@ -9,6 +9,7 @@ pub mod recipe;
 pub mod settings;
 pub mod sha256;
 pub mod store;
+pub mod update;
 
 /// Rows of text as columns: each column as wide as its widest cell (in characters), one space between columns, the
 /// last column unpadded, one line per row.

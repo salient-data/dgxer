@@ -49,11 +49,107 @@ pub fn family_target(repo: &Path, family: &str, cargo_target_dir: Option<&str>) 
     }
 }
 
-/// The native build: the serve binary, then the packer that `dgxer prepare` runs.
-pub fn build_cmds(family: &str, target: &Path) -> Vec<Cmd> {
-    let env = vec![("DGX_MODEL".to_string(), family.to_string()), ("CARGO_TARGET_DIR".to_string(), target.display().to_string())];
+/// The places a native build reads from or writes to, as the compiler sees them.
+#[derive(Debug, Clone)]
+pub struct BuildPaths {
+    /// The source tree, the build's working directory.
+    pub repo: PathBuf,
+    /// `CARGO_TARGET_DIR`.
+    pub target: PathBuf,
+    /// Cargo's home (`$CARGO_HOME`, else `~/.cargo`): the registry sources of the dependencies.
+    pub cargo_home: PathBuf,
+    /// rustup's home (`$RUSTUP_HOME`, else `~/.rustup`): the toolchain.
+    pub rustup_home: PathBuf,
+}
+
+impl BuildPaths {
+    /// The paths of a build of `repo` into `target` under this environment, resolved the way the compiler will see
+    /// them: the tree through symlinks (cargo runs in it, and the kernel's working directory has no symlinks).
+    pub fn from_env(repo: &Path, target: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let home = || env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).ok_or_else(|| anyhow!("HOME is not set"));
+        let or_home = |k: &str, sub: &str| -> Result<PathBuf> {
+            match env(k).filter(|v| !v.is_empty()) {
+                Some(v) => Ok(PathBuf::from(v)),
+                None => Ok(home()?.join(sub)),
+            }
+        };
+        Ok(BuildPaths { repo: resolved(repo), target: resolved(target), cargo_home: or_home("CARGO_HOME", ".cargo")?, rustup_home: or_home("RUSTUP_HOME", ".rustup")? })
+    }
+}
+
+/// `p` through symlinks; a path that does not exist yet keeps its last part and resolves its parent.
+fn resolved(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    match (p.parent().and_then(|d| std::fs::canonicalize(d).ok()), p.file_name()) {
+        (Some(d), Some(n)) => d.join(n),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// The RUSTFLAGS of a release build, mapping every build-machine path the binaries would otherwise hold to a
+/// fixed prefix: Cargo's home to /cargo, rustup's to /rustup, the tree to /dgxer and the target to /dgxer/target. Two
+/// checkouts at different places then build the same bytes, and no binary names the build machine's user or paths.
+/// rustc applies the last prefix that matches, so the target, usually inside the tree, comes after it.
+pub fn remap_rustflags(p: &BuildPaths) -> Result<String> {
+    Ok(remaps(p)?.iter().map(|(from, to)| format!("--remap-path-prefix={from}={to}")).collect::<Vec<_>>().join(" "))
+}
+
+/// The same maps for the C and C++ code that build scripts compile with the `cc` crate (onig_sys's Oniguruma, for
+/// one): gcc's `-ffile-prefix-map`, which also applies the last match.
+pub fn remap_cflags(p: &BuildPaths) -> Result<String> {
+    Ok(remaps(p)?.iter().map(|(from, to)| format!("-ffile-prefix-map={from}={to}")).collect::<Vec<_>>().join(" "))
+}
+
+/// The four maps, in order; a path holding whitespace is refused, as RUSTFLAGS and CFLAGS split on it.
+fn remaps(p: &BuildPaths) -> Result<Vec<(String, &'static str)>> {
+    let maps = [(&p.cargo_home, "/cargo"), (&p.rustup_home, "/rustup"), (&p.repo, "/dgxer"), (&p.target, "/dgxer/target")];
+    let mut out = Vec::new();
+    for (from, to) in maps {
+        let s = from.display().to_string();
+        if s.chars().any(char::is_whitespace) {
+            bail!("{s} contains whitespace, which RUSTFLAGS cannot carry: build from paths without spaces");
+        }
+        out.push((s, to));
+    }
+    Ok(out)
+}
+
+/// The native build: the serve binary, then the packer that `dgxer prepare` runs. RUSTFLAGS, CFLAGS and CXXFLAGS are
+/// set, not appended to, so the caller's own values cannot change the binaries (`CARGO_ENCODED_RUSTFLAGS` would win
+/// over RUSTFLAGS; the caller refuses to build while it is set).
+///
+/// `image` (`dgxer build --image-binaries`, used by tools/build-image.sh) adds the two binaries the release image also
+/// ships: the plain API server dgx-serve (its bytes differ per model) and the dgxer CLI itself. All of them
+/// share one env, so every binary in the image comes from the same flags.
+pub fn build_cmds(family: &str, p: &BuildPaths, image: bool) -> Result<Vec<Cmd>> {
+    let cflags = remap_cflags(p)?;
+    let env = vec![
+        ("DGX_MODEL".to_string(), family.to_string()),
+        ("CARGO_TARGET_DIR".to_string(), p.target.display().to_string()),
+        ("RUSTFLAGS".to_string(), remap_rustflags(p)?),
+        ("CFLAGS".to_string(), cflags.clone()),
+        ("CXXFLAGS".to_string(), cflags),
+    ];
     let cargo = |rest: &[&str]| Cmd { env: env.clone(), argv: ["cargo", "build", "--release", "--locked"].iter().chain(rest).map(|s| s.to_string()).collect() };
-    vec![cargo(&["-p", "dgx-serving", "--bin", "dgx-serve-cuda"]), cargo(&["-p", "dgx-loader", "--example", "weights"])]
+    let mut cmds = vec![cargo(&["-p", "dgx-serving", "--bin", "dgx-serve-cuda"]), cargo(&["-p", "dgx-loader", "--example", "weights"])];
+    if image {
+        cmds.push(cargo(&["-p", "dgx-server", "--bin", "dgx-serve"]));
+        cmds.push(cargo(&["-p", "dgx-cli", "--bin", "dgxer"]));
+    }
+    Ok(cmds)
+}
+
+/// Where `build_cmds(.., image = true)` leaves each binary the release image ships, by its name in the image.
+pub fn image_binaries(target: &Path) -> [(&'static str, PathBuf); 4] {
+    let r = target.join("release");
+    [
+        ("dgx-serve-cuda", r.join("dgx-serve-cuda")),
+        ("dgx-weights", r.join("examples/weights")),
+        ("dgx-serve", r.join("dgx-serve")),
+        ("dgxer", r.join("dgxer")),
+    ]
 }
 
 /// The native prepare command: tools/prepare-weights.sh --native with the recipe's checkpoint and dense format.
@@ -92,6 +188,41 @@ pub struct RunRecord {
     pub config: String,
     /// Seconds since the Unix epoch.
     pub started: u64,
+    /// Container backend: the container's id, as `docker run -d` printed it. A container record has pid 0 and `exe` =
+    /// the image reference; it is live while that container runs the recorded image id under a dgxer run label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Container backend: the image id the container was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
+    /// The `dgxer start` arguments (argv after the program name), for `dgxer update --restart`. Only argv: an API key
+    /// file's path may appear in it, never a file's contents or an environment value. None in records written
+    /// before v1.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// The directory `dgxer start` ran in, so relative paths in `args` resolve the same way on a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// The serve settings the server treats as secret (crates/serving/src/config.rs, `.redacted()`; a test keeps the two
+/// lists equal). A start whose arguments set one keeps no arguments in its record.
+pub const SECRET_SETTINGS: &[&str] = &["api_key"];
+
+/// The `args` and `cwd` of a record written by the running `dgxer start`.
+pub fn start_invocation() -> (Option<Vec<String>>, Option<String>) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    (record_args(args), std::env::current_dir().ok().map(|d| d.display().to_string()))
+}
+
+/// `args` for a run record, or None when one of them sets a secret setting (`--set api_key=...`, `--set=serve.api_key=...`):
+/// a record holds no secret value, so such a server is not restarted by `dgxer update --restart`.
+pub fn record_args(args: Vec<String>) -> Option<Vec<String>> {
+    let secret = args.iter().any(|a| {
+        let a = a.strip_prefix("--set=").unwrap_or(a);
+        a.split_once('=').is_some_and(|(k, _)| SECRET_SETTINGS.contains(&k.strip_prefix("serve.").unwrap_or(k).trim()))
+    });
+    (!secret).then_some(args)
 }
 
 impl RunRecord {
@@ -143,6 +274,9 @@ pub fn pid_exe(pid: u32) -> std::io::Result<String> {
 }
 
 pub fn liveness(rec: &RunRecord) -> Liveness {
+    if rec.container.is_some() {
+        return container_state(rec).unwrap_or_else(|e| Liveness::Other(format!("unknown: docker did not answer ({e:#})")));
+    }
     if !Path::new(&format!("/proc/{}", rec.pid)).exists() {
         return Liveness::Gone;
     }
@@ -151,6 +285,82 @@ pub fn liveness(rec: &RunRecord) -> Liveness {
         Ok(e) => Liveness::Other(e),
         Err(e) => Liveness::Other(format!("(unreadable: {e})")),
     }
+}
+
+/// What `docker inspect` says about a recorded container: the line `<running> <image id> <run label> <host pid>`, or
+/// an error. "No such object" means the container is gone (Ok(None)); any other failure (the daemon down, no
+/// permission) is an error, so a record is never dropped because docker could not answer.
+pub fn inspect_container(id: &str) -> Result<Option<String>> {
+    let out = std::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}} {{.Image}} {{index .Config.Labels \"dgxer.run\"}} {{.State.Pid}}", id])
+        .output()
+        .map_err(|e| anyhow!("running docker inspect: {e}"))?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("No such object") || err.contains("No such container") {
+        return Ok(None);
+    }
+    bail!("docker inspect {id} failed: {}", err.trim())
+}
+
+/// A container record's state: Running when the recorded container (by its id, which `docker run -d` printed) runs
+/// the recorded image under a dgxer run label; Gone when it no longer runs or exists; Other when the id answers with
+/// another image or no run label (it is not the recorded server). Errors (docker not answering) pass through.
+pub fn container_state(rec: &RunRecord) -> Result<Liveness> {
+    let id = rec.container.as_deref().unwrap_or("");
+    Ok(match inspect_container(id)? {
+        None => Liveness::Gone,
+        Some(line) => parse_container_state(&line, rec.image_id.as_deref().unwrap_or("")).0,
+    })
+}
+
+/// [`inspect_container`]'s line read against the recorded image id: the state and, when it runs, its host pid.
+pub fn parse_container_state(line: &str, image_id: &str) -> (Liveness, Option<u32>) {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    match f.as_slice() {
+        ["true", img, label, pid] if *img == image_id && !label.is_empty() && *label != "<no" => (Liveness::Running, pid.parse().ok()),
+        ["true", img, rest @ ..] => (Liveness::Other(format!("not the recorded container: one from {img} labelled '{}'", rest.join(" "))), None),
+        _ => (Liveness::Gone, None),
+    }
+}
+
+/// The host pid of a recorded container's server, while it runs (status leaves it out of the unrecorded servers).
+pub fn container_pid(rec: &RunRecord) -> Option<u32> {
+    let line = inspect_container(rec.container.as_deref()?).ok()??;
+    parse_container_state(&line, rec.image_id.as_deref().unwrap_or("")).1
+}
+
+/// Stops a recorded container: `docker stop -t <timeout>` (Docker kills it after the timeout, so `force` is implied),
+/// then removes it and the record. A container that no longer runs, or is not the recorded one, is not touched; when
+/// docker cannot answer, nothing is stopped and the record stays.
+pub fn stop_container(rec: &RunRecord, record_path: &Path, timeout: Duration) -> Result<Stopped> {
+    let id = rec.container.as_deref().unwrap_or("");
+    let short = &id[..id.len().min(12)];
+    match container_state(rec).map_err(|e| e.context("nothing was stopped; the record stays"))? {
+        Liveness::Gone => {
+            let _ = std::fs::remove_file(record_path);
+            return Ok(Stopped::NotRunning);
+        }
+        Liveness::Other(e) => {
+            let _ = std::fs::remove_file(record_path);
+            bail!("container {short}: {e}, not the recorded server from {}: nothing was stopped, the stale record is removed", rec.exe);
+        }
+        Liveness::Running => {}
+    }
+    let t0 = Instant::now();
+    let ok = std::process::Command::new("docker")
+        .args(["stop", "-t", &timeout.as_secs().to_string(), id])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok || container_state(rec).ok() != Some(Liveness::Gone) {
+        bail!("docker stop {short} failed; the container may still run (docker ps); the record stays");
+    }
+    let _ = std::process::Command::new("docker").args(["rm", id]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    let _ = std::fs::remove_file(record_path);
+    Ok(if t0.elapsed() >= timeout { Stopped::Killed } else { Stopped::Exited })
 }
 
 /// The address to probe for a server bound to `host`: a wildcard bind is reached on the loopback address.
@@ -222,6 +432,9 @@ pub enum Stopped {
 /// Stops a recorded server: SIGTERM, wait up to `timeout` for it to exit, then SIGKILL when `force`. Refuses a pid
 /// that runs another executable. Removes the record once the server is gone.
 pub fn stop(rec: &RunRecord, record_path: &Path, timeout: Duration, force: bool) -> Result<Stopped> {
+    if rec.container.is_some() {
+        return stop_container(rec, record_path, timeout);
+    }
     match liveness(rec) {
         Liveness::Gone => {
             let _ = std::fs::remove_file(record_path);
@@ -453,13 +666,70 @@ mod tests {
         assert_eq!(family_target(r, "qwen4", None), Path::new("/src/target-qwen4"));
         assert_eq!(family_target(r, "qwen4", Some("")), Path::new("/src/target-qwen4"));
         assert_eq!(family_target(r, "qwen4", Some("/t")), Path::new("/t"));
-        let c = build_cmds("qwen38", Path::new("/src/target-qwen38"));
+        let p = BuildPaths { repo: "/src".into(), target: "/src/target-qwen38".into(), cargo_home: "/h/.cargo".into(), rustup_home: "/h/.rustup".into() };
+        let c = build_cmds("qwen38", &p, false).unwrap();
         assert_eq!(c.len(), 2);
-        assert_eq!(c[0].shell(), "DGX_MODEL=qwen38 CARGO_TARGET_DIR=/src/target-qwen38 cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda");
+        let cf = "'-ffile-prefix-map=/h/.cargo=/cargo -ffile-prefix-map=/h/.rustup=/rustup -ffile-prefix-map=/src=/dgxer \
+                  -ffile-prefix-map=/src/target-qwen38=/dgxer/target'";
+        assert_eq!(
+            c[0].shell(),
+            format!(
+                "DGX_MODEL=qwen38 CARGO_TARGET_DIR=/src/target-qwen38 RUSTFLAGS='--remap-path-prefix=/h/.cargo=/cargo \
+                 --remap-path-prefix=/h/.rustup=/rustup --remap-path-prefix=/src=/dgxer --remap-path-prefix=/src/target-qwen38=/dgxer/target' \
+                 CFLAGS={cf} CXXFLAGS={cf} cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda"
+            )
+        );
         assert!(c[1].shell().ends_with("-p dgx-loader --example weights"));
+        assert_eq!(c[0].env, c[1].env);
         use crate::settings::Tool;
         assert_eq!(Tool::Serve.built(Path::new("/t")), Path::new("/t/release/dgx-serve-cuda"));
         assert_eq!(Tool::Weights.built(Path::new("/t")), Path::new("/t/release/examples/weights"));
+    }
+
+    /// `--image-binaries`: the release image's two extra binaries (dgx-serve, the dgxer CLI) come after the plain
+    /// build's two, with the same env, so every binary in the image is built with the same path maps.
+    #[test]
+    fn image_build_adds_dgx_serve_and_the_cli_with_the_same_env() {
+        let p = BuildPaths { repo: "/src".into(), target: "/src/target-qwen4".into(), cargo_home: "/h/.cargo".into(), rustup_home: "/h/.rustup".into() };
+        let plain = build_cmds("qwen4", &p, false).unwrap();
+        let c = build_cmds("qwen4", &p, true).unwrap();
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[..2], plain[..]);
+        assert!(c[2].shell().ends_with("cargo build --release --locked -p dgx-server --bin dgx-serve"), "{}", c[2].shell());
+        assert!(c[3].shell().ends_with("cargo build --release --locked -p dgx-cli --bin dgxer"), "{}", c[3].shell());
+        assert!(c.iter().all(|x| x.env == c[0].env));
+        let names: Vec<_> = image_binaries(Path::new("/t")).into_iter().map(|(n, p)| format!("{n}={}", p.display())).collect();
+        assert_eq!(
+            names,
+            [
+                "dgx-serve-cuda=/t/release/dgx-serve-cuda",
+                "dgx-weights=/t/release/examples/weights",
+                "dgx-serve=/t/release/dgx-serve",
+                "dgxer=/t/release/dgxer"
+            ]
+        );
+    }
+
+    /// The remap flags make a release binary independent of where the tree, the target, Cargo's registry and
+    /// the toolchain live. RUSTFLAGS splits on whitespace, so a path holding any is refused, not silently mangled.
+    #[test]
+    fn build_remaps_every_build_path_and_refuses_whitespace() {
+        let spaced = BuildPaths { repo: "/a b".into(), target: "/t".into(), cargo_home: "/c".into(), rustup_home: "/r".into() };
+        let e = build_cmds("qwen4", &spaced, false).unwrap_err().to_string();
+        assert!(e.contains("/a b") && e.contains("whitespace"), "{e}");
+        // Two trees at different places give the same flags after the prefixes, and the target maps after the tree
+        // (rustc applies the last matching prefix, and the target usually sits inside the tree).
+        let f = remap_rustflags(&BuildPaths { repo: "/x/y".into(), target: "/x/y/target-qwen4".into(), cargo_home: "/c".into(), rustup_home: "/r".into() }).unwrap();
+        assert!(f.ends_with("--remap-path-prefix=/x/y=/dgxer --remap-path-prefix=/x/y/target-qwen4=/dgxer/target"), "{f}");
+        // The C code of build scripts gets the same maps through gcc's -ffile-prefix-map (without it, onig_sys's
+        // Oniguruma left its registry path in the binaries).
+        let p = BuildPaths { repo: "/x/y".into(), target: "/x/y/t".into(), cargo_home: "/c".into(), rustup_home: "/r".into() };
+        let c = remap_cflags(&p).unwrap();
+        assert_eq!(c, "-ffile-prefix-map=/c=/cargo -ffile-prefix-map=/r=/rustup -ffile-prefix-map=/x/y=/dgxer -ffile-prefix-map=/x/y/t=/dgxer/target");
+        let cmds = build_cmds("qwen4", &p, false).unwrap();
+        let get = |k: &str| cmds[0].env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
+        assert_eq!(get("CFLAGS").as_deref(), Some(c.as_str()));
+        assert_eq!(get("CXXFLAGS").as_deref(), Some(c.as_str()));
     }
 
     #[test]
@@ -486,7 +756,7 @@ mod tests {
     }
 
     fn record_for(pid: u32, exe: &str) -> RunRecord {
-        RunRecord { recipe: "r".into(), pid, exe: exe.into(), host: "127.0.0.1".into(), port: 1, log: None, config: "/c".into(), started: 0 }
+        RunRecord { recipe: "r".into(), pid, exe: exe.into(), host: "127.0.0.1".into(), port: 1, log: None, config: "/c".into(), started: 0, container: None, image_id: None, args: None, cwd: None }
     }
 
     #[test]
@@ -569,5 +839,45 @@ mod tests {
         let gib = mem_available_gib("MemTotal: 1 kB\nMemAvailable:   104857600 kB\n").unwrap();
         assert!((gib - 100.0).abs() < 1e-9);
         assert_eq!(Check::new(Level::Warn, "memory", "low").line(), "WARN  memory: low");
+    }
+
+    /// A container record is live only while its container runs the recorded image under a dgxer run label.
+    #[test]
+    fn container_state_needs_the_image_and_the_label() {
+        assert_eq!(parse_container_state("true sha256:ab qwen4 4242\n", "sha256:ab"), (Liveness::Running, Some(4242)));
+        assert_eq!(parse_container_state("false sha256:ab qwen4 0", "sha256:ab").0, Liveness::Gone);
+        assert!(matches!(parse_container_state("true sha256:cd qwen4 7", "sha256:ab").0, Liveness::Other(_)));
+        assert!(matches!(parse_container_state("true sha256:ab <no value> 7", "sha256:ab").0, Liveness::Other(_)));
+        assert_eq!(parse_container_state("", "sha256:ab").0, Liveness::Gone);
+    }
+
+    /// Records written before the container fields existed still read (both default to None), and a native record
+    /// writes neither field.
+    #[test]
+    fn a_secret_setting_keeps_the_arguments_out_of_the_record() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let plain = v(&["start", "--set", "api_key_file=/k", "--set", "port=8101"]);
+        assert_eq!(record_args(plain.clone()), Some(plain));
+        for a in [v(&["start", "--set", "api_key=s3"]), v(&["start", "--set=serve.api_key=s3"]), v(&["start", "--set", "serve.api_key=s3"])] {
+            assert_eq!(record_args(a.clone()), None, "{a:?}");
+        }
+        // The server's own list of secret settings is this one.
+        let src = include_str!("../../serving/src/config.rs");
+        let mut redacted: Vec<&str> = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("row(\"") && l.contains(".redacted()"))
+            .filter_map(|l| l.trim_start().strip_prefix("row(\"")?.split('"').next())
+            .collect();
+        redacted.sort();
+        assert_eq!(redacted, SECRET_SETTINGS);
+    }
+
+    #[test]
+    fn old_records_still_read() {
+        let old = r#"{"recipe":"qwen4","pid":7,"exe":"/b","host":"127.0.0.1","port":8011,"log":null,"config":"/c","started":1}"#;
+        let r: RunRecord = serde_json::from_str(old).unwrap();
+        assert_eq!((r.container, r.image_id), (None, None));
+        let t = serde_json::to_string(&record_for(1, "/b")).unwrap();
+        assert!(!t.contains("container") && !t.contains("image_id"), "{t}");
     }
 }

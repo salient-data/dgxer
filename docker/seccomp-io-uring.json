@@ -878,7 +878,7 @@
 				"io_uring_register"
 			],
 			"action": "SCMP_ACT_ALLOW",
-			"comment": "dgxer: the GPU engine reads weights and PLE rows with io_uring; everything else is Docker's default profile (moby/profiles seccomp v0.2.3, as vendored by Docker 29.6.2)"
+			"comment": "Salient Data added this rule (io_uring_setup, io_uring_enter, io_uring_register) for dgxer: the GPU engine reads weights and PLE rows with io_uring. The rest of this file is Docker's default seccomp profile from moby/profiles seccomp v0.2.3 (Apache-2.0), as vendored by Docker 29.6.2, unmodified"
 		}
 	]
 }

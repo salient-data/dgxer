@@ -32,8 +32,12 @@ fn checkpoint_and_prepare_match_the_readme() {
         assert_eq!(r.str("model", "repo"), Some(*repo), "{name}: repo");
         assert_eq!(r.str("model", "revision"), Some(q.revision.as_str()), "{name}: revision");
         assert_eq!(r.str("prepare", "out"), Some(q.weights_dir.as_str()), "{name}: weights directory");
-        let p = plan::prepare_plan(&r, &ctx()).unwrap();
+        let image = q.prepare_args.iter().skip_while(|a| *a != "--image").nth(1).expect("README passes --image").clone();
+        let p = plan::prepare_plan(&r, &ctx(), &image).unwrap();
         assert_eq!(p.argv[0], "tools/prepare-weights.sh");
+        // One image for every model (v1.5): prepare and serve name the same one.
+        let serve = q.serve_env.iter().find(|(k, _)| k == "IMAGE").map(|(_, v)| v.as_str());
+        assert_eq!(serve, Some(image.as_str()), "{name}: the prepare and serve images");
         assert_eq!(p.argv[1..], q.prepare_args[..], "{name}: prepare-weights.sh arguments");
     }
 }
@@ -45,7 +49,8 @@ fn bf16_prepare_matches_the_readme() {
     let rest = &text[start + 1..];
     let cmd = &rest[..rest.find('`').unwrap()];
     let st = Store::load(None).unwrap();
-    let p = plan::prepare_plan(&st.resolve("qwen4-bf16").unwrap(), &ctx()).unwrap();
+    let image = cmd.split(" --image ").nth(1).and_then(|r| r.split(' ').next()).expect("the command passes --image");
+    let p = plan::prepare_plan(&st.resolve("qwen4-bf16").unwrap(), &ctx(), image).unwrap();
     assert_eq!(p.shell(), cmd);
 }
 
@@ -59,7 +64,7 @@ fn serve_choices_match_the_readme() {
         let family = r.family().unwrap();
         let get = |k: &str| q.serve_env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("NAME"), Some(plan::container_name(family).as_str()), "{name}: container name");
-        assert_eq!(get("IMAGE"), Some(plan::engine_image(family).as_str()), "{name}: image");
+        assert_eq!(get("IMAGE"), Some(plan::default_image("v1.5").as_str()), "{name}: image (the v1.5 release image)");
         assert_eq!(get("ENGINE"), Some("cuda"));
         assert_eq!(get("MAXLEN").map(|v| v.parse::<i64>().unwrap()), r.get("serve", "max_model_len").and_then(|v| v.as_integer()));
         assert_eq!(get("BIND_HOST"), r.str("serve", "host"), "{name}: host");

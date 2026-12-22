@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use toml::{Table, Value};
 
 /// The tables a recipe may hold, in the order `show` prints them.
-pub const SECTIONS: &[&str] = &["recipe", "model", "build", "prepare", "serve", "requires"];
+pub const SECTIONS: &[&str] = &["recipe", "model", "build", "prepare", "serve", "requires", "container"];
 
 /// A key's allowed values outside `[serve]` (whose keys come from the serve binary's table).
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +45,7 @@ const KEYS: &[(&str, &str, Allowed)] = &[
     ("prepare", "out", Allowed::Str),
     ("requires", "gpu_arch", Allowed::Str),
     ("requires", "mem_available_gib", Allowed::Int),
+    ("container", "image", Allowed::Str),
 ];
 
 /// The value that removes an inherited key.

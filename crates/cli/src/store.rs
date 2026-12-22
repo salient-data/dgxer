@@ -24,6 +24,17 @@ pub fn user_dir() -> Option<PathBuf> {
     Some(base.join("dgxer").join("recipes"))
 }
 
+/// The `*.toml` files in `dir`, sorted.
+fn toml_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
 /// One listed recipe.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -42,21 +53,34 @@ impl Store {
     /// Loads the built-ins and the recipes in `user` (a missing directory holds none). Every `*.toml` file there
     /// must parse and be named after its recipe.
     pub fn load(user: Option<&Path>) -> Result<Store> {
+        let builtin: Vec<(String, String)> = BUILTIN.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+        Self::load_with(&builtin, user)
+    }
+
+    /// As [`load`](Self::load), with the built-ins read from another source tree's `recipes/` directory instead of
+    /// the ones compiled in (`dgxer update` compares two installed releases).
+    pub fn load_tree(recipes: &Path, user: Option<&Path>) -> Result<Store> {
+        let mut builtin = Vec::new();
+        for p in toml_files(recipes)? {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            builtin.push((stem, std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?));
+        }
+        if builtin.is_empty() {
+            bail!("{} holds no recipe", recipes.display());
+        }
+        Self::load_with(&builtin, user)
+    }
+
+    fn load_with(builtin: &[(String, String)], user: Option<&Path>) -> Result<Store> {
         let mut entries: Vec<Entry> = Vec::new();
-        for (name, text) in BUILTIN {
+        for (name, text) in builtin {
             let f = RecipeFile::parse(text, "built-in", Some(name))?;
             entries.push(Entry { file: f, shadows_builtin: false });
         }
         if let Some(dir) = user
             && dir.is_dir()
         {
-            let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-                .with_context(|| format!("reading {}", dir.display()))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-                .collect();
-            paths.sort();
-            for p in paths {
+            for p in toml_files(dir)? {
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
                 let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
                 let f = RecipeFile::parse(&text, &p.display().to_string(), Some(&stem))?;

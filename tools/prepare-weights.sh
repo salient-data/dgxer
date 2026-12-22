@@ -9,7 +9,8 @@
 # and writes OUT/weights.env, the MODEL_HOST, MODEL_REV, PACKED and DGX_PLE_ROWS settings for tools/serve-engine.sh
 # (and TOKENIZER and CHAT_TEMPLATE empty: see --checkpoint qwen4).
 #
-# --checkpoint nvfp4: nvidia/Qwen3.8-Flash-Next-NVFP4 at revision fc694b54fb0174e0913e6adf86691ef85a4ead47. Nothing
+# --checkpoint nvfp4 (not supported pending licence review): nvidia/Qwen3.8-Flash-Next-NVFP4 at revision
+# fc694b54fb0174e0913e6adf86691ef85a4ead47. Nothing
 # is decoded or repacked, so there is one step:
 #   1. the packed weight file    (dgx-weights cold, on the GPU) OUT/packed/qwen38-flash-next-nvfp4.dgxw
 # and writes OUT/weights.env with MODEL_HOST (the Hub cache's repository directory), MODEL_REV, PACKED and an empty
@@ -34,24 +35,33 @@
 # One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for another. A
 # --dense bf16 preparation counts as its own checkpoint (qwen4-bf16): give it its own --out.
 #
-# Every step runs inside the dgxer prep image (docker/prep.Dockerfile: python3, NumPy, the decode and repack scripts
-# and the dgx-weights binary), so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit.
-# With --native the same steps run on the host instead (what `dgxer prepare --backend native` uses): the scripts
-# under tools/ with the host's python3 (NumPy too for fp4local's ple step), and the pack with a dgx-weights binary
-# built for the checkpoint's model (--weights-bin; install.sh installs it as dgx-weights-<model>). The checks, the
-# step markers and weights.env are the same; a pack marker names the dgx-weights binary's sha256 where the container
-# path names the image.
+# Every step runs inside the dgxer release image dgxer:<release> (docker/dgxer.Dockerfile: python3, NumPy, the
+# decode and repack scripts under /opt/dgxer/tools, and each model's dgx-weights at /opt/dgxer/<model>/dgx-weights),
+# so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit. With --native the same steps run
+# on the host instead (what `dgxer prepare --backend native` uses): the scripts under tools/ with the host's python3
+# (NumPy too for fp4local's ple step), and the pack with a dgx-weights binary built for the checkpoint's model
+# (--weights-bin; install.sh installs it as dgx-weights-<model>). The checks, the step markers and weights.env are the
+# same either way.
+#
+# The pack marker names the packer: "dgx-weights sha256:<sha>", the binary's own sha256 (native), or the one the image
+# labels dgxer.<model>.dgx-weights.sha256 (container), so a native and a container pack by the same binary agree and a
+# new image with the same packer does not repack. When the packer differs, the pack is still current if its content is
+# a released one: tools/weights/packs.tsv lists the sha256 of each released pack per preparation (fp4local, nvfp4,
+# qwen4, qwen4-bf16). The existing pack is hashed once (about a minute per 20 GB); a listed sha keeps it and rewrites
+# the marker, anything else repacks. Packs are deterministic across packer builds (checked for v1.4: native packs equal the
+# earlier container packs).
 #
 #   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4|qwen4] [--hub SNAPSHOT_DIR] [--image IMAGE] [options]
 #
 #   --out DIR          where the outputs go (created if absent)
-#   --checkpoint NAME  fp4local (the default), nvfp4 or qwen4; any other value is refused
+#   --checkpoint NAME  fp4local (the default), qwen4, or nvfp4 (not supported pending licence review); any other value is refused
 #   --dense fp8|bf16   qwen4 only: the dense weights' precision in the pack (default fp8; bf16 is experimental)
 #   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
 #                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
 #                      .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...
 #                      or .../models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e90...)
-#   --image IMAGE      the prep image (default $PREP_IMAGE; required one way or the other, unless --native)
+#   --image IMAGE      the release image, dgxer:<release> (default $PREP_IMAGE; required one way or the other, unless
+#                      --native)
 #   --native           run every step on the host, without Docker (see above)
 #   --weights-bin PATH --native only: the dgx-weights binary for the checkpoint's model (default: dgx-weights on PATH)
 #   --skip-hub-verify  do not hash the Hub snapshot (95 GiB read; 124 GiB for nvfp4, 44 GiB for qwen4); sizes are
@@ -61,6 +71,7 @@
 #                      only missing ones; delete OUT/models--*-csfdecoded to decode from scratch
 #   --jobs N           files hashed at once (default 4)
 #   --dry-run          print the plan, the disk budget and the docker commands; write nothing
+#   --check-servers    only check that no dgxer server is live (the pack step's refusal): exit 0, or 2 naming each
 #
 # Resumable: each step leaves OUT/prepare/<step>.done when it has finished and its checks have passed, and is
 # skipped on the next run while that marker exists and its outputs still have their pinned sizes. Within the
@@ -95,7 +106,9 @@ DGXW=qwen38-flash-next-fp4local.dgxw
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST="$ROOT/tools/weights/fp4local-b9ce18a6.manifest"
 SECCOMP="$ROOT/docker/seccomp-io-uring.json"
-SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the server container (tools/serve-engine.sh's NAME)
+SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the v1.2 server container name, still refused (see live_servers)
+PACKS="$ROOT/tools/weights/packs.tsv"   # released pack sha256 per preparation (see above)
+MODEL=qwen38   # the model whose binaries the image holds at /opt/dgxer/<model>/
 STEPS=(hub-verify decode ple pack)
 
 OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local DENSE=fp8 NATIVE=0 WEIGHTS_BIN=""
@@ -115,10 +128,49 @@ while (( $# )); do
     --dry-run) DRY=1; shift ;;
     --native) NATIVE=1; shift ;;
     --weights-bin) WEIGHTS_BIN="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
+    --check-servers) CHECK_SERVERS=1; shift ;;
     -h|--help) usage 0 ;;
     *) echo "prepare-weights: unknown argument $1" >&2; usage 64 >&2 ;;
   esac
 done
+# The pack and a server do not fit in memory together, so the pack step refuses while any dgxer server is live. Prints
+# one line per live server found; returns 1 if there is any. A server is live when:
+#   - a running container carries the label dgxer.run (dgxer start --backend container, tools/serve-engine.sh);
+#   - a running container has the v1.2 name SERVER_NAME (default dgxer-engine);
+#   - a dgxer run record (${XDG_STATE_HOME:-~/.local/state}/dgxer/run/*.json) names a pid that is alive and still runs
+#     the recorded executable (a native server from dgxer start, whatever its file name);
+#   - a process's executable is named dgx-serve-cuda or dgx-serve-cuda-* (a native server started some other way).
+# --check-servers runs only this check: exit 0 with none live, 2 otherwise (tools/tests/test_prepare_weights.sh T9).
+live_servers() {
+  local found=0 running e x p rec rpid rexe
+  if command -v docker >/dev/null; then
+    if running="$(docker ps --filter label=dgxer.run --format '{{.Names}}' 2>/dev/null)" && [[ -n "$running" ]]; then
+      echo "a dgxer server container is running ($(tr '\n' ' ' <<<"$running" | sed 's/ $//')); stop it first (dgxer stop, or docker rm -f NAME)"; found=1
+    fi
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$SERVER_NAME"; then
+      echo "container $SERVER_NAME is running; stop it first (docker rm -f $SERVER_NAME)"; found=1
+    fi
+  fi
+  for rec in "${XDG_STATE_HOME:-${HOME:-/nonexistent}/.local/state}"/dgxer/run/*.json; do
+    [[ -f "$rec" ]] || continue
+    rpid="$(grep -oE '"pid"[[:space:]]*:[[:space:]]*[0-9]+' "$rec" | grep -oE '[0-9]+$' | head -1 || true)"
+    rexe="$(grep -oE '"exe"[[:space:]]*:[[:space:]]*"[^"]*"' "$rec" | sed -E 's/.*:[[:space:]]*"(.*)"$/\1/' | head -1 || true)"
+    [[ -n "$rpid" && -n "$rexe" ]] || continue
+    x="$(readlink "/proc/$rpid/exe" 2>/dev/null)" || continue
+    if [[ "$x" == "$rexe" ]]; then echo "dgxer's run record $rec names a live server (pid $rpid, $x); stop it first (dgxer stop)"; found=1; fi
+  done
+  for e in /proc/[0-9]*/exe; do
+    x="$(readlink "$e" 2>/dev/null)" || continue
+    case "${x##*/}" in dgx-serve-cuda|dgx-serve-cuda-*)
+      p="${e#/proc/}"; echo "a dgxer server runs natively (pid ${p%/exe}, $x); stop it first (dgxer stop)"; found=1 ;;
+    esac
+  done
+  return "$found"
+}
+if [[ -n "${CHECK_SERVERS:-}" ]]; then
+  if out="$(live_servers)"; then echo "prepare-weights: no dgxer server is live"; exit 0; fi
+  printf 'prepare-weights: %s\n' "$out" >&2; exit 2
+fi
 # The checkpoint: fp4local keeps the settings above; nvfp4 replaces them. DGXW_EST budgets the disk while the
 # manifest does not pin the packed file's size: the size of an earlier pack of the same revision.
 DGXW_EST=0
@@ -137,6 +189,7 @@ case "$CHECKPOINT" in
     DGXW=qwen4-35b-nvidia-8e5a3e90.dgxw
     DGXW_EST=22582132736
     MANIFEST="$ROOT/tools/weights/qwen4-nvfp4-8e5a3e90.manifest"
+    MODEL=qwen4
     STEPS=(hub-verify tokenizer pack) ;;
   *) echo "prepare-weights: --checkpoint takes fp4local, nvfp4 or qwen4, not '$CHECKPOINT'" >&2; exit 64 ;;
 esac
@@ -221,13 +274,31 @@ outputs_ok() {
     pack) size_ok "$PK/$DGXW" "$DGXW" ;;
   esac
 }
-# is_done STEP [quiet]: marked done, outputs present, and (pack only) made by the same prep image.
+# pack_released: the existing pack's sha256 is listed in packs.tsv for this preparation (PREP_KEY); prints the sha.
+pack_released() {
+  local want got
+  want="$(awk -F'\t' -v k="$PREP_KEY" -v f="$DGXW" '$1 == k && $2 == f {print $3}' "$PACKS" 2>/dev/null)"
+  [[ -n "$want" ]] || return 1
+  got="$(sha256sum "$PK/$DGXW" | cut -c1-64)"
+  grep -qx "$got" <<<"$want" && echo "$got"
+}
+# is_done STEP [quiet]: marked done, outputs present, and (pack only) made by the same packer or a released pack.
 is_done() {
-  local say=log; [[ "${2:-}" == quiet ]] && say=:
+  local say=log sha; [[ "${2:-}" == quiet ]] && say=:
   [[ "$REDO" != "$1" && -f "$ST/$1.done" ]] || return 1
   if ! outputs_ok "$1"; then $say "step $1: marked done but an output is missing or the wrong size; redoing it"; return 1; fi
-  if [[ "$1" == pack ]] && ! grep -qx "image $IMAGE_ID" "$ST/pack.done"; then
-    $say "step pack: the packed file was made by another prep image ($(sed -n 's/^image //p' "$ST/pack.done")); redoing it"; return 1
+  if [[ "$1" == pack ]]; then
+    local had; had="$(sed -n 's/^image //p' "$ST/pack.done")"
+    # The same packer: v1.4 native markers wrote "native dgx-weights sha256:<sha>" for the same binary.
+    [[ "$had" == "$IMAGE_ID" || "native $IMAGE_ID" == "$had" ]] && return 0
+    [[ "${2:-}" == quiet ]] && return 1   # the plan (quiet) does not hash
+    if (( DRY )); then log "step pack: the marker names another packer ($had); a real run hashes the pack against $PACKS and keeps it if listed"; return 1; fi
+    log "step pack: the marker names another packer ($had; this run's: $IMAGE_ID); hashing the pack against $PACKS"
+    if sha="$(pack_released)"; then
+      log "step pack: $DGXW is the released pack ($sha, listed in packs.tsv for $PREP_KEY): kept; the marker now names this packer"
+      mark pack "sha256 $sha"; return 0
+    fi
+    $say "step pack: $DGXW is not a released pack for $PREP_KEY (packs.tsv); redoing it"; return 1
   fi
 }
 
@@ -239,16 +310,21 @@ if (( NATIVE )); then
     echo "prepare-weights: --native --checkpoint fp4local needs NumPy for the ple step (python3-numpy)" >&2; exit 3; fi
   [[ -n "$WEIGHTS_BIN" ]] || WEIGHTS_BIN="$(command -v dgx-weights || true)"
   if [[ -n "$WEIGHTS_BIN" && -x "$WEIGHTS_BIN" && -f "$WEIGHTS_BIN" ]]; then
-    WEIGHTS_BIN="$(realpath "$WEIGHTS_BIN")"; IMAGE_ID="native dgx-weights sha256:$(sha256sum "$WEIGHTS_BIN" | cut -c1-64)"
+    WEIGHTS_BIN="$(realpath "$WEIGHTS_BIN")"; IMAGE_ID="dgx-weights sha256:$(sha256sum "$WEIGHTS_BIN" | cut -c1-64)"
   else
     (( DRY )) || { echo "prepare-weights: --native needs a dgx-weights binary built for $CHECKPOINT's model: --weights-bin PATH (${WEIGHTS_BIN:-none on PATH})" >&2; exit 3; }
     WEIGHTS_BIN="${WEIGHTS_BIN:-dgx-weights}"; IMAGE_ID="(dgx-weights not found)"
   fi
 else
   command -v docker >/dev/null || { echo "prepare-weights: docker is not installed (or use --native)" >&2; exit 3; }
-  IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" || {
-    (( DRY )) || { echo "prepare-weights: image $IMAGE is not present (build it: PREP=1 tools/build-engine-image.sh)" >&2; exit 3; }
-    IMAGE_ID="(not present)"; }
+  # IMAGE_ID names the packer: the image's label for this model's dgx-weights (tools/build-image.sh writes it).
+  if WSHA="$(docker image inspect -f "{{index .Config.Labels \"dgxer.$MODEL.dgx-weights.sha256\"}}" "$IMAGE" 2>/dev/null)"; then
+    [[ "$WSHA" =~ ^[0-9a-f]{64}$ ]] || { echo "prepare-weights: image $IMAGE has no dgxer.$MODEL.dgx-weights.sha256 label: it is not a dgxer release image holding $MODEL (build one: dgxer build --backend container)" >&2; exit 3; }
+    IMAGE_ID="dgx-weights sha256:$WSHA"
+  else
+    (( DRY )) || { echo "prepare-weights: image $IMAGE is not present (build it: dgxer build --backend container)" >&2; exit 3; }
+    IMAGE_ID="(not present)"
+  fi
 fi
 (( DRY )) || { mkdir -p "$ST" "$PK"; exec 9>"$ST/lock"; flock -n 9 || { echo "prepare-weights: another run holds $ST/lock" >&2; exit 2; }; }
 log "prepare-weights: checkpoint $CHECKPOINT: $REPO @ $REV"
@@ -258,8 +334,9 @@ if (( NATIVE )); then
   (( DRY )) || log "host packages: $(python3 -c 'import sys; print("python3", sys.version.split()[0])' 2>&1)$([[ "$CHECKPOINT" == fp4local ]] && python3 -c 'import numpy; print("; numpy", numpy.__version__)' 2>&1 | tr -d '\n')"
 else
   log "hub snapshot $HUB; out $OUT; image $IMAGE ($IMAGE_ID)"
-  # The image's apt packages are not pinned (docker/prep.Dockerfile), so log the two that the outputs depend on.
-  (( DRY )) || log "image packages: $("${RUN[@]}" --network none "$IMAGE" grep -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
+  # Log the image's versions of the two packages the outputs depend on (/opt/dgxer/packages.tsv, written by the image
+  # build from its snapshot-pinned apt step). --entrypoint: the image's default entrypoint prints usage and exits 64.
+  (( DRY )) || log "image packages: $("${RUN[@]}" --network none --entrypoint grep "$IMAGE" -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
 fi
 # One checkpoint per --out directory. An nvfp4 or qwen4 preparation leaves its name in prepare/checkpoint; an
 # fp4local one leaves its decode and ple markers or its decoded snapshot.
@@ -378,17 +455,10 @@ else
   if (( ! DRY )); then
     mem=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
     (( mem >= MIN_MEM_GIB )) || { log "step pack: MemAvailable is $mem GiB; the pack needs $MIN_MEM_GIB (stop other GPU or memory-heavy work)"; exit 2; }
-    # One GPU job at a time: the pack and the server do not fit in memory together. A native server is a process
-    # whose executable is a dgx-serve-cuda binary (installed as dgx-serve-cuda-<model>).
-    if command -v docker >/dev/null && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$SERVER_NAME"; then
-      log "step pack: container $SERVER_NAME is running; stop it first (docker rm -f $SERVER_NAME)"; exit 2
+    # One GPU job at a time: the pack and a server do not fit in memory together (live_servers above).
+    if ! servers="$(live_servers)"; then
+      while IFS= read -r l; do log "step pack: $l"; done <<<"$servers"; exit 2
     fi
-    for e in /proc/[0-9]*/exe; do
-      x="$(readlink "$e" 2>/dev/null)" || continue
-      case "${x##*/}" in dgx-serve-cuda|dgx-serve-cuda-*)
-        p="${e#/proc/}"; log "step pack: a dgxer server runs natively (pid ${p%/exe}, $x); stop it first (dgxer stop)"; exit 2 ;;
-      esac
-    done
     if command -v nvidia-smi >/dev/null; then
       gpu_users="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true)"
       if [[ -n "$gpu_users" ]]; then
@@ -403,7 +473,7 @@ else
   (( DRY )) || rm -f "$PK/$DGXW.partial"
   if if (( NATIVE )); then run env "DGX_CHECKPOINT=$C_CKPT" "$WEIGHTS_BIN" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "$P_OUT/packed/$DGXW.partial"
      else run "${RUN[@]}" --gpus all --ulimit memlock=-1:-1 --security-opt "seccomp=$SECCOMP" -e "DGX_CHECKPOINT=$C_CKPT" \
-       --entrypoint /usr/local/bin/dgx-weights "$IMAGE" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "$P_OUT/packed/$DGXW.partial"; fi; then
+       --entrypoint "/opt/dgxer/$MODEL/dgx-weights" "$IMAGE" cold ${COLD_ARGS[@]+"${COLD_ARGS[@]}"} "$P_OUT/packed/$DGXW.partial"; fi; then
     ok=1
     if (( ! DRY )); then
       [[ "$(head -c 8 "$PK/$DGXW.partial")" == DGXW0001 ]] || { log "$DGXW.partial: bad magic"; ok=0; }

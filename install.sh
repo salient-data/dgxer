@@ -261,6 +261,36 @@ bin_list() {
 	fi
 }
 
+# $1 through symlinks, as the compiler will see it; a path that does not exist yet keeps its last part and resolves
+# its parent, and one whose parent is missing too (a dry run) stays as it is. The same rule as `dgxer build`
+# (crates/cli/src/native.rs, resolved).
+resolve_path() {
+	if [ -d "$1" ]; then
+		(cd "$1" && pwd -P)
+	elif [ -d "$(dirname "$1")" ]; then
+		printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd -P)" "${1##*/}"
+	else
+		printf '%s\n' "$1"
+	fi
+}
+
+# Sets RFLAGS and CFLAGS_MAP for a build of the tree $1 into the target $2. They map Cargo's home to /cargo,
+# rustup's to /rustup, the tree to /dgxer and the target to /dgxer/target, in that order (rustc and gcc apply the
+# last match), so the binaries name none of this machine's paths. They are the flags `dgxer build` uses
+# (crates/cli/src/native.rs, remap_rustflags and remap_cflags); crates/cli/tests/install_parity.rs checks the two
+# agree.
+path_maps() {
+	RFLAGS=
+	CFLAGS_MAP=
+	for pair in "${CARGO_HOME:-$HOME/.cargo}=/cargo" "${RUSTUP_HOME:-$HOME/.rustup}=/rustup" "$(resolve_path "$1")=/dgxer" "$(resolve_path "$2")=/dgxer/target"; do
+		case "$pair" in
+		*[[:space:]]*) die "${pair%=*} contains whitespace, which RUSTFLAGS cannot carry: install to a path without spaces" ;;
+		esac
+		RFLAGS="${RFLAGS:+$RFLAGS }--remap-path-prefix=$pair"
+		CFLAGS_MAP="${CFLAGS_MAP:+$CFLAGS_MAP }-ffile-prefix-map=$pair"
+	done
+}
+
 # Builds one model into VDIR/.stage-M, then moves it to VDIR/M. A model already built for this version is kept.
 build_model() {
 	m=$1
@@ -276,6 +306,11 @@ build_model() {
 		say "note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below"
 	fi
 	lines=$(bin_list)
+	# CARGO_ENCODED_RUSTFLAGS would replace RUSTFLAGS and drop the path maps; RUSTFLAGS, CFLAGS and CXXFLAGS are set,
+	# not appended to, so the caller's own values cannot change the binaries.
+	[ -z "${CARGO_ENCODED_RUSTFLAGS:-}" ] ||
+		die "CARGO_ENCODED_RUSTFLAGS is set: it would replace the build's path remapping; unset it and run again"
+	path_maps "$VDIR/src" "$target"
 	# A here-document, not a pipe: the loop runs in this shell, so die stops the script.
 	while read -r kind pkg tgt name; do
 		[ -n "$kind" ] || continue
@@ -284,7 +319,7 @@ build_model() {
 		example) flag=--example out=$target/release/examples/$tgt ;;
 		*) die "tools/install-bins.txt: unknown kind '$kind'" ;;
 		esac
-		run env -C "$VDIR/src" DGX_MODEL="$m" DGXER_VERSION="$VERSION" CARGO_TARGET_DIR="$target" cargo build --release --locked -p "$pkg" "$flag" "$tgt" ||
+		run env -C "$VDIR/src" DGX_MODEL="$m" DGXER_VERSION="$VERSION" CARGO_TARGET_DIR="$target" RUSTFLAGS="$RFLAGS" CFLAGS="$CFLAGS_MAP" CXXFLAGS="$CFLAGS_MAP" cargo build --release --locked -p "$pkg" "$flag" "$tgt" ||
 			die "the $m build of $tgt failed; the installed version is unchanged"
 		run cp "$out" "$stage/bin/$name" || die "could not copy $out; the installed version is unchanged"
 		if [ "$DRY_RUN" != 1 ] && [ ! -x "$stage/bin/$name" ]; then
@@ -403,11 +438,16 @@ next_steps() {
 	say "This script downloaded no model."
 }
 
-# The processes running a binary from this install (pid and path), read from /proc.
+# The processes running a binary from this install (pid and path), read from /proc. The one exception is this
+# script's parent when it is this install's dgxer command: `dgxer update` runs this script and waits for it, and it
+# is a client, not a server.
 running_servers() {
 	real=$(cd -P "$SHARE" 2>/dev/null && pwd) || return 0
 	for p in /proc/[0-9]*; do
 		e=$(readlink "$p/exe" 2>/dev/null) || continue
+		if [ "${p#/proc/}" = "$PPID" ]; then
+			case "$e" in "$real"/versions/*/*/bin/dgxer) continue ;; esac
+		fi
 		case "$e" in "$real"/*) say "pid ${p#/proc/}: $e" ;; esac
 	done
 }

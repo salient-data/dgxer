@@ -112,8 +112,18 @@ check() {
 		spid=$!
 		sleep 0.2
 	fi
+	if [ "${PARENT_DGXER:-}" = 1 ]; then
+		# As `dgxer update` runs it: install.sh's parent is the install's own dgxer (here a copy of sh at that path,
+		# which runs install.sh as a child and waits).
+		par=$C/home/.local/share/dgxer/versions/$SEED_CURRENT/qwen4/bin/dgxer
+		rm -f "$par"
+		cp "$(command -v sh)" "$par"
+		chmod 755 "$par"
+	fi
 	before=$(snapshot "$C/home")
-	if [ -n "${PIPE:-}" ]; then
+	if [ "${PARENT_DGXER:-}" = 1 ]; then
+		set -- "$par" -c '/bin/sh "$0" "$@"; rc=$?; exit $rc' "$INSTALL" "$@"
+	elif [ -n "${PIPE:-}" ]; then
 		# As `curl ... | sh -s -- ARGS`: the script arrives on stdin.
 		set -- /bin/sh -c 'cat "$0" | /bin/sh -s -- "$@"' "$INSTALL" "$@"
 	else
@@ -198,6 +208,10 @@ check dry-uninstall-nothing 0 --dry-run --uninstall
 (SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 SEED_RUNNING=1 check refuse-running-upgrade 1 --dry-run --version v1.1.1)
 (SEED_VERSIONS="v1.1 v1.1.1" SEED_CURRENT=v1.1.1 SEED_PREVIOUS=v1.1 SEED_RUNNING=1 check refuse-running-rollback 1 --dry-run --rollback)
 (SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 SEED_RUNNING=1 check refuse-running-uninstall 1 --dry-run --uninstall)
+# Run by the install's own dgxer (dgxer update): that parent is not a server, so the upgrade goes ahead; a server
+# running beside it still refuses.
+(SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 PARENT_DGXER=1 check dry-upgrade-from-dgxer 0 --dry-run --version v1.1.1)
+(SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 PARENT_DGXER=1 SEED_RUNNING=1 check refuse-running-from-dgxer 1 --dry-run --version v1.1.1)
 
 # A file in PREFIX/bin that install.sh did not make is never replaced.
 C=$WORK/refuse-foreign-file

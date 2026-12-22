@@ -1,6 +1,7 @@
-//! The dgxer binary's native commands, without a GPU: the container backend refuses to run (v1.5), the native dry
-//! runs print the per-model build and the native prepare, and `status` and `stop` act on a run record (here for a
-//! `sleep` process standing in for a server).
+//! The dgxer binary's commands, without a GPU: the container backend against a fake `docker` (its image and build
+//! fingerprint checks, and stop and status on a container record), the native dry runs print the per-model build and
+//! the native prepare, and `status` and `stop` act on a run record (here for a `sleep` process standing in for a
+//! server).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -25,6 +26,9 @@ fn dgxer(d: &Path, args: &[&str]) -> Output {
         .env("XDG_STATE_HOME", d.join("state"))
         .env("XDG_CONFIG_HOME", d.join("config"))
         .env_remove("CARGO_TARGET_DIR")
+        // Fixed, so the build dry run's remap flags do not depend on the machine running the test.
+        .env("CARGO_HOME", "/h/.cargo")
+        .env("RUSTUP_HOME", "/h/.rustup")
         .output()
         .unwrap()
 }
@@ -33,19 +37,128 @@ fn text(o: &Output) -> (String, String) {
     (String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
 }
 
+/// A fake `docker` on PATH (no test runs the real one): it logs its arguments to <d>/docker.log and answers from
+/// files in <d>/fake: `image` (the `image inspect` line, else "No such image"), `state` (the `inspect` line of a
+/// container, else "No such object"), `daemon-down` (every call fails as with the daemon stopped). `stop` writes
+/// "false" into the state line's first field.
+fn fake_docker(d: &Path) -> PathBuf {
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(d.join("fake")).unwrap();
+    let f = d.join("fake");
+    let script = format!(
+        r#"#!/bin/bash
+echo "$*" >> {log}
+F={f}
+[[ -e $F/daemon-down ]] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock." >&2; exit 1; }}
+case "$1 $2" in
+  "image inspect") [[ -s $F/image ]] && {{ cat $F/image; exit 0; }}; echo "Error: No such image: ${{@: -1}}" >&2; exit 1 ;;
+  "inspect -f") [[ -s $F/state ]] && {{ cat $F/state; exit 0; }}; echo "Error: No such object: ${{@: -1}}" >&2; exit 1 ;;
+esac
+case "$1" in
+  stop) sed -i 's/^true /false /' $F/state; echo "${{@: -1}}"; exit 0 ;;
+  rm) exit 0 ;;
+esac
+echo "fake docker: unexpected: $*" >&2; exit 9
+"#,
+        log = d.join("docker.log").display(),
+        f = f.display()
+    );
+    let p = bin.join("docker");
+    std::fs::write(&p, script).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f
+}
+
+fn dgxer_fake(d: &Path, args: &[&str]) -> Output {
+    let path = format!("{}:{}", d.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+    Command::new(env!("CARGO_BIN_EXE_dgxer"))
+        .args(args)
+        .current_dir(d)
+        .env("PATH", path)
+        .env("XDG_STATE_HOME", d.join("state"))
+        .env("XDG_CONFIG_HOME", d.join("config"))
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap()
+}
+
 #[test]
-fn container_backend_runs_nothing_in_this_version() {
+fn container_stages_need_the_image_and_its_build_fingerprint() {
     let d = scratch("container");
-    for stage in ["build", "prepare", "start"] {
-        let o = dgxer(&d, &[stage, "--backend", "container"]);
+    let f = fake_docker(&d);
+    // No image on the host: prepare and start refuse and say how to get one; nothing is pulled without --pull.
+    for stage in ["prepare", "start"] {
+        let mut args = vec![stage, "--backend", "container", "--image", "dgxer:t"];
+        let r = repo();
+        if stage == "prepare" {
+            args.extend(["--repo", r.to_str().unwrap()]);
+        }
+        let o = dgxer_fake(&d, &args);
         let (_, err) = text(&o);
         assert!(!o.status.success(), "{stage}");
-        assert!(err.contains("runs from v1.5"), "{stage}: {err}");
+        assert!(err.contains("the image dgxer:t is not on this host: build it (dgxer build --backend container) or pass --pull"), "{stage}: {err}");
     }
-    // Its dry run still prints the Docker commands.
-    let o = dgxer(&d, &["build", "--backend", "container", "--dry-run"]);
-    assert!(o.status.success());
-    assert!(text(&o).0.contains("tools/build-engine-image.sh"));
+    let log = std::fs::read_to_string(d.join("docker.log")).unwrap();
+    assert!(!log.contains("pull") && !log.contains("run "), "{log}");
+    // An image built with other build settings for the model is refused before anything runs.
+    std::fs::write(f.join("image"), format!("sha256:aa {{\"dgxer.recipe.qwen4.build_fp\":\"{}\",\"dgxer.model.families\":\"qwen4,qwen38\"}}\n", "0".repeat(64))).unwrap();
+    let o = dgxer_fake(&d, &["start", "--backend", "container", "--image", "dgxer:t"]);
+    let (_, err) = text(&o);
+    assert!(!o.status.success());
+    assert!(err.contains("image dgxer:t was built with other build settings for qwen4"), "{err}");
+    // --image applies to the container backend only.
+    let o = dgxer_fake(&d, &["start", "--image", "dgxer:t"]);
+    assert!(text(&o).1.contains("--image and --pull apply to --backend container only"));
+    // The dry runs: the image build, and the hardened start with its GPU-hidden settings check.
+    let o = dgxer_fake(&d, &["build", "--backend", "container", "--dry-run", "--image", "dgxer:t"]);
+    assert_eq!(text(&o).0.trim(), "TAG=dgxer:t tools/build-image.sh");
+    let o = dgxer_fake(&d, &["start", "--backend", "container", "--dry-run", "--image", "dgxer:t"]);
+    let out = text(&o).0;
+    assert!(out.contains("# check (the settings, with the GPU hidden)\ndocker run --rm --runtime runc -e NVIDIA_VISIBLE_DEVICES=void "), "{out}");
+    assert!(out.contains("docker run -d --gpus all --name dgxer-qwen4 --label dgxer.run=qwen4 "), "{out}");
+    assert!(out.contains(" --read-only ") && out.contains(" --cap-drop ALL ") && out.contains("dgxer:t --config /etc/dgxer/serve.toml"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn stop_acts_on_the_recorded_container_and_keeps_the_record_when_docker_cannot_answer() {
+    let d = scratch("cstop");
+    let f = fake_docker(&d);
+    let id = "c".repeat(64);
+    let rec = format!(
+        r#"{{"recipe":"qwen4","pid":0,"exe":"dgxer:t","host":"127.0.0.1","port":1,"log":null,"config":"/c","started":1,"container":"{id}","image_id":"sha256:aa"}}"#
+    );
+    let dir = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rp = dir.join("qwen4.json");
+    std::fs::write(&rp, &rec).unwrap();
+    // docker down: stop changes nothing and the record stays.
+    std::fs::write(f.join("daemon-down"), "").unwrap();
+    std::fs::write(f.join("state"), "true sha256:aa qwen4 999999\n").unwrap();
+    let o = dgxer_fake(&d, &["stop", "--recipe", "qwen4"]);
+    let (_, err) = text(&o);
+    assert!(!o.status.success());
+    assert!(err.contains("Cannot connect to the Docker daemon") && err.contains("the record stays"), "{err}");
+    assert!(rp.exists());
+    std::fs::remove_file(f.join("daemon-down")).unwrap();
+    // Another image under the recorded id: not the recorded server; nothing is stopped.
+    std::fs::write(f.join("state"), "true sha256:bb qwen4 999999\n").unwrap();
+    let o = dgxer_fake(&d, &["status", "--json"]);
+    assert!(text(&o).0.contains("not the recorded container"), "{}", text(&o).0);
+    // The recorded container: status says running, stop stops it by its id and removes the record.
+    std::fs::write(f.join("state"), "true sha256:aa qwen4 999999\n").unwrap();
+    let o = dgxer_fake(&d, &["status", "--json"]);
+    let out = text(&o).0;
+    assert!(out.contains("\"state\": \"running\"") && out.contains(&id), "{out}");
+    let o = dgxer_fake(&d, &["stop", "--recipe", "qwen4"]);
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{err}");
+    assert!(out.contains("stopped qwen4"), "{out}");
+    assert!(!rp.exists());
+    let log = std::fs::read_to_string(d.join("docker.log")).unwrap();
+    assert!(log.contains(&format!("stop -t 60 {id}")) && log.contains(&format!("rm {id}")), "{log}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -57,19 +170,73 @@ fn native_is_the_default_and_its_dry_runs_name_the_per_model_build_and_prepare()
     let (out, err) = text(&o);
     assert!(o.status.success(), "{err}");
     let t = r.join("target-qwen4");
+    let flags = format!(
+        "'--remap-path-prefix=/h/.cargo=/cargo --remap-path-prefix=/h/.rustup=/rustup --remap-path-prefix={}=/dgxer --remap-path-prefix={}=/dgxer/target'",
+        r.display(),
+        t.display()
+    );
+    let cf = format!(
+        "'-ffile-prefix-map=/h/.cargo=/cargo -ffile-prefix-map=/h/.rustup=/rustup -ffile-prefix-map={}=/dgxer -ffile-prefix-map={}=/dgxer/target'",
+        r.display(),
+        t.display()
+    );
     assert_eq!(
         out.lines().collect::<Vec<_>>(),
         [
-            format!("DGX_MODEL=qwen4 CARGO_TARGET_DIR={} cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda", t.display()),
-            format!("DGX_MODEL=qwen4 CARGO_TARGET_DIR={} cargo build --release --locked -p dgx-loader --example weights", t.display()),
+            format!("DGX_MODEL=qwen4 CARGO_TARGET_DIR={} RUSTFLAGS={flags} CFLAGS={cf} CXXFLAGS={cf} cargo build --release --locked -p dgx-serving --bin dgx-serve-cuda", t.display()),
+            format!("DGX_MODEL=qwen4 CARGO_TARGET_DIR={} RUSTFLAGS={flags} CFLAGS={cf} CXXFLAGS={cf} cargo build --release --locked -p dgx-loader --example weights", t.display()),
         ]
     );
+    // A CARGO_ENCODED_RUSTFLAGS in the caller's environment would replace the remap flags: a real build refuses it.
+    let o = Command::new(env!("CARGO_BIN_EXE_dgxer"))
+        .args(["build", "--repo", r.to_str().unwrap()])
+        .current_dir(&d)
+        .env("XDG_STATE_HOME", d.join("state"))
+        .env("XDG_CONFIG_HOME", d.join("config"))
+        .env("CARGO_ENCODED_RUSTFLAGS", "-Copt-level=1")
+        // No cargo on PATH: without the refusal this fails at "starting cargo" instead of building.
+        .env("PATH", &d)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).1.contains("CARGO_ENCODED_RUSTFLAGS is set"), "{}", text(&o).1);
     let o = dgxer(&d, &["prepare", "--dry-run", "--repo", r.to_str().unwrap(), "--weights-bin", "/x/w", "--set", "prepare.out=/w/q4"]);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{err}");
     assert_eq!(out.trim(), format!("{}/tools/prepare-weights.sh --native --weights-bin /x/w --checkpoint qwen4 --out /w/q4", r.display()));
     let o = dgxer(&d, &["prepare", "--dry-run", "--recipe", "qwen4-bf16", "--repo", r.to_str().unwrap(), "--weights-bin", "/x/w", "--set", "prepare.out=/w/b"]);
     assert!(text(&o).0.contains("--checkpoint qwen4 --dense bf16 --out /w/b"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--image-binaries` (tools/build-image.sh): the dry run adds dgx-serve and the dgxer CLI after the plain build's two
+/// commands, with the same flags; any other stage or backend refuses it.
+#[test]
+fn image_binaries_adds_two_builds_with_the_same_flags_and_only_for_a_native_build() {
+    let d = scratch("image");
+    let r = repo();
+    let rs = r.to_str().unwrap();
+    let plain = text(&dgxer(&d, &["build", "--dry-run", "--repo", rs, "--recipe", "qwen38"])).0;
+    let o = dgxer(&d, &["build", "--dry-run", "--repo", rs, "--recipe", "qwen38", "--image-binaries"]);
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{err}");
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    assert_eq!(lines[..2], plain.lines().collect::<Vec<_>>()[..]);
+    let env_of = |l: &str| l.split(" cargo build ").next().unwrap().to_string();
+    for (l, tail) in lines[2..].iter().zip(["-p dgx-server --bin dgx-serve", "-p dgx-cli --bin dgxer"]) {
+        assert!(l.ends_with(&format!("cargo build --release --locked {tail}")), "{l}");
+        assert_eq!(env_of(l), env_of(lines[0]));
+    }
+    for args in [
+        &["prepare", "--dry-run", "--image-binaries"][..],
+        &["start", "--dry-run", "--image-binaries"],
+        &["build", "--dry-run", "--backend", "container", "--image-binaries"],
+    ] {
+        let o = dgxer(&d, args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(text(&o).1.contains("--image-binaries applies to dgxer build --backend native only"), "{args:?}: {}", text(&o).1);
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

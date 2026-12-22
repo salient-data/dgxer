@@ -121,7 +121,8 @@ bad=""
 [[ "$tok_t" == /* ]] && { has_arg --tokenizer "$tok_t" || bad="$bad no---tokenizer-$tok_t"; }
 [[ "$tpl_t" == /* ]] && { has_arg --chat-template "$tpl_t" || bad="$bad no---chat-template-$tpl_t"; }
 has_arg --model qwen4-35b-nvidia || bad="$bad no---model-qwen4-35b-nvidia"
-if [[ -z "$bad" ]]; then pass T3 "serve-engine.sh mounts TOKENIZER and CHAT_TEMPLATE read-only and passes them"
+has_arg --restart no && [[ " ${W[*]} " == *" --restart no --init --network host "* ]] || bad="$bad no---init"
+if [[ -z "$bad" ]]; then pass T3 "serve-engine.sh mounts TOKENIZER and CHAT_TEMPLATE read-only and passes them; docker's init is PID 1 (--init)"
 else fail T3 "serve-engine.sh dry run:$bad"; fi
 
 # --- T4 ----------------------------------------------------------------------------------------------------------
@@ -199,7 +200,9 @@ else
     fail T8 "native tokenizer command missing"
   elif ! grep -qF -- "DGX_CHECKPOINT=$Q4_SNAP $TMP/bin/fake-weights cold $TMP/out/packed/qwen4-35b-nvidia-8e5a3e90.dgxw.partial" <<<"$N8"; then
     fail T8 "native pack command missing"
-  elif ! grep -qF "native dgx-weights sha256:$wsha" <<<"$N8"; then fail T8 "the log does not name the dgx-weights sha256"
+  # Since v1.5 a native pack names its packer as the container's does ("dgx-weights sha256:<sha>", no "native "
+  # prefix), so the two backends' markers agree for the same binary.
+  elif ! grep -qF "dgx-weights sha256:$wsha" <<<"$N8" || grep -qF "native dgx-weights sha256:" <<<"$N8"; then fail T8 "the log does not name the dgx-weights sha256 in the v1.5 form"
   elif [[ "$(grep '^weights.env: ' <<<"$N8")" != "$(grep '^weights.env: ' <<<"$DRY_OUT")" ]]; then
     fail T8 "native weights.env differs from the container dry run's"
   else pass T8 "--native runs the same steps on host paths, the pack with --weights-bin; weights.env unchanged"; fi
@@ -217,6 +220,68 @@ else
   elif [[ -e "$TMP/out9/prepare" ]]; then fail T9 "the refused run wrote $TMP/out9/prepare"
   elif (( U9_RC != 64 )); then fail T9 "--weights-bin without --native exited $U9_RC, want 64"
   else pass T9 "--native without dgx-weights stops at the preflight; --weights-bin needs --native"; fi
+fi
+
+# --- T10: the pack step's refusal while a dgxer server is live (--check-servers) ----------------------------------------
+# Each kind of live server alone makes --check-servers exit 2 and name it; none (and a stale run record) exits 0. A
+# stub docker answers `docker ps` per case; the native servers are copies of sleep; the run records live in a scratch
+# XDG_STATE_HOME. Needs no snapshot. A real dgx-serve-cuda running on this host fails the "none" case (it is live).
+mkdir -p "$TMP/b10" "$TMP/state/dgxer/run"
+cat > "$TMP/b10/docker" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == ps ]] || exit 1
+if [[ "$*" == *"label=dgxer.run"* ]]; then [[ "${T10_MODE:-}" == label ]] && echo dgxer-qwen4; exit 0; fi
+[[ "${T10_MODE:-}" == legacy ]] && echo dgxer-engine
+[[ "${T10_MODE:-}" == label ]] && echo dgxer-qwen4
+exit 0
+STUB
+chmod +x "$TMP/b10/docker"
+check10() { # name, mode, want rc, want text
+  local out rc
+  out="$(T10_MODE="$2" XDG_STATE_HOME="$TMP/state" PATH="$TMP/b10:/usr/bin:/bin" bash "$PREP" --check-servers 2>&1)"; rc=$?
+  if (( rc != $3 )) || ! grep -qF -- "$4" <<<"$out"; then fail T10 "$1: rc $rc (want $3): $out"; return 1; fi
+  return 0
+}
+cp /bin/sleep "$TMP/b10/my-server"; cp /bin/sleep "$TMP/b10/dgx-serve-cuda-t10"
+"$TMP/b10/my-server" 300 & P_REC=$!
+ok10=1
+check10 none "" 0 "no dgxer server is live" || ok10=0
+check10 label label 2 "a dgxer server container is running (dgxer-qwen4)" || ok10=0
+check10 legacy legacy 2 "container dgxer-engine is running" || ok10=0
+printf '{"recipe":"qwen4","pid":%s,"exe":"/nonexistent/dgx-serve-cuda","host":"127.0.0.1","port":8100}\n' "$P_REC" > "$TMP/state/dgxer/run/qwen4.json"
+check10 stale-record "" 0 "no dgxer server is live" || ok10=0
+printf '{\n  "recipe": "qwen4",\n  "pid": %s,\n  "exe": "%s",\n  "host": "127.0.0.1"\n}\n' "$P_REC" "$(readlink -f "$TMP/b10/my-server")" > "$TMP/state/dgxer/run/qwen4.json"
+check10 record "" 2 "names a live server (pid $P_REC" || ok10=0
+rm -f "$TMP/state/dgxer/run/qwen4.json"
+"$TMP/b10/dgx-serve-cuda-t10" 300 & P_NAT=$!
+check10 native "" 2 "a dgxer server runs natively (pid $P_NAT" || ok10=0
+kill "$P_REC" "$P_NAT" 2>/dev/null; wait "$P_REC" "$P_NAT" 2>/dev/null
+check10 none-after "" 0 "no dgxer server is live" || ok10=0
+(( ok10 )) && pass T10 "--check-servers refuses a labelled container, the legacy name, a live run record and a native dgx-serve-cuda; passes none and a stale record"
+
+# --- T11: the image packages line runs grep in the image (--entrypoint grep; the default entrypoint prints usage) ------
+# A stub docker answers the packer label, prints the two packages.tsv rows only when run with --entrypoint grep, and
+# fails every other run, so the prepare stops at hub-verify (exit 5) after logging the line.
+if [[ ! -d "$Q4_SNAP" ]]; then skip T11 "no snapshot"
+else
+  mkdir -p "$TMP/b11"
+  cat > "$TMP/b11/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$(dirname "$0")/calls.log"
+case "$1" in
+  image) printf '%064d\n' 7; exit 0 ;;
+  run) if [[ " $* " == *" --entrypoint grep "* ]]; then
+         printf 'python3\t3.12.3-0ubuntu2.1\tarm64\tea79\npython3-numpy\t1:1.26.4+ds-6ubuntu1\tarm64\t3c2a\n'; exit 0; fi
+       exit 1 ;;
+esac
+exit 1
+STUB
+  chmod +x "$TMP/b11/docker"
+  N11="$(PATH="$TMP/b11:/usr/bin:/bin" HF_HUB_CACHE="$(dirname "$(dirname "$(dirname "$Q4_SNAP")")")" bash "$PREP" --checkpoint qwen4 --image dgxer:test --out "$TMP/o11" 2>&1)"
+  if ! grep -qF '== image packages: python3 3.12.3-0ubuntu2.1 arm64 ea79;python3-numpy 1:1.26.4+ds-6ubuntu1 arm64 3c2a;' <<<"$N11"; then
+    fail T11 "no image packages line with both rows: $(grep -m1 'image packages' <<<"$N11")"
+  elif ! grep -q -- '--network none --entrypoint grep dgxer:test -E' "$TMP/b11/calls.log"; then fail T11 "the packages run does not pass --entrypoint grep"
+  else pass T11 "the image packages line runs grep in the image with --entrypoint grep and logs both rows"; fi
 fi
 
 exit "$FAILED"

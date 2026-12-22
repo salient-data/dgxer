@@ -81,27 +81,49 @@ fn main() {
 
     // One translation unit, so one module holds every kernel and nvcc needs
     // no device link step.
-    let unity = out_dir.join("dgx_kernels.cu");
+    //
+    // Path-independent output: nvcc records the input file's name in the fatbin and, with
+    // -lineinfo, each source directory in the line tables. Absolute paths there
+    // would name the build machine's user and make the binary depend on where
+    // the tree and the target live. So nvcc runs in OUT_DIR on relative names
+    // only: the unity file `dgx_kernels.cu`, and the sources through the
+    // symlink `OUT_DIR/kernels` (the preprocessor keeps the name it was given;
+    // it does not resolve symlinks).
+    let link = out_dir.join("kernels");
+    match fs::symlink_metadata(&link) {
+        Ok(m) if m.file_type().is_symlink() => fs::remove_file(&link).unwrap(),
+        Ok(_) => panic!("{} exists and is not a symlink", link.display()),
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(&kernel_dir, &link).unwrap();
     let body: String = sources
         .iter()
         .filter(|p| p.extension().unwrap() == "cu")
-        .map(|p| format!("#include \"{}\"\n", p.display()))
+        .map(|p| format!("#include \"kernels/{}\"\n", p.file_name().unwrap().to_str().unwrap()))
         .collect();
-    fs::write(&unity, body).unwrap();
+    fs::write(out_dir.join("dgx_kernels.cu"), body).unwrap();
 
+    // No line tables: -lineinfo puts nvcc's working directory, an absolute path, in
+    // the line tables, and nvcc 13.0 has no prefix map for device code. So a
+    // release build has no line tables; the SASS is the same with or without
+    // them. DGX_KERNELS_LINEINFO=1 adds them back for profiling (Nsight source
+    // view), at the cost of a binary that names its build directory.
+    println!("cargo:rerun-if-env-changed=DGX_KERNELS_LINEINFO");
+    let lineinfo = env::var("DGX_KERNELS_LINEINFO").is_ok_and(|v| v == "1");
+    if lineinfo {
+        println!("cargo:warning=DGX_KERNELS_LINEINFO=1: the kernels carry line tables naming {}", out_dir.display());
+    }
     let fatbin = out_dir.join("dgx_kernels.fatbin");
     let nvcc = cuda_home.join("bin/nvcc");
     run(Command::new(&nvcc)
+        .current_dir(&out_dir)
         .arg("-fatbin")
         .arg(format!("-gencode={gencode}"))
-        .args(["-O3", "-std=c++17", "-lineinfo", "-Xptxas=-warn-spills"])
+        .args(["-O3", "-std=c++17", "-Xptxas=-warn-spills"])
+        .args(lineinfo.then_some("-lineinfo"))
         .arg(&model)
         .args(&defines)
-        .arg("-I")
-        .arg(&kernel_dir)
-        .arg("-o")
-        .arg(&fatbin)
-        .arg(&unity));
+        .args(["-I", "kernels", "-o", "dgx_kernels.fatbin", "dgx_kernels.cu"]));
 
     check_sass(&cuda_home.join("bin/cuobjdump"), &fatbin);
 }

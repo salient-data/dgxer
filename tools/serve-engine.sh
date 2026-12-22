@@ -6,12 +6,13 @@
 # answers 200; follow the boot with `docker logs -f $NAME`.
 #
 #   set -a; . "$W/weights.env"; set +a        # written by tools/prepare-weights.sh
-#   IMAGE=dgxer-engine:local ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
+#   IMAGE=dgxer:v1.5 ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
 #     DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
 #     API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 #
 # Variables:
-#   IMAGE       dgxer-engine:<tag>                  (required; tools/build-engine-image.sh)
+#   IMAGE       the release image dgxer:<release>  (required; tools/build-image.sh). The model's server is
+#               /opt/dgxer/<model>/dgx-serve-cuda in it, the model following from MODEL_REV
 #   ENGINE      mock | cuda                          (default mock; cuda serves the model)
 #   PACKED      packed weight file (.dgxw), ENGINE=cuda only (weights.env sets it)
 #   MOCK        echo | echo-eos                      (default echo)
@@ -52,7 +53,7 @@
 # at a time.
 set -euo pipefail
 
-IMAGE="${IMAGE:?IMAGE is required (tools/build-engine-image.sh prints one)}"
+IMAGE="${IMAGE:?IMAGE is required (tools/build-image.sh prints one)}"
 ENGINE="${ENGINE:-mock}"
 PACKED="${PACKED:-}"
 MOCK="${MOCK:-echo}"
@@ -75,25 +76,32 @@ fi
 [[ -f "$MODEL_HOST/snapshots/$MODEL_REV/config.json" ]] || { echo "ERROR: no checkpoint at $MODEL_HOST/snapshots/$MODEL_REV" >&2; exit 3; }
 
 case "$MODEL_REV" in
-  8e5a3e908c39c939720386f56dccabdcc4da79d1) MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}" ;;
-  *) MODEL_NAME="${MODEL_NAME:-qwen3.8-flash-next}" ;;
+  8e5a3e908c39c939720386f56dccabdcc4da79d1) MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}"; FAMILY=qwen4 ;;
+  *) MODEL_NAME="${MODEL_NAME:-qwen3.8-flash-next}"; FAMILY=qwen38 ;;
 esac
 ARGS=(--host "$BIND_HOST" --port "$PORT" --checkpoint "/hfrepo/snapshots/$MODEL_REV"
       --model "$MODEL_NAME" --max-model-len "$MAXLEN")
-DOCKER=(docker run -d --name "$NAME" --restart no --network host --ipc host --ulimit memlock=-1:-1
-        -v "$MODEL_HOST:/hfrepo:ro")
+# Hardened as `dgxer start --backend container` runs it: a read-only root with a small /tmp in memory, no
+# capabilities, no new privileges, the caller's uid:gid. The label marks the container as a dgxer server. The host's
+# network (BIND_HOST decides who can reach it), but the container's own IPC namespace: the server uses no shared memory.
+# --init: docker's init is PID 1 and forwards SIGTERM, so `docker stop` ends the server at once (it has no handler).
+DOCKER=(docker run -d --name "$NAME" --label "dgxer.run=$FAMILY" --restart no --init --network host
+        --ulimit memlock=-1:-1 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m -e HOME=/tmp --cap-drop ALL
+        --security-opt no-new-privileges --user "$(id -u):$(id -g)" -v "$MODEL_HOST:/hfrepo:ro")
 case "$ENGINE" in
   mock)
+    # The API server with the mock engine (the image's default entrypoint only prints its usage).
+    DOCKER+=(--entrypoint "/opt/dgxer/$FAMILY/dgx-serve")
     ARGS+=(--engine mock --mock "$MOCK" --mock-delay-ms "$MOCK_DELAY_MS") ;;
   cuda)
     [[ -n "$PACKED" && -f "$PACKED" ]] || { echo "ERROR: ENGINE=cuda needs PACKED=<file.dgxw> (got '${PACKED}')" >&2; exit 3; }
-    # The GPU engine is its own binary (dgx-serve-cuda), in the same image. It reads
+    # The GPU engine is its own binary, one per model in the image (/opt/dgxer/<model>/dgx-serve-cuda). It reads
     # weights and PLE rows with io_uring, which Docker's default seccomp profile
     # blocks (io_uring_setup: EPERM): docker/seccomp-io-uring.json is that default
     # profile plus io_uring_setup, io_uring_enter and io_uring_register.
     SECCOMP="$(cd "$(dirname "$0")/.." && pwd)/docker/seccomp-io-uring.json"
     DOCKER+=(--gpus all -v "$(dirname "$PACKED"):/packed:ro" --security-opt "seccomp=$SECCOMP"
-             --entrypoint /usr/local/bin/dgx-serve-cuda)
+             --entrypoint "/opt/dgxer/$FAMILY/dgx-serve-cuda")
     ARGS+=(--packed "/packed/$(basename "$PACKED")" --lanes "$LANES" --snapshots "$SNAPSHOTS" --kv-tokens "$KV_TOKENS")
     # The dense precision (experimental bf16 opt-in): Qwen4 only; the server checks that the pack matches.
     case "${DENSE_PRECISION:-fp8}" in

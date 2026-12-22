@@ -67,7 +67,10 @@ fn touch(p: &Path) {
 /// A scratch tree: a Hub-style checkpoint directory, a prepared-weights directory with its `weights.env`, and an
 /// API key under a scratch HOME.
 fn fixture(tag: &str, family: &str, repo: &str, revision: &str, dense: &str) -> Fixture {
-    let root = std::env::temp_dir().join(format!("dgxer-parity-{tag}-{}", std::process::id()));
+    // One directory per call: tests run in parallel and several run the same recipe (each removes its own at the end).
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("dgxer-parity-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let home = root.join("home");
     let weights = root.join("w");
@@ -96,6 +99,23 @@ fn fixture(tag: &str, family: &str, repo: &str, revision: &str, dense: &str) -> 
 fn split_docker(words: &[String], image: &str) -> (Vec<String>, Vec<String>) {
     let i = words.iter().position(|w| w == image).unwrap_or_else(|| panic!("no image {image} in {words:?}"));
     (words[..i].to_vec(), words[i + 1..].to_vec())
+}
+
+/// Docker's words as a sorted list of `flag value` and lone-flag entries: the same flags in any order compare equal.
+fn flag_set(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i].starts_with('-') && i + 1 < words.len() && !words[i + 1].starts_with('-') {
+            out.push(format!("{} {}", words[i], words[i + 1]));
+            i += 2;
+        } else {
+            out.push(words[i].clone());
+            i += 1;
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Removes `flag VALUE` pairs whose value matches `pred`, returning the removed values.
@@ -130,8 +150,9 @@ fn normalized(printed: &[Printed], schema: &Schema) -> BTreeMap<String, Option<S
 }
 
 /// Runs one case and returns the settings that differ (empty when the two configurations agree). `extra` is one
-/// `--set` applied to the recipe only, for the negative check.
-fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>) -> Vec<String> {
+/// `--set` applied to the recipe only, and `script_extra` variables given to the script only (PASS_ENV is appended
+/// to), for the negative checks.
+fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>, script_extra: &[(&str, &str)]) -> Vec<String> {
     let readme = std::fs::read_to_string(repo_root().join("README.md")).unwrap();
     let q = quickstart(&readme, readme_repo).unwrap();
     let st = Store::load(None).unwrap();
@@ -158,14 +179,23 @@ fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>) -
     for (k, v) in &q.serve_env {
         env.insert(k.clone(), v.replace("$HOME", &fx.home.display().to_string()));
     }
+    for (k, v) in script_extra {
+        let v = match (*k, env.get(*k)) {
+            ("PASS_ENV", Some(old)) if !old.is_empty() => format!("{old} {v}"),
+            _ => v.to_string(),
+        };
+        env.insert(k.to_string(), v);
+    }
     env.insert("DRY_RUN".into(), "1".into());
     let out = Command::new("bash").arg("tools/serve-engine.sh").current_dir(repo_root()).env_clear().envs(&env).output().unwrap();
     assert!(out.status.success(), "serve-engine.sh: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout.lines().last().unwrap();
-    let image = plan::engine_image(&family);
+    // One image for every model (v1.5): the README's IMAGE, used by the script and by dgxer alike.
+    let image = q.serve_env.iter().find(|(k, _)| k == "IMAGE").map(|(_, v)| v.clone()).expect("README sets IMAGE");
     let (mut s_docker, s_args) = split_docker(&unquote_words(line), &image);
-    let passed = take_pairs(&mut s_docker, "-e", &|_| true);
+    // PASS_ENV's variables are bare names (-e NAME); -e HOME=/tmp is part of the hardened container and stays.
+    let passed = take_pairs(&mut s_docker, "-e", &|v| !v.contains('='));
     let s_env: Vec<(String, String)> = passed.iter().map(|k| (k.clone(), env.get(k).cloned().unwrap_or_default())).collect();
     let s_settings = print_config(&bin, &s_args, &s_env).unwrap();
 
@@ -173,7 +203,7 @@ fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>) -
     let home = fx.home.display().to_string();
     let lookup = move |k: &str| (k == "HOME").then(|| home.clone());
     let ctx = Context { repo: repo_root(), env: &lookup, serve_bin: None };
-    let p = plan::start_plan(&r, &ctx, Backend::Container, Some(&we)).unwrap();
+    let p = plan::start_plan(&r, &ctx, Backend::Container, Some(&we), &image).unwrap();
     std::fs::write(&p.serve_toml_path, &p.serve_toml).unwrap();
     let (mut c_docker, c_args) = split_docker(&p.cmd.argv, &image);
     assert_eq!(c_args, vec!["--config", plan::C_SERVE_TOML]);
@@ -181,7 +211,12 @@ fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>) -
     assert_eq!(take_pairs(&mut c_docker, "-v", &|v| v == mount), vec![mount.clone()]);
     let c_settings = print_config(&bin, &["--config".into(), p.serve_toml_path.display().to_string()], &[]).unwrap();
 
-    assert_eq!(c_docker, s_docker, "{recipe}: docker flags and mounts");
+    // The seccomp profile's path differs (dgxer writes its built-in copy to the state directory; the script names the
+    // tree's docker/seccomp-io-uring.json); each names exactly one.
+    let sc = |w: &str| w.starts_with("seccomp=");
+    assert_eq!(take_pairs(&mut c_docker, "--security-opt", &sc).len(), 1, "{recipe}: dgxer's seccomp");
+    assert_eq!(take_pairs(&mut s_docker, "--security-opt", &sc).len(), 1, "{recipe}: the script's seccomp");
+    assert_eq!(flag_set(&c_docker), flag_set(&s_docker), "{recipe}: docker flags and mounts");
     let (s, c) = (normalized(&s_settings, &schema), normalized(&c_settings, &schema));
     assert_eq!(s.len(), schema.settings.len(), "{recipe}: the script's --print-config lists every setting");
     let differ: Vec<String> = s
@@ -194,7 +229,7 @@ fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>) -
 }
 
 fn assert_same(recipe: &str, readme_repo: &str, dense: &str) {
-    let differ = run_case(recipe, readme_repo, dense, None);
+    let differ = run_case(recipe, readme_repo, dense, None, &[]);
     assert!(differ.is_empty(), "{recipe}: settings differ:\n{}", differ.join("\n"));
 }
 
@@ -219,11 +254,16 @@ fn qwen4_bf16_matches_serve_engine() {
 #[test]
 #[ignore = "needs both serve binaries; tools/check-recipes.sh runs it"]
 fn a_changed_setting_is_caught() {
-    let differ = run_case("qwen4", "nvidia/Qwen4-35B-NVFP4", "fp8", Some("serve.lanes=4"));
+    let differ = run_case("qwen4", "nvidia/Qwen4-35B-NVFP4", "fp8", Some("serve.lanes=4"), &[]);
     assert_eq!(differ.len(), 1, "{differ:?}");
     assert!(differ[0].starts_with("lanes: serve-engine.sh Some(\"8\"), dgxer Some(\"4\")"), "{differ:?}");
-    let differ = run_case("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local", "fp8", Some("serve.lane_cap=unset"));
+    let differ = run_case("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local", "fp8", Some("serve.lane_cap=unset"), &[]);
     assert!(differ.iter().any(|d| d.starts_with("lane_cap:")), "{differ:?}");
+    // A variable passed to the script's container only (a bare-name -e, which the flag comparison strips as PASS_ENV)
+    // still shows: its value reaches the script's settings and not dgxer's.
+    let differ = run_case("qwen4", "nvidia/Qwen4-35B-NVFP4", "fp8", None, &[("PASS_ENV", "DGX_COPY"), ("DGX_COPY", "0")]);
+    assert_eq!(differ.len(), 1, "{differ:?}");
+    assert!(differ[0].starts_with("copy: serve-engine.sh Some(\"false\"), dgxer Some(\"true\")"), "{differ:?}");
 }
 
 #[test]

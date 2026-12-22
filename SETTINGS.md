@@ -184,7 +184,7 @@ The server serves one of two checkpoints. Weight preparation chooses it; no serv
 - `tools/prepare-weights.sh --checkpoint fp4local`, the default: `nvidia/Qwen3.8-Flash-Next-FP4-Local` at revision
   `b9ce18a6887e18c089fdea8509a33e63429a3300`;
 - `tools/prepare-weights.sh --checkpoint nvfp4`: `nvidia/Qwen3.8-Flash-Next-NVFP4` at revision
-  `fc694b54fb0174e0913e6adf86691ef85a4ead47`.
+  `fc694b54fb0174e0913e6adf86691ef85a4ead47`. This path is not supported pending licence review.
 
 The script refuses any other value and prints the checkpoint and revision it prepares. It writes `weights.env`,
 whose `MODEL_HOST`, `MODEL_REV` and `PACKED` give `tools/serve-engine.sh` the `checkpoint` and `packed` settings
@@ -354,7 +354,7 @@ file does not accept them, and `--print-config` does not list them:
 
 The constants below size host-mapped structs, shared-memory arrays or kernel templates, so each one stays a
 build constant. To change one, edit the constant and its mirror. The kernels are compiled by
-`crates/kernels/build.rs`, which reads two build options:
+`crates/kernels/build.rs`, which reads three build options:
 
 - `DGX_KERNELS_GENCODE` (default `arch=compute_121a,code=sm_121a`): the `-gencode` value.
 - `DGX_KERNELS_DEFINES` (default unset): `NAME=VALUE` items separated by spaces or commas, each passed to nvcc
@@ -364,6 +364,13 @@ build constant. To change one, edit the constant and its mirror. The kernels are
   - `MOE_PF_PREFETCH` (default 6, kernels/moe_prefill.cu:53).
 
   Unset, the nvcc command is the same as before. These three set occupancy and pipelining.
+- `DGX_KERNELS_LINEINFO` (default unset; since v1.5): `1` compiles the kernels with `-lineinfo`, for a profiler's
+  source view. Release builds have no line tables, because nvcc 13.0 writes its absolute working directory into them
+  and has no prefix map for device code. A build with `1` therefore names its build directory and does not reproduce
+  a published hash (README, "Reproducing a release binary"). The SASS is the same either way.
+
+`dgxer build` sets `RUSTFLAGS`, `CFLAGS` and `CXXFLAGS` to path maps, replacing the caller's values, and
+refuses to build while `CARGO_ENCODED_RUSTFLAGS` is set.
 
 | Constant | Value | Source | Why it is fixed |
 |---|---|---|---|

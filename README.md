@@ -1,10 +1,10 @@
-# dgxer
+# dgxer, by Salient Data
 
-dgxer is a native Rust and CUDA inference engine for one NVIDIA DGX Spark. Its kernels are hand-written for the
+Salient Data's dgxer is a native Rust and CUDA inference engine for one NVIDIA DGX Spark. Its kernels are hand-written for the
 Spark's GB10 GPU (sm_121a). It serves two models, one per build (`DGX_MODEL`, see [Build](#build)):
 
 - **Qwen3.8-Flash-Next** (`DGX_MODEL=qwen38`): the text tower, from NVIDIA's `nvidia/Qwen3.8-Flash-Next-FP4-Local`
-  checkpoint (or `nvidia/Qwen3.8-Flash-Next-NVFP4`). The routed experts are NVFP4. The attention, GDN and
+  checkpoint. The routed experts are NVFP4. The attention, GDN and
   shared-expert layers run as 128x128-block FP8.
 - **Qwen4-35B-A3B** (`DGX_MODEL=qwen4`): from NVIDIA's `nvidia/Qwen4-35B-NVFP4` checkpoint. The routed experts are
   NVFP4. The checkpoint's BF16 weights outside the routed experts run as FP8 by default (`qwen4_dense_precision`
@@ -13,7 +13,7 @@ Spark's GB10 GPU (sm_121a). It serves two models, one per build (`DGX_MODEL`, se
 Both speculate with the checkpoint's MTP head and with copy drafts, and cache prefixes and finished turns. One
 process answers the OpenAI and Anthropic HTTP APIs.
 
-dgxer is distributed as source. You build the binaries and the two container images on your own Spark, with your
+dgxer is distributed as source. You build the binaries, or the one container image, on your own Spark, with your
 own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separately (see [Model](#model)).
 
 - [Prerequisites](#prerequisites)
@@ -22,7 +22,7 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 - [Quickstart](#quickstart)
 - [API](#api)
 - [Known limits](#known-limits)
-- [Images: why there are two](#images-why-there-are-two)
+- [The image: one for every model](#the-image-one-for-every-model)
 - [Model](#model)
 - [Tests](#tests)
 - [License and notices](#license-and-notices)
@@ -35,6 +35,7 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 | OS and driver | DGX OS or Ubuntu 24.04 on aarch64, with the NVIDIA driver. |
 | Build tools | Rust 1.95.0 through `rustup`: `rust-toolchain.toml` pins it, and rustup installs it on the first build if it is missing. And the NVIDIA CUDA Toolkit 13.0 at `/usr/local/cuda` (set `CUDA_HOME` for another path). The CUDA Toolkit is NVIDIA's, under NVIDIA's license; install it yourself. |
 | Shell tools | `curl` and `openssl`, which the Quickstart uses. |
+| Python | `python3`, which `dgxer prepare` runs on the host. Preparing the FP4-Local checkpoint also needs NumPy: `sudo apt install python3-numpy`. The container image has both. |
 | Containers | Docker with the NVIDIA Container Toolkit: `docker run --rm --gpus all ubuntu:24.04 true` must work. |
 | Memory | dgxer takes about 100 GiB of the 121 GiB, so keep other processes under about 15 GiB while it serves. The pack step of weight preparation needs 90 GiB MemAvailable. |
 | Disk | 95.2 GiB for the Hub checkpoint plus 197.5 GiB for the prepared weights, about 293 GiB in all. `prepare-weights.sh` checks for the outputs plus 2% and 4 GiB before it starts. After preparation you can delete the Hub checkpoint: the server reads only the prepared files. Rerunning `prepare-weights.sh` needs it again. With NVIDIA's NVFP4 checkpoint instead: 123.6 GiB for the Hub checkpoint, which the server keeps reading, plus 71.4 GiB (76,620,234,752 bytes) for the packed file. |
@@ -45,24 +46,45 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 
 **One-line install.** `curl -fsSL https://dgxer.com/install.sh | sh` builds the newest release from source on the
 Spark and installs it under your prefix (default `~/.local`). Run `sh install.sh --help`, or read the script's header,
-for `--version`, `--prefix`, `--model`, `--dry-run`, `--uninstall` and `--rollback`. To build by hand instead:
+for `--version`, `--prefix`, `--model`, `--dry-run`, `--uninstall` and `--rollback`.
 
-A build serves one model, and `DGX_MODEL` picks it: `qwen38` or `qwen4`. A build without it, or with any other
-value, stops with one line naming `DGX_MODEL`. From the repository root, on the Spark, build the model you serve:
+> Salient Data develops DGXER independently for use with NVIDIA DGX Spark. No sponsorship or endorsement by NVIDIA or
+> the Qwen team is implied. NVIDIA, DGX, DGX Spark and CUDA are trademarks of NVIDIA Corporation. Salient Data licenses
+> its own DGXER contributions under Apache License 2.0. Third-party components retain their respective licenses. Users
+> obtain model checkpoints separately and are responsible for the applicable model terms.
+
+**Updating.** `dgxer update --check` reads the release tags once and prints the installed and newest releases; it
+changes nothing and sends nothing. `dgxer update` builds the newest release (`--version vX.Y` for another,
+older ones included). It uses the published installer, install.sh from the repository's main branch, and prints
+that installer's commit and sha256. The new release is built beside the installed one, which stays in place if the
+build fails. Afterwards `dgxer update` lists the recipes whose build or prepare settings changed, so you know which
+need `dgxer prepare` again. `dgxer update --rollback` switches back to the previous release without a rebuild.
+Model weights and prepared packs are never touched.
+- Update refuses while a server that `dgxer start` started is running; `--restart` stops those servers and starts
+  them again afterwards.
+- It also refuses while `${XDG_STATE_HOME:-~/.local/state}/dgxer/NO-BUILDS` exists. Create that file to keep updates
+  from building during a job that needs the machine to itself.
+
+To build by hand instead:
+
+The release image holds every model. From the repository root, on the Spark:
 
 ```bash
-# Qwen3.8-Flash-Next
-DGX_MODEL=qwen38 PREP=1 TAG=dgxer-engine:qwen38 tools/build-engine-image.sh
-
-# Qwen4-35B-A3B
-DGX_MODEL=qwen4 PREP=1 TAG=dgxer-engine:qwen4 tools/build-engine-image.sh
+tools/build-image.sh        # at a release tag: dgxer:v1.5 (the tag's name); anywhere else: dgxer:dev
 ```
 
-Each run builds `dgx-serve`, `dgx-serve-cuda` and `dgx-weights` in release mode, then two images from the same
-tree: the server image (`TAG`, here `dgxer-engine:qwen38`) and the weight-preparation image (`TAG` with
-`dgxer-prep` in place of `dgxer-engine`, here `dgxer-prep:qwen38`). Every build compiles the kernels for its model
-and takes a while; both runs use the same `target/` directory, so the second recompiles everything. Both images carry `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` and the
-third-party license texts in `/opt/dgxer/`.
+For each model it builds `dgx-serve-cuda`, `dgx-weights` and `dgx-serve` the way `dgxer build` does (see
+[Reproducing a release binary](#reproducing-a-release-binary)), each model into its own `target-<model>/`. It then
+builds one image, `dgxer:<release>`, about 0.6 GB:
+- `/opt/dgxer/<model>/` holds each model's three binaries;
+- `/opt/dgxer/bin/dgxer` holds the CLI;
+- python3 and NumPy are installed from snapshot.ubuntu.com at the moment `docker/SNAPSHOT` names, with each package's
+  version and sha256 in `/opt/dgxer/packages.tsv`;
+- `/opt/dgxer/` also holds `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` and the third-party license texts.
+
+Python ships for weight preparation only: the server is one static binary per model and never runs it. The image's
+default command prints its usage and exits; `dgxer` and `tools/serve-engine.sh` name the binary to run. Each model's
+build compiles its kernels and takes a while.
 
 ## The dgxer command
 
@@ -86,15 +108,59 @@ host's `python3` and the installed `dgx-weights-<model>`, and `dgxer start` runs
 runs in the foreground in place of `dgxer`. From a source checkout, `dgxer build` builds both binaries into
 `target-<model>/`, and `prepare` and `start` run in that checkout use them.
 
+### Reproducing a release binary
+
+`dgxer build` makes its binaries independent of where you build. It maps the paths a binary would otherwise hold to
+fixed names:
+- the source tree → `/dgxer`;
+- the target directory → `/dgxer/target`;
+- Cargo's home → `/cargo`;
+- rustup's home → `/rustup`.
+
+It does this with rustc's `--remap-path-prefix` and, for C code that dependencies compile, gcc's `-ffile-prefix-map`.
+The binaries then name no directory or user of your machine. Two checkouts at different paths build the same bytes.
+
+To check a release's published `sha256` for a binary, build the same tag with the same toolchain:
+
+| What | Version |
+|---|---|
+| Rust | 1.95.0, from `rust-toolchain.toml` |
+| CUDA Toolkit | 13.0 (nvcc V13.0.88) |
+| gcc | Ubuntu 13.3.0-6ubuntu2~24.04.2, the C compiler of Ubuntu 24.04. It compiles the C code of one dependency, and its version string is in the binary. |
+| Dependencies | `Cargo.lock`, used with `--locked` |
+
+```bash
+git clone https://github.com/salient-data/dgxer && cd dgxer && git checkout <tag>
+cargo build --release --locked -p dgx-cli --bin dgxer
+target/release/dgxer build --recipe qwen4          # or --recipe qwen38
+sha256sum target-qwen4/release/dgx-serve-cuda target-qwen4/release/examples/weights
+```
+
+The build sets `RUSTFLAGS`, `CFLAGS` and `CXXFLAGS` itself, replacing any values in your environment. It refuses to run
+while `CARGO_ENCODED_RUSTFLAGS` is set. Leave `DGX_KERNELS_GENCODE`, `DGX_KERNELS_DEFINES` and `DGX_KERNELS_LINEINFO`
+unset: each changes the kernels.
+
+`DGX_KERNELS_LINEINFO=1` adds the kernels' line tables, for a profiler's source view. nvcc writes its working directory
+into them, so that build names its build directory and does not reproduce. `tools/build-image.sh` builds the image's
+binaries with `dgxer build`, so they carry the same path maps.
+
 `dgxer recipe list`, `show NAME --resolved --origin`, `diff A B` and `validate` read and check recipes; `--set
 key=value` (a `[serve]` key) or `--set section.key=value` overrides one value for one command. `build`, `prepare` and
-`start` take `--dry-run`, which prints the commands and files and runs nothing. The container backend
-(`--backend container`) prints its Docker commands with `--dry-run` only; it runs them from v1.5.
+`start` take `--dry-run`, which prints the commands and files and runs nothing.
+
+The container backend (`--backend container`) runs the same stages from the release image instead of the host's
+binaries. `build` runs `tools/build-image.sh`. `prepare` runs `tools/prepare-weights.sh` in the image. `start` runs
+the model's server in a container with a read-only root (a small `/tmp` in memory), no capabilities, no new
+privileges, and your own user and group. It first checks that the image was built with the recipe's build settings,
+and the settings themselves with the image's server and the GPU hidden. `--image REF` picks the image. The default is
+the recipe's `container.image`, else `dgxer:<release>` (`dgxer:dev` for a development build of `dgxer`). `dgxer` pulls
+an image only with `--pull`. `dgxer stop` and `dgxer status` handle these containers like native servers.
 
 ## Quickstart
 
-This Quickstart serves Qwen3.8-Flash-Next from the `DGX_MODEL=qwen38` images. To serve Qwen4-35B-A3B, build the
-`DGX_MODEL=qwen4` images and follow [Qwen4-35B-A3B](#qwen4-35b-a3b) below instead. That section lists every step it
+This Quickstart serves Qwen3.8-Flash-Next from the release image `dgxer:v1.5` (see [Build](#build); a build
+outside a release tag is `dgxer:dev`, so use that name instead). To serve Qwen4-35B-A3B, follow
+[Qwen4-35B-A3B](#qwen4-35b-a3b) below instead. That section lists every step it
 needs, with the same step numbers as this one.
 
 Run every step from the repository root. `W` holds the prepared weights; pick a disk with about 205 GiB free.
@@ -108,7 +174,7 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6887e18c089fde
 
 # 2. Prepare the weights: verify the download, decode its CSF scales, repack the PLE table, write the packed file.
 #    Resumable: rerun the same command after an interruption. Logs go to $W/prepare/.
-tools/prepare-weights.sh --image dgxer-prep:qwen38 --out "$W"
+tools/prepare-weights.sh --image dgxer:v1.5 --out "$W"
 
 # 3. An API key, in a file outside the repository, readable only by you.
 install -d -m 0700 ~/.config/dgxer
@@ -118,7 +184,7 @@ install -d -m 0700 ~/.config/dgxer
 #    Then wait until GET /health answers 200: at most 30 minutes. The wait fails (returns non-zero, with a message)
 #    if the container exits or the time runs out, so a script with `set -e` stops there.
 set -a; . "$W/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer-engine:qwen38 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.5 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer() {  # wait_dgxer CONTAINER
@@ -143,7 +209,7 @@ step fails after step 4, stop the server with `docker rm -f dgxer-qwen38` before
 
 What the steps do:
 
-- `tools/prepare-weights.sh` (with the default `--checkpoint fp4local`) runs four steps, each inside the prep image:
+- `tools/prepare-weights.sh` (with the default `--checkpoint fp4local`) runs four steps, each inside the image:
   1. **hub-verify** hashes the 33 Hub files against `tools/weights/fp4local-b9ce18a6.manifest`.
      `--skip-hub-verify` skips the hashing and keeps the size check.
   2. **decode** runs `tools/csf_decode.py`. It decodes the checkpoint's CSF-compressed NVFP4 scales into standard
@@ -172,7 +238,10 @@ What the steps do:
   `BIND_HOST`, `EXTRA_ARGS`, `PASS_ENV`, `API_KEY_FILE`), and `SETTINGS.md` explains the server settings
   (`--pack-admission`, `DGX_LANE_CAP`, `DGX_COPY`, `DGX_PLE_ROWS`).
 
-### NVIDIA's NVFP4 checkpoint instead
+### NVIDIA's NVFP4 checkpoint (not supported pending licence review)
+
+**This path is not supported pending licence review.** The code stays in dgxer, but this release does not support or recommend it. Use
+`nvidia/Qwen3.8-Flash-Next-FP4-Local` (above) or Qwen4-35B-A3B instead.
 
 dgxer can also serve `nvidia/Qwen3.8-Flash-Next-NVFP4` at revision `fc694b54fb0174e0913e6adf86691ef85a4ead47`. The
 engine runs the same kernels on it: the routed experts are NVFP4, and the pack step turns the checkpoint's BF16
@@ -196,7 +265,7 @@ hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54fb0174e0913e6adf8
 
 # 2. Verify the download and write the packed file (71.4 GiB). The packed file records revision fc694b54, and the
 #    server refuses it with any other checkpoint. Resumable, like Quickstart step 2.
-tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer-prep:qwen38 --out "$WN"
+tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.5 --out "$WN"
 
 # 4. Serve, with this weights.env, then wait until GET /health answers 200 (the wait fails on an exited container
 #    or after 30 minutes). weights.env sets MODEL_HOST to the checkpoint's directory in the Hugging Face cache. It
@@ -204,7 +273,7 @@ tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer-prep:qwen38 --out "$WN
 #    DGX_PLE_ROWS; the empty value clears a rows path that an FP4-Local weights.env sourced earlier may have left in
 #    the shell.
 set -a; . "$WN/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer-engine:qwen38 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.5 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer() {  # wait_dgxer CONTAINER
@@ -225,7 +294,7 @@ new one stops every client that uses the old key. Step 5, the first request, is 
 
 dgxer serves Qwen4-35B-A3B from `nvidia/Qwen4-35B-NVFP4` at revision `8e5a3e908c39c939720386f56dccabdcc4da79d1`.
 That one checkpoint holds everything the server reads: the weights, the tokenizer files and the chat template
-(`tokenizer-compat/chat_template.jinja`). Build the `DGX_MODEL=qwen4` images first (see [Build](#build)), and stop
+(`tokenizer-compat/chat_template.jinja`). Build the image first (see [Build](#build)), and stop
 a running Qwen3.8 server (`docker rm -f dgxer-qwen38`): one fits in memory at a time. Give the preparation its own
 `--out` directory, with about 25 GiB free. Run every step from the repository root. The steps keep the Quickstart's
 numbers.
@@ -240,7 +309,7 @@ hf download nvidia/Qwen4-35B-NVFP4 --revision 8e5a3e908c39c939720386f56dccabdcc4
 
 # 2. Prepare the weights: verify the download, convert the tokenizer, write the packed file (22.6 GB). Resumable,
 #    like Quickstart step 2.
-tools/prepare-weights.sh --checkpoint qwen4 --image dgxer-prep:qwen4 --out "$W4"
+tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.5 --out "$W4"
 
 # 3. The API key, as in Quickstart step 3. It is shared by both models: if ~/.config/dgxer/api-key exists, this
 #    keeps it, because a new key stops every client that uses the old one.
@@ -251,7 +320,7 @@ tools/prepare-weights.sh --checkpoint qwen4 --image dgxer-prep:qwen4 --out "$W4"
 #    weights.env also sets TOKENIZER and CHAT_TEMPLATE, which serve-engine.sh mounts read-only, and the server's
 #    model name follows from MODEL_REV: qwen4-35b-nvidia.
 set -a; . "$W4/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer-engine:qwen4 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.5 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer() {  # wait_dgxer CONTAINER
   for i in $(seq 360); do
@@ -279,7 +348,7 @@ Qwen4 needs none of the Quickstart's tuning variables: `--pack-admission`, `DGX_
 the built-in defaults on both models (`SETTINGS.md`), and Qwen4 reads its PLE rows from the checkpoint, so it needs no
 `DGX_PLE_ROWS`.
 
-What step 2 does, inside the prep image like the Qwen3.8 steps:
+What step 2 does, inside the image like the Qwen3.8 steps:
 
 1. **hub-verify** hashes the 27 Hub files against `tools/weights/qwen4-nvfp4-8e5a3e90.manifest`.
 2. **tokenizer** runs `tools/qwen4_tokenizer.py` (standard-library Python), without the GPU or the network. It
@@ -292,7 +361,7 @@ What step 2 does, inside the prep image like the Qwen3.8 steps:
 **BF16 dense weights (experimental).** FP8 is the default and the tested configuration. To keep the checkpoint's
 BF16 weights outside the routed experts in BF16 instead, prepare a second weights directory with `--dense bf16` and
 serve from its weights.env:
-`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer-prep:qwen4 --out /data/dgxer-weights-qwen4-bf16`.
+`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.5 --out /data/dgxer-weights-qwen4-bf16`.
 Its packed file, `qwen4-35b-nvidia-8e5a3e90-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
 correspondingly more memory. Its weights.env sets `DENSE_PRECISION=bf16`, which `tools/serve-engine.sh` passes to the
 server as `--qwen4-dense-precision bf16`. The server refuses a BF16 pack served as FP8, and an FP8 pack served as
@@ -316,6 +385,10 @@ BF16. This option may change or be removed in a later release.
   request gives. `/v1/chat/completions` and `/v1/completions` report the server's `--model` name in the response;
   `/v1/messages` and `/v1/responses` echo the name the request sent. So Claude Code, which asks for Claude model
   names, gets Qwen3.8-Flash-Next or Qwen4-35B-A3B, whichever the server runs, under the name it asked for.
+  The echo is compatibility behaviour only: the model that answers is always the one the server serves (`GET
+  /v1/models` and the startup line name it), never the model the request named. When you show dgxer's output to
+  other people, name the served model, and do not present the output as coming from the model or vendor the request
+  named.
 
 ## API
 
@@ -438,11 +511,11 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
 
 ## Known limits
 
-- **One box, one GPU, a model per build.** A build serves the model `DGX_MODEL` named, and one server runs at a
-  time.
+- **One box, one GPU, a model per server.** Each model has its own server binary (`dgx-serve-cuda-<model>` when
+  installed, `/opt/dgxer/<model>/dgx-serve-cuda` in the image), and one server runs at a time.
   - **Qwen3.8-Flash-Next** (`DGX_MODEL=qwen38`): `nvidia/Qwen3.8-Flash-Next-FP4-Local` at revision `b9ce18a6` by
-    default, or `nvidia/Qwen3.8-Flash-Next-NVFP4` at `fc694b54` (see
-    [NVIDIA's NVFP4 checkpoint instead](#nvidias-nvfp4-checkpoint-instead)). The packed file records the revision,
+    default. (`nvidia/Qwen3.8-Flash-Next-NVFP4` at `fc694b54` is not supported pending licence review: see
+    [NVIDIA's NVFP4 checkpoint](#nvidias-nvfp4-checkpoint-not-supported-pending-licence-review).) The packed file records the revision,
     and the server refuses a pack from any other.
   - **Qwen4-35B-A3B** (`DGX_MODEL=qwen4`): `nvidia/Qwen4-35B-NVFP4` at revision `8e5a3e90` only, with the
     `tokenizer.json` that `tools/qwen4_tokenizer.py` writes (see
@@ -460,23 +533,30 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
   `--max-model-len 262144`: the server keeps the rest for the decoding rounds in flight. A prompt that fills the
   usable context is refused as `prompt is too long: N tokens > M maximum`.
 
-## Images: why there are two
+## The image: one for every model
 
-`tools/build-engine-image.sh` with `PREP=1` builds two images from the same commit:
+`tools/build-image.sh` builds one image, `dgxer:<release>`, with every model's binaries and the preparation tools
+(Ubuntu 24.04, `python3` and `python3-numpy`). Earlier releases built a server image and a separate preparation image
+per model. One image is smaller in total and needs one build.
 
-- the server image: Ubuntu 24.04 with `dgx-serve` and `dgx-serve-cuda`;
-- the prep image: the same base with `dgx-weights`, `csf_decode.py`, `ple_repack_nvfp4.py`, and Ubuntu's `python3`
-  and `python3-numpy`.
+Python ships for weight preparation only. The server never runs it, and `dgxer start --backend container` runs the
+server so that it could not change the image anyway:
+- **Read-only root.** The container's file system is read-only, with a 64 MiB `/tmp` in memory.
+- **No privileges.** No capabilities, no new privileges (setuid binaries do nothing), and your own user and group.
+- **Read-only weights.** The checkpoint, the packed file, the tokenizer, the template, the API key and the config
+  file are mounted read-only.
+- **Host-local by default.** The container uses the host's network, and the server listens on `127.0.0.1` unless you
+  set `host`, so only this machine can reach it. It has its own IPC namespace: the server shares no memory with
+  other processes.
 
-The server image stays minimal for these reasons:
+Preparation runs as your user too, and writes only to its `--out` directory.
 
-- **Attack surface.** The server listens on the network for weeks at a time. Python has no part in serving, so the
-  server image carries no interpreter.
-- **Privileges.** Preparation writes about 200 GiB to a host directory. The server mounts the weights read-only.
-- **Lifecycle.** Preparation runs once per checkpoint revision; serving runs continuously.
+The server reads only packed files whose layout version matches its own. `prepare-weights.sh` keeps an existing pack
+when the same `dgx-weights` made it. With another `dgx-weights`, it keeps the pack only if its sha256 is listed in
+`tools/weights/packs.tsv` for that preparation, and otherwise packs again.
 
-The server reads only packed files whose layout version matches its own. Build both images in one run, from one
-commit. `prepare-weights.sh` redoes the pack step when a different prep image made the existing pack.
+`/opt/dgxer/pins.tsv` lists the sha256 of every binary in the image. It checks integrity (a file changed after the
+build), not authenticity: it was written by whoever built the image.
 
 ## Model
 
@@ -485,8 +565,8 @@ dgxer does not include model weights. You download them from Hugging Face and us
 - **Served checkpoint:** [`nvidia/Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local)
   at revision `b9ce18a6887e18c089fdea8509a33e63429a3300`, under the NVIDIA Open Model Agreement. Its model card
   identifies the base model's terms.
-- **Alternative served checkpoint, and the reference tests' checkpoint** (see
-  [NVIDIA's NVFP4 checkpoint instead](#nvidias-nvfp4-checkpoint-instead) and [Tests](#tests)):
+- **Alternative checkpoint, not supported pending licence review, and the reference tests' checkpoint** (see
+  [NVIDIA's NVFP4 checkpoint](#nvidias-nvfp4-checkpoint-not-supported-pending-licence-review) and [Tests](#tests)):
   [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) at revision
   `fc694b54fb0174e0913e6adf86691ef85a4ead47`, under the NVIDIA Open Model License.
 - **Base model:** Qwen3.8-Flash-Next, under the Qwen Community License 1.0.

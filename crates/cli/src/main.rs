@@ -5,7 +5,8 @@
 //! qwen4-bf16 (experimental). User recipes live in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/NAME.toml` and may
 //! extend another recipe. `build`, `prepare` and `start` run a recipe on the native backend (the host's own binaries;
 //! `stop`, `status` and `doctor` go with them); with `--dry-run` they print the commands instead, for either backend.
-//! The container backend prints its commands only (`--dry-run`); it runs them from v1.5.
+//! The container backend runs them from the one release image, dgxer:<release>. `update` builds and switches to
+//! another release with the published installer (install.sh), and `update --rollback` switches back.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -14,7 +15,7 @@ use dgx_cli::plan::{self, Backend, Cmd as PlanCmd, Context};
 use dgx_cli::recipe::{RecipeFile, Resolved, SECTIONS, stage_of, value_text};
 use dgx_cli::settings::Tool;
 use dgx_cli::store::{DEFAULT_RECIPE, Store, user_dir};
-use dgx_cli::{aligned, lock, settings};
+use dgx_cli::{aligned, lock, settings, update};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -73,6 +74,41 @@ enum Cmd {
         #[arg(long)]
         serve_bin: Option<PathBuf>,
     },
+    /// Update dgxer to another release (the newest by default), or check for one (--check), or switch back to the
+    /// previous one (--rollback). Builds with the published install.sh, beside the installed release; switches
+    /// only after the build succeeds. Never touches model weights or prepared packs.
+    Update(UpdateArgs),
+}
+
+#[derive(clap::Args)]
+struct UpdateArgs {
+    /// Read the release tags (one git ls-remote) and print the installed and newest; change nothing.
+    #[arg(long, conflicts_with_all = ["version", "rollback", "restart"])]
+    check: bool,
+    /// The release to install, older ones included (default: the newest release tag).
+    #[arg(long)]
+    version: Option<String>,
+    /// Switch back to the previously installed release, without a rebuild.
+    #[arg(long, conflicts_with = "version")]
+    rollback: bool,
+    /// Stop the running dgxer servers first, and start them again with the new release afterwards.
+    #[arg(long)]
+    restart: bool,
+    /// --restart: seconds to wait for each server to exit after SIGTERM.
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// The install's prefix (default: the one this dgxer was installed under).
+    #[arg(long)]
+    prefix: Option<PathBuf>,
+    /// Answer yes to the installer's questions.
+    #[arg(long)]
+    yes: bool,
+    /// Print the installer's steps; build and change nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// List the recipes whose build or prepare fingerprint differs between two release trees (used by update).
+    #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], hide = true, exclusive = true)]
+    compare: Option<Vec<PathBuf>>,
 }
 
 #[derive(Subcommand)]
@@ -136,10 +172,16 @@ struct StageArgs {
     /// The recipe. Default: qwen4.
     #[arg(long, default_value = DEFAULT_RECIPE)]
     recipe: String,
-    /// native: the host's own binaries. container: Docker images; this version prints their commands only
-    /// (--dry-run).
+    /// native: the host's own binaries. container: the release image dgxer:<release> (one image for every model).
     #[arg(long, value_enum, default_value = "native")]
     backend: BackendArg,
+    /// container: the image. Default: the recipe's container.image, else dgxer:<release> (dgxer:dev for a
+    /// development build of this CLI).
+    #[arg(long)]
+    image: Option<String>,
+    /// container: pull the image when it is not on this host (dgxer never pulls without it).
+    #[arg(long)]
+    pull: bool,
     #[arg(long = "set", value_name = "KEY=VALUE")]
     set: Vec<String>,
     /// Print the commands and files; run nothing.
@@ -159,12 +201,17 @@ struct StageArgs {
     #[arg(long)]
     redo: Option<String>,
     /// start: run the server in the background, logging to the state directory, and return once /health
-    /// answers 200. Without it the server runs in the foreground in place of dgxer.
+    /// answers 200. Without it the server runs in the foreground in place of dgxer. The container backend always
+    /// runs in the background (docker logs shows its log).
     #[arg(long)]
     detach: bool,
     /// start --detach: seconds to wait for /health.
     #[arg(long, default_value_t = 1800)]
     wait: u64,
+    /// build (native): also build the two binaries the release image ships, the API server dgx-serve and this CLI,
+    /// with the same flags (tools/build-image.sh uses it).
+    #[arg(long)]
+    image_binaries: bool,
 }
 
 fn env(k: &str) -> Option<String> {
@@ -199,6 +246,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Stop { recipe, all, timeout, force } => stop_cmd(recipe.as_deref(), all, Duration::from_secs(timeout), force),
         Cmd::Status { recipe, json } => status_cmd(recipe.as_deref(), json),
         Cmd::Doctor { recipe, set, repo, serve_bin } => doctor_cmd(&recipe, &set, repo.as_deref(), serve_bin.as_deref()),
+        Cmd::Update(a) => update_cmd(a),
     }
 }
 
@@ -437,17 +485,18 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
         BackendArg::Container => Backend::Container,
         BackendArg::Native => Backend::Native,
     };
-    if backend == Backend::Container && !a.dry_run {
-        bail!(
-            "{stage} --backend container runs from v1.5; this version runs the native backend (the default), and \
-             --backend container --dry-run prints the container commands"
-        );
+    if a.image_binaries && (stage != "build" || backend != Backend::Native) {
+        bail!("--image-binaries applies to dgxer build --backend native only");
     }
+    if backend == Backend::Native && (a.image.is_some() || a.pull) {
+        bail!("--image and --pull apply to --backend container only");
+    }
+    let image = plan::image_ref(&r, a.image.as_deref(), env!("DGXER_BUILD_VERSION"));
     let family = r.family()?.to_string();
     // A dry run works without a source tree (it shows the paths it would use); a native run needs one for build and
     // prepare.
     let repo = match (backend, stage) {
-        (Backend::Native, "build" | "prepare") if !a.dry_run => Some(repo_for(a.repo.as_deref())?),
+        (_, "build" | "prepare") if !a.dry_run => Some(repo_for(a.repo.as_deref())?),
         (Backend::Native, _) => repo_for(a.repo.as_deref()).ok(),
         _ => None,
     };
@@ -456,9 +505,23 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
     if backend == Backend::Native && !a.dry_run {
         let ctx = Context { repo: ctx_repo, env: &env, serve_bin: None };
         return match stage {
-            "build" => native_build(&family, repo.as_deref().unwrap(), target.as_deref().unwrap()),
+            "build" => native_build(&family, repo.as_deref().unwrap(), target.as_deref().unwrap(), a.image_binaries),
             "prepare" => native_prepare(&r, &ctx, &a, repo.as_deref().unwrap(), target.as_deref()),
             _ => native_start(&r, &ctx, &a, target.as_deref()),
+        };
+    }
+    if backend == Backend::Container && !a.dry_run {
+        let ctx = Context { repo: ctx_repo, env: &env, serve_bin: None };
+        return match stage {
+            "build" => {
+                eprintln!("dgxer: building the image {image} (every model: tools/build-image.sh)");
+                run_cmd(&plan::build_plan(&r, backend, &image)?, repo.as_deref().unwrap())
+            }
+            "prepare" => {
+                image_info(&image, a.pull)?;
+                run_cmd(&plan::prepare_plan(&r, &ctx, &image)?, repo.as_deref().unwrap())
+            }
+            _ => container_start(&r, &ctx, &a, &image),
         };
     }
     // --dry-run.
@@ -470,14 +533,14 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
     };
     let ctx = Context { repo: ctx_repo.clone(), env: &env, serve_bin };
     match (stage, backend) {
-        ("build", Backend::Container) => println!("{}", plan::build_plan(&r, backend)?.shell()),
+        ("build", Backend::Container) => println!("{}", plan::build_plan(&r, backend, &image)?.shell()),
         ("build", Backend::Native) => {
             let t = target.unwrap_or_else(|| native::family_target(&ctx_repo, &family, env("CARGO_TARGET_DIR").as_deref()));
-            for c in native::build_cmds(&family, &t) {
+            for c in native::build_cmds(&family, &native::BuildPaths::from_env(&ctx_repo, &t, env)?, a.image_binaries)? {
                 println!("{}", c.shell());
             }
         }
-        ("prepare", Backend::Container) => println!("{}", plan::prepare_plan(&r, &ctx)?.shell()),
+        ("prepare", Backend::Container) => println!("{}", plan::prepare_plan(&r, &ctx, &image)?.shell()),
         ("prepare", Backend::Native) => {
             let wb = settings::find_tool(Tool::Weights, &family, a.weights_bin.as_deref(), target.as_deref())
                 .unwrap_or_else(|_| PathBuf::from(format!("dgx-weights-{family}")));
@@ -493,9 +556,13 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
                     None
                 }
             };
-            let p = plan::start_plan(&r, &ctx, backend, we.as_ref())?;
+            let p = plan::start_plan(&r, &ctx, backend, we.as_ref(), &image)?;
             println!("# {}", p.serve_toml_path.display());
             print!("{}", p.serve_toml);
+            if let Some(c) = &p.check {
+                println!("# check (the settings, with the GPU hidden)");
+                println!("{}", c.shell());
+            }
             println!("# start");
             println!("{}", p.cmd.shell());
         }
@@ -504,9 +571,18 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
 }
 
 /// `dgxer build --backend native`: the serve binary and the packer, into `<repo>/target-<family>`.
-fn native_build(family: &str, repo: &Path, target: &Path) -> Result<()> {
-    for c in native::build_cmds(family, target) {
+fn native_build(family: &str, repo: &Path, target: &Path, image: bool) -> Result<()> {
+    if env("CARGO_ENCODED_RUSTFLAGS").is_some() {
+        bail!("CARGO_ENCODED_RUSTFLAGS is set: it would replace the build's path remapping, so the binaries could not match a published hash; unset it and rerun");
+    }
+    for c in native::build_cmds(family, &native::BuildPaths::from_env(repo, target, env)?, image)? {
         run_cmd(&c, repo)?;
+    }
+    if image {
+        for (name, p) in native::image_binaries(target) {
+            println!("built {name}: {}", p.display());
+        }
+        return Ok(());
     }
     for t in [Tool::Serve, Tool::Weights] {
         println!("built {}", t.built(target).display());
@@ -547,7 +623,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let found = settings::find_tool(Tool::Serve, family, a.serve_bin.as_deref(), target)?;
     let bin = std::fs::canonicalize(&found).with_context(|| format!("serve binary {}", found.display()))?;
     let ctx = Context { repo: ctx.repo.clone(), env: ctx.env, serve_bin: Some(bin.clone()) };
-    let p = plan::start_plan(r, &ctx, Backend::Native, Some(&we))?;
+    let p = plan::start_plan(r, &ctx, Backend::Native, Some(&we), "")?;
     if let Some(pk) = we.get("PACKED").filter(|v| !v.is_empty()) {
         if !Path::new(pk).is_file() {
             bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --recipe {}", wpath.display(), r.name);
@@ -575,6 +651,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let inputs = lock::Inputs { serve_bin_sha256: dgx_cli::sha256::sha256_hex(&bytes), ..Default::default() };
     let lock_path = out.join(format!("{}.lock.toml", r.name));
     std::fs::write(&lock_path, lock::lock_text(r, &inputs)?).with_context(|| format!("writing {}", lock_path.display()))?;
+    let (args, cwd) = native::start_invocation();
     let mut rec = RunRecord {
         recipe: r.name.clone(),
         pid: 0,
@@ -584,6 +661,10 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         log: None,
         config: cfg.clone(),
         started: native::now_secs(),
+        container: None,
+        image_id: None,
+        args,
+        cwd,
     };
     let mut cmd = std::process::Command::new(&bin);
     cmd.args(["--config", &cfg]);
@@ -622,6 +703,130 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
             }
             Err(e.context(format!("last lines of {}:\n{}", log.display(), native::tail(&log, 20))))
         }
+    }
+}
+
+/// An image's id and labels (`docker image inspect`). A missing image is pulled with `pull`, else refused.
+fn image_info(image: &str, pull: bool) -> Result<(String, std::collections::BTreeMap<String, String>)> {
+    let inspect = || native::output_of(&["docker", "image", "inspect", "-f", "{{.Id}} {{json .Config.Labels}}", image]);
+    let line = match inspect() {
+        Some(l) => l,
+        None if pull => {
+            eprintln!("dgxer: pulling {image}");
+            let ok = std::process::Command::new("docker").args(["pull", image]).status().is_ok_and(|s| s.success());
+            if !ok {
+                bail!("docker pull {image} failed");
+            }
+            inspect().ok_or_else(|| anyhow!("{image} is still missing after docker pull"))?
+        }
+        None => bail!("the image {image} is not on this host: build it (dgxer build --backend container) or pass --pull"),
+    };
+    let (id, json) = line.trim().split_once(' ').ok_or_else(|| anyhow!("docker image inspect {image}: {line}"))?;
+    let labels: Option<std::collections::BTreeMap<String, String>> = serde_json::from_str(json).with_context(|| format!("{image}'s labels"))?;
+    Ok((id.to_string(), labels.unwrap_or_default()))
+}
+
+/// `dgxer start --backend container`: the image's build fingerprint against the recipe's, the settings checked by
+/// the image's own server with the GPU hidden, then `docker run -d` and a wait for /health.
+fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> Result<()> {
+    let family = r.family()?;
+    let (image_id, labels) = image_info(image, a.pull)?;
+    plan::check_image_labels(&labels, image, family, &lock::fingerprint(r, "build", &[]))?;
+    let out = plan::out_dir(r, ctx)?;
+    let wpath = out.join("weights.env");
+    let text = std::fs::read_to_string(&wpath)
+        .with_context(|| format!("{} not found: run dgxer prepare --backend container --recipe {} first", wpath.display(), r.name))?;
+    let we = plan::parse_weights_env(&text)?;
+    if let Some(missing) = missing_api_key_file(r)? {
+        bail!("{}", api_key_help(&missing));
+    }
+    if let Some(pk) = we.get("PACKED").filter(|v| !v.is_empty()) {
+        if !Path::new(pk).is_file() {
+            bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --backend container --recipe {}", wpath.display(), r.name);
+        }
+    }
+    let p = plan::start_plan(r, ctx, Backend::Container, Some(&we), image)?;
+    let dir = native::state_dir(&env)?;
+    let rp = RunRecord::path(&dir, &r.name);
+    if let Ok(old) = RunRecord::read(&rp) {
+        if native::liveness(&old) == Liveness::Running {
+            bail!("recipe {} already runs ({}:{}): dgxer stop --recipe {} first", r.name, old.host, old.port, r.name);
+        }
+    }
+    let name = plan::container_name(family);
+    // A container left by an earlier start keeps its name (and its log, for docker logs) until the next start.
+    if let Some(line) = native::output_of(&["docker", "inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"dgxer.run\"}}", &name]) {
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["true", ..] => bail!("a container named {name} already runs; stop it first (dgxer stop, or docker stop {name})"),
+            [_, l] if *l == family => {
+                let _ = std::process::Command::new("docker").args(["rm", &name]).stdout(std::process::Stdio::null()).status();
+            }
+            _ => bail!("a container named {name} exists and is not dgxer's (no dgxer.run={family} label); remove or rename it"),
+        }
+    }
+    let _ = std::fs::remove_file(&rp);
+    std::fs::write(&p.serve_toml_path, &p.serve_toml).with_context(|| format!("writing {}", p.serve_toml_path.display()))?;
+    let sc = p.seccomp.as_ref().ok_or_else(|| anyhow!("the container plan names no seccomp file"))?;
+    std::fs::create_dir_all(sc.parent().unwrap())?;
+    std::fs::write(sc, plan::SECCOMP_JSON).with_context(|| format!("writing {}", sc.display()))?;
+    let check = p.check.as_ref().ok_or_else(|| anyhow!("the container plan has no settings check"))?;
+    let o = std::process::Command::new(&check.argv[0]).args(&check.argv[1..]).output().context("running docker for the settings check")?;
+    if !o.status.success() {
+        bail!("{image}'s server rejects the settings: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    let pc = settings::parse_print_config(&String::from_utf8_lossy(&o.stdout));
+    let host = printed(&pc, "host").unwrap_or_else(|| "127.0.0.1".into());
+    let port: u16 = printed(&pc, "port").and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("{image} --print-config shows no port"))?;
+    if native::port_in_use(&host, port) {
+        bail!("something already listens on {}:{port}; stop it or set serve.port", native::probe_host(&host));
+    }
+    let bin_label = format!("dgxer.{family}.dgx-serve-cuda.sha256");
+    let inputs = lock::Inputs { serve_bin_sha256: labels.get(&bin_label).cloned().unwrap_or_default(), ..Default::default() };
+    let lock_path = out.join(format!("{}.lock.toml", r.name));
+    std::fs::write(&lock_path, lock::lock_text(r, &inputs)?).with_context(|| format!("writing {}", lock_path.display()))?;
+    let o = std::process::Command::new(&p.cmd.argv[0]).args(&p.cmd.argv[1..]).output().context("running docker run")?;
+    if !o.status.success() {
+        bail!("docker run failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let (args, cwd) = native::start_invocation();
+    let rec = RunRecord {
+        recipe: r.name.clone(),
+        pid: 0,
+        exe: image.to_string(),
+        host: host.clone(),
+        port,
+        log: None,
+        config: p.serve_toml_path.display().to_string(),
+        started: native::now_secs(),
+        container: Some(id.clone()),
+        image_id: Some(image_id),
+        args,
+        cwd,
+    };
+    if let Err(e) = rec.write(&dir) {
+        // Without a record, dgxer stop cannot find the container: stop it now instead of leaving it running.
+        let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
+        return Err(e.context(format!("writing the run record; removed the container {}", &id[..id.len().min(12)])));
+    }
+    let short = &id[..id.len().min(12)];
+    eprintln!("dgxer: started container {name} ({short}) from {image}; waiting for /health on {}:{port} (docker logs {name})", native::probe_host(&host));
+    let t0 = std::time::Instant::now();
+    loop {
+        if native::health(&host, port, Duration::from_secs(2)) == Some(200) {
+            println!("ready in {} s: http://{}:{port} (recipe {}, container {name}; dgxer stop --recipe {} stops it)", t0.elapsed().as_secs(), native::probe_host(&host), r.name, r.name);
+            return Ok(());
+        }
+        let state = native::liveness(&rec);
+        if state != Liveness::Running || t0.elapsed() > Duration::from_secs(a.wait) {
+            let logs = native::output_of(&["docker", "logs", "--tail", "20", &id]).unwrap_or_default();
+            let why = if state == Liveness::Running { format!("no /health 200 within {} s; the container still runs (dgxer stop --recipe {})", a.wait, r.name) } else { "the container exited".to_string() };
+            if state != Liveness::Running {
+                let _ = std::fs::remove_file(&rp);
+            }
+            bail!("{why}; docker logs {name} --tail 20:\n{logs}");
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -694,13 +899,18 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
         let state = match native::liveness(&r) {
             Liveness::Running => "running".to_string(),
             Liveness::Gone => "exited".to_string(),
+            Liveness::Other(e) if r.container.is_some() => e,
             Liveness::Other(e) => format!("exited (pid now runs {e})"),
         };
         let health = (state == "running").then(|| native::health(&r.host, r.port, Duration::from_secs(2))).flatten();
         recorded_pids.push(r.pid);
+        if let Some(p) = (state == "running").then(|| native::container_pid(&r)).flatten() {
+            recorded_pids.push(p);
+        }
         servers.push(serde_json::json!({
             "recipe": r.recipe, "state": state, "pid": r.pid, "exe": r.exe, "address": format!("{}:{}", r.host, r.port),
             "health": health, "uptime_s": native::now_secs().saturating_sub(r.started), "log": r.log, "config": r.config,
+            "container": r.container,
         }));
     }
     let unrecorded: Vec<serde_json::Value> = native::running_servers()
@@ -900,4 +1110,234 @@ fn doctor_cmd(recipe: &str, sets: &[String], repo: Option<&Path>, serve_bin: Opt
         bail!("{fails} check(s) failed");
     }
     Ok(())
+}
+
+/// The repository install.sh and update read: `DGXER_REPO_URL`, else install.sh's default.
+fn repo_url() -> String {
+    env("DGXER_REPO_URL").filter(|v| !v.is_empty()).unwrap_or_else(|| update::REPO_URL_DEFAULT.to_string())
+}
+
+/// Runs git and returns its standard output; a failure carries git's own message.
+fn git_out(args: &[&str]) -> Result<String> {
+    let o = std::process::Command::new("git").args(args).output().context("running git (is it installed?)")?;
+    if !o.status.success() {
+        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Runs the installer with `sh`; its output goes straight to the terminal.
+fn run_installer(installer: &Path, args: &[String]) -> Result<()> {
+    println!("+ sh {} {}", installer.display(), args.join(" "));
+    let st = std::process::Command::new("sh").arg(installer).args(args).status().context("running sh")?;
+    if !st.success() {
+        bail!("the installer failed ({st}); the installed release is unchanged unless it said otherwise");
+    }
+    Ok(())
+}
+
+/// Removes the update's scratch directory when dropped (the published installer is fetched into it).
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn update_cmd(a: UpdateArgs) -> Result<()> {
+    if let Some(p) = &a.compare {
+        for l in update::compare_trees(&p[0], &p[1], user_dir().as_deref())? {
+            println!("{l}");
+        }
+        return Ok(());
+    }
+    let prefix = match &a.prefix {
+        Some(p) => p.clone(),
+        None => std::env::current_exe().ok().and_then(|e| update::prefix_of_exe(&e)).ok_or_else(|| {
+            anyhow!("this dgxer was not installed by install.sh (it does not run from PREFIX/share/dgxer/versions/...): pass --prefix")
+        })?,
+    };
+    let inst = update::read_install(&prefix)?;
+    let url = repo_url();
+    if a.check {
+        // The only network use of --check: one read of the tags. Nothing is written and nothing is sent.
+        let tags = update::release_tags(&git_out(&["ls-remote", "--tags", &url])?);
+        println!("installed: {} ({})", inst.current, inst.prefix.display());
+        match tags.first() {
+            None => println!("newest tag: none at {url}"),
+            Some((t, _)) if update::version_key(t) > update::version_key(&inst.current) => {
+                println!("newest tag: {t}");
+                println!("to update: dgxer update (it installs the newest published release, which can lag the newest tag)");
+            }
+            Some((t, _)) => println!("newest tag: {t} (installed is up to date)"),
+        }
+        return Ok(());
+    }
+
+    // Running servers: refused unless --restart (a dry run changes nothing, so it only reports them).
+    let dir = native::state_dir(&env)?;
+    // A container record docker cannot answer for counts as running: it may be.
+    let mut live: Vec<(PathBuf, RunRecord)> = Vec::new();
+    for (p, r) in RunRecord::all(&dir).into_iter().filter_map(|(p, r)| r.ok().map(|r| (p, r))) {
+        match native::liveness(&r) {
+            Liveness::Running => live.push((p, r)),
+            Liveness::Other(e) if r.container.is_some() => bail!("cannot tell whether the {} container runs ({e}): fix docker, or dgxer stop --recipe {}, then update", r.recipe, r.recipe),
+            _ => {}
+        }
+    }
+    let names = live.iter().map(|(_, r)| r.recipe.as_str()).collect::<Vec<_>>().join(", ");
+    if !live.is_empty() && !a.restart {
+        if a.dry_run {
+            println!("note: dgxer servers run ({names}); the update itself would refuse without --restart");
+        } else {
+            bail!("dgxer servers run ({names}): stop them (dgxer stop --all), or pass --restart to stop them and start them again after the update");
+        }
+    }
+    // --restart starts native servers again only: the installer builds native binaries, not the release image a
+    // container server would need. Refused before anything stops.
+    if a.restart {
+        let ctr: Vec<&str> = live.iter().filter(|(_, r)| r.container.is_some()).map(|(_, r)| r.recipe.as_str()).collect();
+        if !ctr.is_empty() {
+            bail!(
+                "--restart cannot restart container servers ({}): the update builds native binaries, not the release image; stop them (dgxer stop --recipe NAME), update, build the new image (dgxer build --backend container), then start them",
+                ctr.join(", ")
+            );
+        }
+    }
+    if !a.rollback && !a.dry_run {
+        let flag = update::no_builds_flag(&env)?;
+        if flag.exists() {
+            bail!("{} exists: another job on this machine asked for no builds; run the update after it is removed", flag.display());
+        }
+    }
+
+    // The installer: the installed release's own copy for a rollback (no network), else the published one.
+    let _scratch;
+    let (installer, args) = if a.rollback {
+        let i = inst.src(&inst.current).join("install.sh");
+        if !i.is_file() {
+            bail!("{} is missing: the installed release has no installer to roll back with", i.display());
+        }
+        let mut args = vec!["--rollback".to_string(), "--prefix".into(), inst.prefix.display().to_string()];
+        if a.yes {
+            args.push("--yes".into());
+        }
+        if a.dry_run {
+            args.push("--dry-run".into());
+        }
+        (i, args)
+    } else {
+        let tags = update::release_tags(&git_out(&["ls-remote", "--tags", &url])?);
+        let tmp = inst.share.join(format!(".update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        _scratch = Scratch(tmp.clone());
+        let t = tmp.display().to_string();
+        git_out(&["init", "-q", "--bare", &t])?;
+        git_out(&["-C", &t, "fetch", "-q", "--depth", "2", &url, "refs/heads/main"])?;
+        let commit = git_out(&["-C", &t, "rev-parse", "FETCH_HEAD"])?.trim().to_string();
+        let parent = git_out(&["-C", &t, "rev-parse", "FETCH_HEAD^"]).ok().map(|s| s.trim().to_string());
+        let text = git_out(&["-C", &t, "show", "FETCH_HEAD:install.sh"])?;
+        let i = tmp.join("install.sh");
+        std::fs::write(&i, &text).with_context(|| format!("writing {}", i.display()))?;
+        println!("installer: install.sh at {url} main, commit {commit}, sha256 {}", dgx_cli::sha256::sha256_hex(text.as_bytes()));
+        // The default target is the newest published release: the installer's default, not the newest tag (a release
+        // is tagged before the installer that pins it is published).
+        let target = match &a.version {
+            Some(v) => v.clone(),
+            None => update::installer_default(&text).ok_or_else(|| anyhow!("the published installer names no default release: pass --version"))?,
+        };
+        let tag_commit = tags.iter().find(|(t, _)| *t == target).map(|(_, c)| c.clone()).ok_or_else(|| anyhow!("{url} has no tag {target}"))?;
+        if update::installer_pin(&text, &target).is_none() {
+            bail!("the published installer does not pin {target}: it is not a published release yet");
+        }
+        println!("{}", update::installer_position(&text, parent.as_deref(), &target, &tag_commit));
+        (i, update::installer_args(&inst, &target, a.yes, a.dry_run))
+    };
+
+    // Stop the running servers (--restart), then run the installer.
+    // If one fails to stop, the installer does not run, and those already stopped start again below.
+    let mut restart: Vec<RunRecord> = Vec::new();
+    let mut stop_err: Option<anyhow::Error> = None;
+    if a.restart && !a.dry_run {
+        for (p, r) in &live {
+            match native::stop(r, p, Duration::from_secs(a.timeout), false) {
+                Ok(_) => {
+                    println!("stopped {} for the update", r.recipe);
+                    restart.push(r.clone());
+                }
+                Err(e) => {
+                    stop_err = Some(e.context(format!("{} did not stop; the update did not run", r.recipe)));
+                    break;
+                }
+            }
+        }
+    }
+    let ran = match stop_err {
+        Some(e) => Err(e),
+        None => run_installer(&installer, &args),
+    };
+    if a.dry_run {
+        return ran;
+    }
+    let after = update::read_install(&prefix);
+    if let (Ok(now), Ok(())) = (&after, &ran) {
+        if now.current != inst.current {
+            println!("dgxer {} -> {}", inst.current, now.current);
+            report_fingerprints(&inst.src(&inst.current), &now.src(&now.current), &now.dgxer_bin());
+        } else {
+            println!("dgxer {} stays installed", now.current);
+        }
+    }
+
+    // Start again what was stopped, with whatever release is current now (also after a failed install, so the user's
+    // servers come back on the release they ran).
+    let mut failed = Vec::new();
+    for r in &restart {
+        let Some(args) = &r.args else {
+            let why = if r.cwd.is_some() { "its start arguments set a secret, so they were not recorded" } else { "started before v1.5, so its arguments were not recorded" };
+            println!("{}: {why}: start it again with dgxer start", r.recipe);
+            continue;
+        };
+        let mut args = args.clone();
+        if !args.iter().any(|x| x == "--detach") {
+            args.push("--detach".into());
+        }
+        let mut c = std::process::Command::new(prefix.join("bin/dgxer"));
+        c.args(&args);
+        if let Some(d) = &r.cwd {
+            c.current_dir(d);
+        }
+        println!("+ dgxer {}", args.join(" "));
+        match c.status() {
+            Ok(s) if s.success() => println!("started {} again", r.recipe),
+            Ok(s) => failed.push(format!("{} ({s})", r.recipe)),
+            Err(e) => failed.push(format!("{} ({e})", r.recipe)),
+        }
+    }
+    ran?;
+    after?;
+    if !failed.is_empty() {
+        bail!("these servers did not start again: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+/// Prints the recipes whose build or prepare fingerprint changed between two release trees. The new release's dgxer
+/// compares them, since it knows the new recipe keys; a dgxer from before v1.5 has no --compare, and this one compares.
+fn report_fingerprints(old: &Path, new: &Path, new_bin: &Path) {
+    let (o, n) = (old.display().to_string(), new.display().to_string());
+    let lines = match std::process::Command::new(new_bin).args(["update", "--compare", &o, &n]).output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect::<Vec<_>>()),
+        _ => update::compare_trees(old, new, user_dir().as_deref()),
+    };
+    match lines {
+        Ok(l) if l.is_empty() => println!("no recipe's build or prepare settings changed"),
+        Ok(l) => {
+            println!("recipes whose build or prepare settings changed (a changed prepare needs dgxer prepare again):");
+            for x in l {
+                println!("  {x}");
+            }
+        }
+        Err(e) => println!("could not compare the recipes of the two releases: {e:#}"),
+    }
 }
