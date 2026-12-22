@@ -124,6 +124,19 @@ pub enum AdmitError {
     PromptTooLong,
 }
 
+/// The scheduler's state as far as it decides an admission ([`Scheduler::state_mark`]). While the mark stays the same,
+/// a request that was refused for pages is refused again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateMark {
+    /// References to pages and snapshots taken and dropped. An entry joins or leaves the prefix cache only with one.
+    pages: u64,
+    snaps: u64,
+    /// Pages promised to running lanes: a renewal raises them without taking a page.
+    promised: usize,
+    lane_free: bool,
+}
+
+#[derive(Clone)]
 pub struct Scheduler {
     pub cfg: Config,
     pub pages: RefPool,
@@ -191,9 +204,18 @@ impl Scheduler {
         self.reserve.iter().enumerate().filter(|&(l, _)| Some(l) != lane).map(|(_, &r)| r as usize).sum()
     }
 
-    /// Makes `target` pages free (evicting cached blocks if needed); false if it cannot.
+    /// Makes `target` pages free, evicting cached blocks until there is room and no further. False, with nothing
+    /// evicted, if evicting every block would not be enough: a refused request is tried again at every
+    /// change of the pool, and other conversations keep their cached turns while it waits.
     fn room_for(&mut self, target: usize) -> bool {
-        self.pages.free_count() as usize >= target || self.cache.evict_for_pages(target as u32, &mut self.pages, &mut self.snaps)
+        self.pages.free_count() as usize >= target
+            || (self.reachable() >= target && self.cache.evict_for_pages(target as u32, &mut self.pages, &mut self.snaps))
+    }
+
+    /// Pages that are free or that evicting the whole cache would free. Pages that a lane or a prefix hit also holds
+    /// do not count: evicting their blocks frees nothing.
+    fn reachable(&self) -> usize {
+        (self.pages.free_count() + self.pages.evictable_count()) as usize
     }
 
     /// Admits request `id` with `prompt` (at least 1 token) into a free lane, reserving
@@ -450,31 +472,37 @@ impl Scheduler {
         let row = self.cfg.pages_per_lane as usize;
         let to = len + (self.limit[lane] - len).min(reserve_max_new());
         let want = ((to + round_tokens()).div_ceil(BLOCK) + 1).min(row).saturating_sub(self.page_rows[lane].len());
-        let reachable = (self.pages.free_count() + self.pages.evictable_count()) as usize;
-        if want > 0 && reachable >= want + self.promised_except(None) {
+        if want > 0 && self.reachable() >= want + self.promised_except(None) {
             self.reserve[lane] = want as u32;
         }
     }
 
-    /// Whether a request of `prompt_len` tokens with `max_new` new tokens would be admitted cold into the pages
-    /// that are free now, above every promise, without evicting anything: the backfill test for a request queued
-    /// behind one that waits for pages. It does not count evictable pages: the refused request at the front
-    /// has already evicted all of them ([`room_for`](Self::room_for) evicts until it has room or the cache is empty),
-    /// and a request that goes ahead must not cost other conversations their cached turns. A prefix hit never needs
-    /// more free pages than this counts: the pages it shares are not free ones.
-    pub fn fits_free(&self, prompt_len: usize, max_new: usize) -> bool {
+    /// Whether a request of `prompt_len` tokens with `max_new` new tokens would be admitted now, above every promise:
+    /// the backfill test for a request queued behind one that waits for pages. It evicts nothing itself, but it counts
+    /// the pages that only the cache holds, as admission does: on a server that has worked for a while nearly every
+    /// page is cached, so free pages alone would almost never do. The admission that follows evicts only what it needs.
+    /// A prefix hit needs no more than this counts: the pages it shares leave the need and the reach alike. A completion
+    /// hit also pins the partial page it copies, so one page more must be within reach when evicting is needed.
+    pub fn fits_now(&self, prompt_len: usize, max_new: usize) -> bool {
         let row = self.cfg.pages_per_lane as usize;
         let need_total = (prompt_len + round_tokens()).div_ceil(BLOCK) + 1;
         if need_total > row {
             return false;
         }
         let future = ((prompt_len + max_new.min(reserve_max_new()) + round_tokens()).div_ceil(BLOCK) + 1).min(row).saturating_sub(need_total);
-        self.pages.free_count() as usize >= need_total + future + self.promised_except(None)
+        let need = need_total + future + self.promised_except(None);
+        self.pages.free_count() as usize >= need || self.reachable() > need
     }
 
     /// Pages free now and pages promised to running lanes (for the worker's deferral line and status).
     pub fn pages_free_promised(&self) -> (usize, usize) {
         (self.pages.free_count() as usize, self.promised_except(None))
+    }
+
+    /// What decides whether a request can be admitted, in a form that is cheap to compare. Take it after a refusal: a
+    /// refused admission pins its prefix hit and lets it go again, which counts as a change.
+    pub fn state_mark(&self) -> StateMark {
+        StateMark { pages: self.pages.changes(), snaps: self.snaps.changes(), promised: self.promised_except(None), lane_free: self.lanes.free_lane().is_some() }
     }
 
     /// The pages admitting `prompt_len` tokens with `max_new` new tokens needs (prompt and a round, plus its first
@@ -1163,7 +1191,7 @@ mod tests {
         // above the lane's promise. It waits (NoPages) instead of starting.
         let long = (free - 2 - 1) * BLOCK - ROUND_TOKENS - BLOCK;
         assert!(s.admit_need(long, 1) <= free);
-        assert!(!s.fits_free(long, 1));
+        assert!(!s.fits_now(long, 1));
         assert_eq!(s.admit_reserving(2, &prompt(2, long), 1), Err(AdmitError::NoPages));
         // The lane grows through its renewed chunk without running dry.
         let end = len + RESERVE_MAX_NEW - 64;
@@ -1309,7 +1337,8 @@ mod tests {
             cow: Option<u32>,
             started: bool,
         }
-        let (mut warm_renewals, mut refused, mut hits, mut copies, mut dry) = (0, 0, 0, 0, 0);
+        let (mut warm_renewals, mut refused, mut refused_warm, mut hits, mut copies, mut dry) = (0, 0, 0, 0, 0, 0);
+        let (mut same, mut freed) = (0, 0);
         for seed in 1..=8u64 {
             let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut next = |m: usize| {
@@ -1323,8 +1352,21 @@ mod tests {
             let mut mb = Box::<Mailbox>::default();
             let mut runs: Vec<Run> = Vec::new();
             let mut turns: Vec<Vec<u32>> = Vec::new();
+            // The last refused requests, each with the state's mark after it.
+            let mut held: Vec<(StateMark, Vec<u32>, usize)> = Vec::new();
             for step in 0..500 {
                 let at = format!("seed {seed} step {step}");
+                // While the mark stays the same, a refused request is refused again; when it changed, it may be admitted.
+                for (mark, p, max_new) in &held {
+                    let again = s.clone().admit_reserving(u64::MAX, p, *max_new);
+                    if s.state_mark() == *mark {
+                        assert_eq!(again.err(), Some(AdmitError::NoPages), "{at}: admitted with the mark of its refusal");
+                        same += 1;
+                    } else {
+                        freed += again.is_ok() as usize;
+                    }
+                }
+                held.retain(|h| h.0 == s.state_mark());
                 match next(10) {
                     0..=2 if runs.len() < 2 || next(6) == 0 => {
                         // A follow-up of a finished turn, or a new prompt.
@@ -1332,16 +1374,19 @@ mod tests {
                         p.extend(prompt(next(1 << 20) as u32, 1 + next(300)));
                         let max_new = [1, 600, 20_000, 40_000, 40_000][next(5)];
                         let (n, id) = (p.len(), step as u64);
-                        let fits = s.fits_free(n, max_new);
+                        let fits = s.fits_now(n, max_new);
+                        let was = (s.cache.len(), s.pages.free_count(), s.pages.evictable_count());
                         match s.admit_reserving(id, &p, max_new) {
                             Ok(a) => {
                                 hits += (a.restored > 0) as usize;
                                 runs.push(Run { lane: a.lane, tokens: p, limit: n + max_new, restore: a.restore_from, cow: a.cow.map(|c| c.0), started: false });
                             }
                             Err(AdmitError::NoPages) => {
-                                assert!(!fits, "{at}: refused although it fits in the free pages");
-                                assert_eq!(s.cache.len(), 0, "{at}: a refusal evicts the whole cache");
+                                assert!(!fits, "{at}: refused although it fits");
+                                assert_eq!((s.cache.len(), s.pages.free_count(), s.pages.evictable_count()), was, "{at}: a refusal evicted");
                                 refused += 1;
+                                refused_warm += (was.0 > 0) as usize;
+                                held.push((s.state_mark(), p, max_new));
                             }
                             Err(_) => {}
                         }
@@ -1423,13 +1468,15 @@ mod tests {
             s.cache.clear(&mut s.pages, &mut s.snaps);
             assert_eq!((s.pages.free_count(), s.snaps.free_count(), s.pages.evictable_count()), (1500, 12, 0), "seed {seed}: all returned");
         }
-        println!("{warm_renewals} renewals over cached pages, {refused} refusals, {hits} hits, {copies} copies evicted, {dry} lanes dry past their promise");
-        assert!(warm_renewals > 20 && refused > 20 && hits > 100 && copies > 1000, "the run no longer covers its cases");
+        println!("{warm_renewals} renewals over cached pages, {refused} refusals ({refused_warm} with a warm cache), {hits} hits, {copies} copies evicted, {dry} lanes dry past their promise");
+        println!("{same} tries again with the mark of the refusal, all refused; {freed} admitted once the mark had changed");
+        assert!(warm_renewals > 20 && refused_warm > 20 && hits > 100 && copies > 1000, "the run no longer covers its cases");
+        assert!(same > 20 && freed > 5, "the run no longer covers its cases: {same} same marks, {freed} admitted after a change");
     }
 
     #[test]
     fn what_fits_the_free_pages_is_admitted_also_as_a_completion_hit() {
-        // Backfill admits a request that `fits_free` accepts. A completion hit copies a partial page and so needs one
+        // Backfill admits a request that `fits_now` accepts. A completion hit copies a partial page and so needs one
         // page more in all than a cold admission, but no more free pages: at the exact edge it is still admitted.
         let mut s = Scheduler::with_lanes(Config { pages: 400, pages_per_lane: 400, snapshots: 8 }, 8);
         let mut mb = Box::<Mailbox>::default();
@@ -1444,28 +1491,100 @@ mod tests {
         // Another lane takes free pages until the follow-up's cold need is exactly what is left.
         let spare = s.pages.free_count() as usize - s.admit_need(next.len(), 1);
         let held = s.pages.alloc_n(spare).unwrap();
-        assert!(s.fits_free(next.len(), 1));
+        assert!(s.fits_now(next.len(), 1));
         let cached = s.cache.len();
-        let b = s.admit_reserving(2, &next, 1).expect("fits_free said yes");
+        let b = s.admit_reserving(2, &next, 1).expect("fits_now said yes");
         assert_eq!((b.restored, b.cow.is_some(), s.cache.len()), (turn.len(), true, cached), "a completion hit, nothing evicted");
         s.pages.release_all(&held);
     }
 
+    /// A pool of 800 pages: 312 cached and held by nobody else, a running lane with 314 pages and 47 promised, 174 free.
+    fn a_lane_beside_a_warm_cache(mb: &mut Mailbox) -> (Scheduler, usize) {
+        let mut s = Scheduler::with_lanes(Config { pages: 800, pages_per_lane: 1200, snapshots: 24 }, 8);
+        assert_eq!(warm_cache(&mut s, mb, 20_000), 312);
+        let a = s.admit_reserving(1, &prompt(1, 20_000), 3000).unwrap();
+        s.start(mb, a.lane, LaneParams::default());
+        assert_eq!((s.pages_free_promised(), s.pages.evictable_count()), ((174, 47), 312));
+        (s, a.lane)
+    }
+
     #[test]
-    fn fits_free_counts_promises_and_never_evicts() {
+    fn a_refused_request_evicts_nothing_and_is_admitted_when_a_lane_ends() {
+        let mut mb = Box::<Mailbox>::default();
+        let (mut s, lane) = a_lane_beside_a_warm_cache(&mut mb);
+        let state = |s: &Scheduler| (s.cache.len(), s.pages.free_count(), s.pages.evictable_count(), s.snaps.free_count());
+        let before = state(&s);
+        // 471 pages, with 486 free or evictable of which 47 are promised. It is tried again and again while it waits.
+        let long = prompt(2, 30_000);
+        assert_eq!(s.admit_need(long.len(), 1), 471);
+        // A follow-up of the cached prompt: its own hit is pinned, so those 312 pages cannot be evicted for it.
+        let follow: Vec<u32> = prompt(9, 20_000).into_iter().chain(prompt(3, 30_000)).collect();
+        for i in 0..100 {
+            assert_eq!(s.admit_reserving(2, &long, 1), Err(AdmitError::NoPages));
+            assert_eq!(s.admit_reserving(3, &follow, 1), Err(AdmitError::NoPages));
+            assert_eq!(state(&s), before, "attempt {i} changed the cache or the pool");
+        }
+        // The lane ends: the request that waited is admitted, and evicts for it.
+        s.finish(&mut mb, lane);
+        s.on_applied(mb.posted);
+        assert!(s.admit_reserving(2, &long, 1).is_ok(), "starved after the lane's end");
+    }
+
+    #[test]
+    fn an_admission_evicts_no_more_than_it_needs() {
+        let mut mb = Box::<Mailbox>::default();
+        let (mut s, _) = a_lane_beside_a_warm_cache(&mut mb);
+        // 236 pages on top of 47 promised, 174 free: 109 evicted.
+        assert_eq!(s.admit_need(15_000, 1), 236);
+        assert!(s.admit_reserving(2, &prompt(2, 15_000), 1).is_ok());
+        assert_eq!((s.cache.len(), s.pages_free_promised()), (312 - 109, (47, 47)));
+    }
+
+    #[test]
+    fn a_growth_that_cannot_be_covered_evicts_nothing() {
+        // The lane past its promise needs a page, all free and evictable pages are promised to others: it fails as
+        // before, and the cache is as it was.
+        let mut mb = Box::<Mailbox>::default();
+        let (mut s, _) = a_lane_beside_a_warm_cache(&mut mb);
+        let b = s.admit_reserving(2, &prompt(2, 100), 1).unwrap();
+        s.start(&mut mb, b.lane, LaneParams::default());
+        s.reserve[0] = 10_000;
+        let cached = s.cache.len();
+        assert!(s.grow(b.lane, 1000).is_none());
+        assert_eq!(s.cache.len(), cached);
+    }
+
+    #[test]
+    fn beside_a_waiting_request_a_smaller_one_fits_into_free_and_evictable_pages() {
+        // The front request waits, and the cache holds most of the pool: a short request behind it still goes ahead,
+        // and costs the cache only what it needs. At the edge the count keeps one page for a completion hit's copy.
+        let mut mb = Box::<Mailbox>::default();
+        let (mut s, _) = a_lane_beside_a_warm_cache(&mut mb);
+        assert_eq!(s.admit_reserving(2, &prompt(2, 30_000), 1), Err(AdmitError::NoPages));
+        assert!(!s.fits_now(30_000, 1));
+        assert_eq!((s.admit_need(438 * BLOCK - 2 * BLOCK, 1), s.admit_need(438 * BLOCK - BLOCK, 1)), (438, 439));
+        assert!(s.fits_now(436 * BLOCK, 1), "438 pages and one for a copy, 439 within reach above the promises");
+        assert!(!s.fits_now(437 * BLOCK, 1));
+        assert!(s.fits_now(15_000, 1));
+        assert!(s.admit_reserving(3, &prompt(3, 15_000), 1).is_ok());
+        assert_eq!(s.cache.len(), 312 - 109);
+    }
+
+    #[test]
+    fn fits_now_counts_promises_and_never_evicts() {
         let mut s = Scheduler::with_lanes(Config { pages: 600, pages_per_lane: 600, snapshots: 24 }, 8);
-        assert!(s.fits_free(5000, 3000));
+        assert!(s.fits_now(5000, 3000));
         let _ = worst_case_four(&mut s);
         // 600 - 4 x 80 taken = 280 free, 4 x 47 promised: 92 above the promises.
         let (free, promised) = s.pages_free_promised();
         assert_eq!((free, promised), (280, 188));
         assert_eq!(s.admit_need(64 * 80, 1), 82);
-        assert!(s.fits_free(64 * 80, 1));
+        assert!(s.fits_now(64 * 80, 1));
         // The edge: 64 x 90 tokens need exactly the 92 pages above the promises; one block more does not fit.
         assert_eq!(s.admit_need(64 * 90, 1), 92);
-        assert!(s.fits_free(64 * 90, 1));
-        assert!(!s.fits_free(64 * 91, 1));
-        assert!(!s.fits_free(600 * BLOCK, 1));
+        assert!(s.fits_now(64 * 90, 1));
+        assert!(!s.fits_now(64 * 91, 1));
+        assert!(!s.fits_now(600 * BLOCK, 1));
     }
 
     #[test]
@@ -1720,6 +1839,33 @@ mod tests {
         s.cache.clear(&mut s.pages, &mut s.snaps);
         assert_eq!(s.pages.free_count(), total, "every page returns to the pool");
         assert_eq!(s.snaps.free_count(), 4, "every snapshot slot returns to the pool");
+    }
+
+    /// What one refused admission costs the worker's loop, by the length of the request's cached prefix. A reading, not a
+    /// check: `cargo test --release -p dgx-sched refusal_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing"]
+    fn refusal_cost() {
+        for blocks in [0usize, 16, 256, 1024, 3800] {
+            let mut s = Scheduler::with_lanes(Config { pages: 18_750, pages_per_lane: 18_750, snapshots: 64 }, 8);
+            let mut mb = Box::<Mailbox>::default();
+            let p = prompt(1, blocks * BLOCK + 1);
+            if blocks > 0 {
+                let a = s.admit(1, &p).unwrap();
+                s.start(&mut mb, a.lane, LaneParams::default());
+                s.finish(&mut mb, a.lane);
+                s.on_applied(mb.posted);
+            }
+            // Another conversation's lane takes the rest; the follow-up needs more than what is left.
+            let rest = s.pages.free_count() as usize - 40;
+            s.admit(2, &prompt(2, rest * BLOCK - 2 * BLOCK)).unwrap();
+            let next: Vec<u32> = p.iter().copied().chain(prompt(3, 200 * BLOCK)).collect();
+            let t = std::time::Instant::now();
+            for _ in 0..200 {
+                assert_eq!(s.admit_reserving(3, &next, 100).err(), Some(AdmitError::NoPages));
+            }
+            println!("cached prefix {:>7} tokens: {:>8.1} us per refused try", blocks * BLOCK, t.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
     }
 
     /// Regression analogue: a chat-style replay. With Qwen4 reasoning on and preserve_thinking

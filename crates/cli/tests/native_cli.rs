@@ -276,7 +276,7 @@ fn doctor_and_prepare_use_one_hub_folder() {
         (&[], "/nohome/.cache/huggingface/hub"),
     ];
     for (vars, hub) in cases {
-        let want = format!("{hub}/models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e908c39c939720386f56dccabdcc4da79d1");
+        let want = format!("{hub}/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/00b1f612ea8c24739c2fc38d010d92ce54349e22");
         let run = |mut c: Command| {
             for k in ["HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"] {
                 c.env_remove(k);
@@ -307,16 +307,19 @@ fn the_recipes_disk_need_is_the_preparations() {
         let c = t.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|c| kinds.contains(&c[0]));
         c.filter_map(|c| c[2].parse::<u64>().ok()).sum()
     };
-    let q4 = "tools/weights/qwen4-nvfp4-8e5a3e90.manifest";
+    let q4 = "tools/weights/qwen4-nvfp4-00b1f612.manifest";
     let script = read("tools/prepare-weights.sh");
+    let words: Vec<&str> = script.split_whitespace().collect();
     let pack = |bytes: u64| {
-        assert!(script.contains(&format!("DGXW_EST={bytes}\n")), "prepare-weights.sh no longer estimates a pack at {bytes} bytes");
+        assert!(words.contains(&format!("DGXW_EST={bytes}").as_str()), "prepare-weights.sh no longer estimates a pack at {bytes} bytes");
         bytes
     };
     let need = [
-        ("qwen38", rows("tools/weights/fp4local-b9ce18a6.manifest", &["decoded", "packed"])),
+        ("qwen38", rows("tools/weights/fp4local-3c1a551a.manifest", &["decoded", "packed"])),
+        ("qwen38-nvfp4", rows("tools/weights/nvfp4-fc694b54.manifest", &["packed"])),
         ("qwen4", rows(q4, &["tokenizer"]) + pack(22_582_132_736)),
         ("qwen4-bf16", rows(q4, &["tokenizer"]) + pack(25_786_580_992)),
+        ("qwen4-fp4local", rows("tools/weights/qwen4-fp4local-fffdb878.manifest", &["tokenizer", "packed"]) + pack(22_582_132_736)),
     ];
     let st = dgx_cli::store::Store::load(None).unwrap();
     for (name, bytes) in need {
@@ -382,6 +385,61 @@ fn start_refuses_a_missing_api_key_file_before_anything_starts() {
     std::fs::write(&key, "k\n").unwrap();
     let (_, err) = text(&run(&[]));
     assert!(!err.contains("API key file"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `dgxer start` writes its record, then runs the server in its own place. Until then the record's pid runs `dgxer`, and
+/// the start holds its lock. A stop in that window waits for the server and stops it.
+#[test]
+fn stop_waits_for_a_start_that_has_not_yet_run_its_server() {
+    let d = scratch("stoprace");
+    let dir = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The stand-in for that start: a shell that holds the lock for 2 s and then becomes the server (sleep).
+    let mut start = Command::new("bash")
+        .args(["-c", r#"exec 9> "$1"; flock 9; echo held; sleep 2; exec sleep 60 9>&-"#, "start"])
+        .arg(dir.join("t.start-lock"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(start.stdout.take().unwrap()), &mut line).unwrap();
+    assert_eq!(line, "held\n");
+    let mut probe = Command::new("sleep").arg("60").spawn().unwrap();
+    let exe = std::fs::read_link(format!("/proc/{}/exe", probe.id())).unwrap();
+    let _ = probe.kill();
+    let _ = probe.wait();
+    let rec = serde_json::json!({
+        "recipe": "t", "pid": start.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1,
+        "log": null, "config": "/c.toml", "started": 0
+    });
+    std::fs::write(dir.join("t.json"), rec.to_string()).unwrap();
+    let o = dgxer(&d, &["stop", "--recipe", "t", "--timeout", "5"]);
+    let (out, err) = text(&o);
+    let left = start.try_wait().unwrap().is_none();
+    let _ = start.kill();
+    let _ = start.wait();
+    assert!(o.status.success() && out.contains("stopped t (pid"), "{out}{err}");
+    assert!(!left, "the server still runs after dgxer stop");
+    assert!(!dir.join("t.json").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// One CARGO_TARGET_DIR for both models holds the binary of the last build: start names the mismatch.
+#[test]
+fn start_refuses_a_serve_binary_of_the_other_model() {
+    let d = scratch("family");
+    let w = d.join("w");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
+    let bin = d.join("dgx-serve-cuda");
+    std::fs::write(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen38\", \"settings\": []}'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = dgxer(&d, &["start", "--set", &format!("prepare.out={}", w.display()), "--set", "api_key_file=unset", "--serve-bin", bin.to_str().unwrap()]);
+    let (_, err) = text(&o);
+    assert!(!o.status.success());
+    assert!(err.contains("is built for qwen38, the recipe needs qwen4: run dgxer build --recipe qwen4"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

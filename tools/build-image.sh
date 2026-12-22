@@ -2,7 +2,7 @@
 # Builds the dgxer release image dgxer:<release> (docker/dgxer.Dockerfile): one image for every model, holding
 # /opt/dgxer/<model>/{dgx-serve-cuda, dgx-weights, dgx-serve}, the CLI /opt/dgxer/bin/dgxer and the preparation tools.
 #
-#   SNAPSHOT=20261222T000000Z RELEASE=v1.6 tools/build-image.sh       # tag dgxer:v1.6
+#   SNAPSHOT=20261222T000000Z RELEASE=<release> tools/build-image.sh  # tag dgxer:<release>
 #   SNAPSHOT=20261222T000000Z tools/build-image.sh                    # tag dgxer:dev
 #   SNAPSHOT=... STAGE_ONLY=/path/ctx tools/build-image.sh            # build the binaries and stage the context in
 #                                                                     # /path/ctx (must not exist); no docker build

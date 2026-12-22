@@ -1,0 +1,18 @@
+# Built-in recipe: Qwen4-35B-A3B from NVIDIA's FP4-Local checkpoint. The server settings are recipe qwen4's; the
+# checkpoint and its prepared weights are its own.
+
+[recipe]
+name = "qwen4-fp4local"
+extends = "qwen4"
+description = "Qwen4-35B-A3B, NVIDIA FP4-Local checkpoint, FP8 dense weights"
+
+[model]
+repo = "nvidia/Qwen4-35B-A3B-FP4-Local"
+revision = "fffdb878884da620f04712f9f7c787ef8c5cd546"
+
+[prepare]
+checkpoint = "qwen4-fp4local"
+out = "/data/dgxer-weights-qwen4-fp4local"
+
+[requires]
+prepare_disk_gib = 38

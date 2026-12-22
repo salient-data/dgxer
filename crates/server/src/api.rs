@@ -914,15 +914,12 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -
     // The request's own text is encoded as plain text, not as control tokens (segment.rs). A request whose
     // strings hold no control spelling renders and encodes as a whole, exactly as before.
     let mask = {
-        // Assistant messages are the model's own earlier output: the template reads their `</think>` as it does
-        // for other servers, so they are neither checked nor marked.
-        let non_assistant = crate::segment::non_assistant(&msgs);
-        let mut inputs = vec![&non_assistant];
+        let mut inputs = vec![&msgs];
         inputs.extend(tmpl_tools.as_ref());
         crate::segment::Masker::new(&st.tok.control_strings(), &inputs)
     };
     let (msgs, tmpl_tools) = match &mask {
-        Some(m) => (m.mask_messages(&msgs), tmpl_tools.as_ref().map(|t| m.mask(t))),
+        Some(m) => (m.mask_messages(&msgs), tmpl_tools.as_ref().map(|t| m.mask_tools(t))),
         None => (msgs, tmpl_tools),
     };
     let encode_err = |e: anyhow::Error| ApiError {
@@ -1381,6 +1378,12 @@ impl Outcome {
         }
     }
 
+    /// A stop string ended the output inside a tool call. The reply then names the stop string, not a tool call, as the
+    /// reason for its end, so that a client does not run the cut call. (`sp` has finished.)
+    pub(crate) fn stop_string_cut_a_call(&self, sp: &StreamParser) -> bool {
+        matches!(self.stop_reason, Some(Value::String(_))) && sp.in_call()
+    }
+
     /// The error response of a non-streaming request whose generation failed.
     pub(crate) fn api_error(&self) -> Option<ApiError> {
         self.error.as_ref().map(|e| ApiError { status: self.error_status(), message: e.clone(), param: None })
@@ -1802,7 +1805,7 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         sp.finish(&st.qwen3, "");
         let parsed = sp.result();
         let msg = chat_message(&prep, parsed);
-        let has_calls = msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+        let has_calls = msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) && !out.stop_string_cut_a_call(&sp);
         let mut choice = json!({
             "index": 0, "message": msg,
             "logprobs": want_lp.map(|k| chat_logprobs(&st, &kept_lp, k, as_ids)),
@@ -1926,7 +1929,7 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         }
         let d = sp.finish(&st2.qwen3, "");
         send_delta(d, &mut calls_sent, &mut pending_lp);
-        let finish = resolve_finish(out.finish, calls_sent > 0, &prep.tool_choice);
+        let finish = resolve_finish(out.finish, calls_sent > 0 && !out.stop_string_cut_a_call(&sp), &prep.tool_choice);
         let mut last = chunk(json!({}), Some(json!(finish)), Some(("stop_reason", out.stop_reason.clone().unwrap_or(Value::Null))));
         if let Some(k) = want_lp {
             let mut c = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,

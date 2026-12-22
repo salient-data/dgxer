@@ -8,8 +8,8 @@ description = "Qwen4-35B-A3B, NVIDIA NVFP4 checkpoint, FP8 dense weights"
 
 [model]
 family = "qwen4"
-repo = "nvidia/Qwen4-35B-NVFP4"
-revision = "8e5a3e908c39c939720386f56dccabdcc4da79d1"
+repo = "nvidia/Qwen4-35B-A3B-NVFP4"
+revision = "00b1f612ea8c24739c2fc38d010d92ce54349e22"
 
 [build]
 kernels_gencode = "sm_121a"

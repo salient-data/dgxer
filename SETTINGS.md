@@ -182,19 +182,25 @@ In a container, `tools/serve-engine.sh` forwards only the variables listed in `P
 
 ## Which checkpoint
 
-The server serves one of two checkpoints. Weight preparation chooses it; no server setting does:
+Each model's server serves either of two checkpoints. Weight preparation chooses it; no server setting does.
+`tools/prepare-weights.sh --checkpoint` takes:
 
-- `tools/prepare-weights.sh --checkpoint fp4local`, the default: `nvidia/Qwen3.8-Flash-Next-FP4-Local` at revision
-  `b9ce18a6887e18c089fdea8509a33e63429a3300`;
-- `tools/prepare-weights.sh --checkpoint nvfp4`: `nvidia/Qwen3.8-Flash-Next-NVFP4` at revision
-  `fc694b54fb0174e0913e6adf86691ef85a4ead47`. This path is not supported pending licence review.
+| Value | Checkpoint | Revision |
+|---|---|---|
+| `fp4local` (the default) | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | `3c1a551a78413644741ed0057952b51e4d9df940`, or the earlier `b9ce18a6887e18c089fdea8509a33e63429a3300` |
+| `nvfp4` | `nvidia/Qwen3.8-Flash-Next-NVFP4` | `fc694b54fb0174e0913e6adf86691ef85a4ead47` |
+| `qwen4` | `nvidia/Qwen4-35B-A3B-NVFP4` | `00b1f612ea8c24739c2fc38d010d92ce54349e22`, or the earlier `8e5a3e908c39c939720386f56dccabdcc4da79d1` |
+| `qwen4-fp4local` | `nvidia/Qwen4-35B-A3B-FP4-Local` | `fffdb878884da620f04712f9f7c787ef8c5cd546` |
+
+Where two revisions are listed, the script takes the one that the output directory was prepared from. For a new directory
+it takes the newest one in the Hugging Face cache. `--revision` names one.
 
 The script refuses any other value and prints the checkpoint and revision it prepares. It writes `weights.env`,
 whose `MODEL_HOST`, `MODEL_REV` and `PACKED` give `tools/serve-engine.sh` the `checkpoint` and `packed` settings
-below. For fp4local it also sets `DGX_PLE_ROWS` (`ple_rows`). For nvfp4 it writes `DGX_PLE_ROWS=` empty, which
-leaves `ple_rows` unset and clears a value that an fp4local `weights.env` left in the shell. The server reads that
-checkpoint's FP8 PLE table from its shards. The packed file records its checkpoint's revision, and
-the server refuses a pack made from another revision. See README.md, "NVIDIA's NVFP4 checkpoint instead".
+below. For the two FP4-Local checkpoints it also sets `DGX_PLE_ROWS` (`ple_rows`). For the two NVFP4 checkpoints it
+writes `DGX_PLE_ROWS=` empty, which leaves `ple_rows` unset and clears a value that another `weights.env` left in the
+shell: the server reads their PLE table from the checkpoint's shards. The packed file records its checkpoint's
+revision, and the server refuses it with a checkpoint of another revision.
 
 ## Settings
 

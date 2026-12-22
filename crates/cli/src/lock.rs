@@ -6,7 +6,7 @@
 //! tables that stage reads, sorted, then the stage's extra inputs. `build` reads `[model].family` and `[build]`;
 //! `prepare` reads `[model]` and `[prepare]`; `start` reads `[serve]`.
 
-use crate::recipe::{Resolved, value_text};
+use crate::recipe::{Resolved, revision_group, value_text};
 use crate::sha256::sha256_hex;
 use anyhow::Result;
 use toml::{Table, Value};
@@ -17,6 +17,7 @@ pub const LOCK_VERSION: i64 = 1;
 /// Canonical text of the keys a stage reads.
 pub fn stage_text(r: &Resolved, stage: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
+    let oldest = r.str("model", "revision").and_then(revision_group).and_then(|g| g.last()).copied();
     for (section, keys) in &r.tables {
         let take = match stage {
             "build" => section == "build" || section == "model",
@@ -29,6 +30,14 @@ pub fn stage_text(r: &Resolved, stage: &str) -> String {
         }
         for (k, (v, _)) in keys {
             if stage == "build" && section == "model" && k != "family" {
+                continue;
+            }
+            // Revisions that stand in for each other give one text, the oldest one's, so moving a recipe to a newer
+            // one of them does not mark its prepared weights as stale.
+            if let (true, Some((repo, rev))) = (section == "model", oldest)
+                && let Some(old) = [("repo", repo), ("revision", rev)].iter().find(|(n, _)| n == k).map(|(_, v)| v)
+            {
+                lines.push(format!("{section}.{k} = {old:?}"));
                 continue;
             }
             lines.push(format!("{section}.{k} = {}", value_text(v)));
@@ -116,6 +125,24 @@ mod tests {
         assert_eq!(fingerprint(&a, "build", &[]), fingerprint(&bf, "build", &[]), "same family, same build");
         assert_ne!(fingerprint(&a, "prepare", &[]), fingerprint(&bf, "prepare", &[]));
         assert_ne!(fingerprint(&a, "build", &[("source_commit", "x")]), fingerprint(&a, "build", &[]));
+    }
+
+    /// A recipe moved to a newer revision of the same group keeps its prepare fingerprint; the lock still records the
+    /// revision itself.
+    #[test]
+    fn a_newer_accepted_revision_keeps_the_prepare_fingerprint() {
+        let s = Store::load(None).unwrap();
+        let new = s.resolve("qwen4").unwrap();
+        let mut old = new.clone();
+        old.set("model.repo=nvidia/Qwen4-35B-NVFP4").unwrap();
+        old.set("model.revision=8e5a3e908c39c939720386f56dccabdcc4da79d1").unwrap();
+        assert_ne!(new.str("model", "revision"), old.str("model", "revision"));
+        assert_eq!(fingerprint(&new, "prepare", &[]), fingerprint(&old, "prepare", &[]));
+        assert!(stage_text(&new, "prepare").contains("model.revision = \"8e5a3e908c39c939720386f56dccabdcc4da79d1\"\n"));
+        assert!(lock_text(&new, &Inputs::default()).unwrap().contains("00b1f612ea8c24739c2fc38d010d92ce54349e22"));
+        let mut other = new.clone();
+        other.set(&format!("model.revision=\"{}\"", "1".repeat(40))).unwrap();
+        assert_ne!(fingerprint(&new, "prepare", &[]), fingerprint(&other, "prepare", &[]));
     }
 
     #[test]

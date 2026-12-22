@@ -1,14 +1,18 @@
 # dgxer, by Salient Data
 
 Salient Data's dgxer is a native Rust and CUDA inference engine for one NVIDIA DGX Spark. Its kernels are hand-written for the
-Spark's GB10 GPU (sm_121a). It serves two models, each with its own server binary:
+Spark's GB10 GPU (sm_121a). It serves two models, each with its own server binary and from either of two NVIDIA
+checkpoints:
 
-- **Qwen3.8-Flash-Next** (recipe `qwen38`): the text tower, from NVIDIA's `nvidia/Qwen3.8-Flash-Next-FP4-Local`
-  checkpoint. The routed experts are NVFP4. The attention, GDN and
-  shared-expert layers run as 128x128-block FP8.
-- **Qwen4-35B-A3B** (recipe `qwen4`): from NVIDIA's `nvidia/Qwen4-35B-NVFP4` checkpoint. The routed experts are
-  NVFP4. The checkpoint's BF16 weights outside the routed experts run as FP8 by default (`qwen4_dense_precision`
-  in `SETTINGS.md`).
+| Model | Checkpoint | Recipe |
+|---|---|---|
+| **Qwen4-35B-A3B** | `nvidia/Qwen4-35B-A3B-NVFP4` | `qwen4` |
+| **Qwen4-35B-A3B** | `nvidia/Qwen4-35B-A3B-FP4-Local` | `qwen4-fp4local` |
+| **Qwen3.8-Flash-Next** (the text tower) | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | `qwen38` |
+| **Qwen3.8-Flash-Next** (the text tower) | `nvidia/Qwen3.8-Flash-Next-NVFP4` (Built on NVIDIA Cosmos) | `qwen38-nvfp4` |
+
+In all four the routed experts are NVFP4. The attention, GDN and shared-expert layers run as 128x128-block FP8; for
+`qwen4` that is a default (`qwen4_dense_precision` in `SETTINGS.md`).
 
 Both speculate with the checkpoint's MTP head and with copy drafts, and cache prefixes and finished turns. One
 process answers the OpenAI and Anthropic HTTP APIs.
@@ -37,11 +41,13 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 | OS and driver | DGX OS or Ubuntu 24.04 on aarch64, with the NVIDIA driver. |
 | Build tools | `git` and a C compiler (`sudo apt install git build-essential`). Rust 1.95.0 through `rustup`: `rust-toolchain.toml` pins it, and rustup installs it on the first build if it is missing. And the NVIDIA CUDA Toolkit 13.0 at `/usr/local/cuda` (set `CUDA_HOME` for another path). The CUDA Toolkit is NVIDIA's, under NVIDIA's license; install it yourself. |
 | Shell tools | `curl` and `openssl`, which the Quickstart uses. |
-| Python | `python3`, which `dgxer prepare` runs on the host. Preparing the FP4-Local checkpoint also needs NumPy: `sudo apt install python3-numpy`. The container image has both. |
+| Python | `python3`, which `dgxer prepare` runs on the host. Preparing an FP4-Local checkpoint also needs NumPy: `sudo apt install python3-numpy`. The container image has both. |
 | Containers | Only for the container backend and the [manual steps](#manual-steps-with-docker): Docker with the NVIDIA Container Toolkit. `docker run --rm --gpus all ubuntu:24.04 true` must work without `sudo`, so your user must be in the `docker` group. |
 | Memory | With Qwen3.8, dgxer takes about 100 GiB of the 121 GiB, so keep other processes under about 15 GiB while it serves. Qwen4 takes about 42 GiB, or 50 GiB with `qwen4-1m`. `dgxer doctor` warns below 100 GiB for either model. The pack step of weight preparation needs 90 GiB MemAvailable. |
-| Disk, Qwen4 | 43.7 GiB for the Hub checkpoint, which the server keeps reading, plus 26 GiB free for the prepared weights. |
-| Disk, Qwen3.8 | About 293 GiB in all: 95.2 GiB for the Hub checkpoint and 197.5 GiB for the prepared weights. The disk that holds the prepared weights needs 206 GiB free, because preparation first checks for its outputs plus 2% and 4 GiB. After preparation you can delete the Hub checkpoint: the server reads only the prepared files. Preparing again needs it again. |
+| Disk, `qwen4` | 43.7 GiB for the Hub checkpoint, which the server keeps reading, plus 26 GiB free for the prepared weights. |
+| Disk, `qwen4-fp4local` | 32.0 GiB for the Hub checkpoint, which the server keeps reading, plus 38 GiB free for the prepared weights. |
+| Disk, `qwen38-nvfp4` | 123.6 GiB for the Hub checkpoint, which the server keeps reading, plus 77 GiB free for the prepared weights. |
+| Disk, `qwen38` | About 293 GiB in all: 95.2 GiB for the Hub checkpoint and 197.5 GiB for the prepared weights. The disk that holds the prepared weights needs 206 GiB free, because preparation first checks for its outputs plus 2% and 4 GiB. After preparation you can delete the Hub checkpoint: the server reads only the prepared files. Preparing again needs it again. |
 | Hugging Face | The `hf` CLI ([how to install it](https://huggingface.co/docs/huggingface_hub/guides/cli)), logged in with `hf auth login`. Accept the model's terms on its model page with the same account if it asks. Downloads, `dgxer doctor` and preparation all use the same cache: `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`. If you set one of the variables, set it for all three. |
 | Network | Clients reach the server over plain HTTP on port 8100. Put it on a private network, or behind a TLS proxy, because the API key travels in a request header. |
 
@@ -50,12 +56,14 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 dgxer runs a model from a **recipe**: one file that names the checkpoint, the weight preparation and the server's
 settings. This Quickstart uses the built-in recipes. They run on the host, without Docker.
 
-| | Qwen4-35B-A3B | Qwen3.8-Flash-Next |
-|---|---|---|
-| Recipe | `qwen4` | `qwen38` |
-| Checkpoint | `nvidia/Qwen4-35B-NVFP4`, 43.7 GiB | `nvidia/Qwen3.8-Flash-Next-FP4-Local`, 95.2 GiB |
-| Prepared weights go to | `/data/dgxer-weights-qwen4`, 26 GiB free | `/data/dgxer-weights`, 206 GiB free |
-| Also needs | | NumPy: `sudo apt install python3-numpy` |
+| Recipe | Model and checkpoint | Download | Prepared weights go to | Also needs |
+|---|---|---|---|---|
+| `qwen4` | Qwen4-35B-A3B, NVFP4 | 43.7 GiB | `/data/dgxer-weights-qwen4`, 26 GiB free | |
+| `qwen4-fp4local` | Qwen4-35B-A3B, FP4-Local | 32.0 GiB | `/data/dgxer-weights-qwen4-fp4local`, 38 GiB free | NumPy: `sudo apt install python3-numpy` |
+| `qwen38` | Qwen3.8-Flash-Next, FP4-Local | 95.2 GiB | `/data/dgxer-weights`, 206 GiB free | NumPy: `sudo apt install python3-numpy` |
+| `qwen38-nvfp4` | Qwen3.8-Flash-Next, NVFP4 | 123.6 GiB | `/data/dgxer-weights-nvfp4`, 77 GiB free | |
+
+If you have no preference, take `qwen4` for Qwen4-35B-A3B and `qwen38` for Qwen3.8-Flash-Next.
 
 **1. Install dgxer and make an API key.** The installer builds dgxer from source, for the model that `--model` names:
 `qwen4` (the default), `qwen38` or `both`. Make sure `~/.local/bin` is on your `PATH` afterwards. The key line keeps a
@@ -67,41 +75,65 @@ curl -fsSL https://dgxer.com/install.sh | sh -s -- --model both
 dgxer recipe list
 ```
 
-**2. Download the checkpoint, prepare the weights and start the server**, for one of the two models. Run one server at a
-time. Preparation writes under `/data`, so your user must be able to create a directory there. If you have no `/data`, or
+**2. Download the checkpoint, prepare the weights and start the server**, for one recipe. Run one server at a
+time. Preparation creates its directory under `/data`, so your user must be able to write there. If you have no `/data`, or
 want another disk, first write your own recipe, as [below](#your-own-recipe), and use its name in these commands.
 
-Qwen4-35B-A3B:
+Qwen4-35B-A3B, from the NVFP4 checkpoint:
 
 ```bash
-hf download nvidia/Qwen4-35B-NVFP4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --revision 00b1f612ea8c24739c2fc38d010d92ce54349e22
 dgxer doctor --recipe qwen4
 dgxer prepare --recipe qwen4
 dgxer start --recipe qwen4 --detach
 ```
 
-Qwen3.8-Flash-Next:
+Qwen4-35B-A3B, from the FP4-Local checkpoint:
 
 ```bash
-hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6887e18c089fdea8509a33e63429a3300
+hf download nvidia/Qwen4-35B-A3B-FP4-Local --revision fffdb878884da620f04712f9f7c787ef8c5cd546
+dgxer doctor --recipe qwen4-fp4local
+dgxer prepare --recipe qwen4-fp4local
+dgxer start --recipe qwen4-fp4local --detach
+```
+
+Qwen3.8-Flash-Next, from the FP4-Local checkpoint:
+
+```bash
+hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision 3c1a551a78413644741ed0057952b51e4d9df940
 dgxer doctor --recipe qwen38
 dgxer prepare --recipe qwen38
 dgxer start --recipe qwen38 --detach
 ```
 
+Qwen3.8-Flash-Next, from the NVFP4 checkpoint:
+
+```bash
+hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54fb0174e0913e6adf86691ef85a4ead47
+dgxer doctor --recipe qwen38-nvfp4
+dgxer prepare --recipe qwen38-nvfp4
+dgxer start --recipe qwen38-nvfp4 --detach
+```
+
 Qwen4-35B-A3B with a context of 1,048,576 tokens instead of 262,144:
 
 ```bash
-hf download nvidia/Qwen4-35B-NVFP4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --revision 00b1f612ea8c24739c2fc38d010d92ce54349e22
 dgxer doctor --recipe qwen4-1m
 dgxer prepare --recipe qwen4-1m
 dgxer start --recipe qwen4-1m --detach
 ```
 
 Use `qwen4-1m` only when you need more than 262,144 tokens: below that, `qwen4` is the faster choice. It uses the same
-download, prepared weights and server binary as `qwen4`, so `prepare` keeps what `qwen4` already prepared. After the start
-the server holds about 50 GiB of memory, and with `qwen4` about 42 GiB.
+download, prepared weights and server binary as `qwen4`: if you have prepared `qwen4`, skip `prepare`. If your weights are
+in another directory, write a recipe of your own with `extends = "qwen4-1m"` and the same `out`. After the start
+the server holds about 50 GiB of memory, and with `qwen4` about 42 GiB. A prompt near the limit takes several minutes to its
+first token (see [Known limits](#known-limits)).
 
+- **After an update from v1.7 or earlier, download nothing.** Those releases used revision `8e5a3e90` of the Qwen4 NVFP4
+  checkpoint (then named `nvidia/Qwen4-35B-NVFP4`) and `b9ce18a6` of Qwen3.8 FP4-Local. Weights prepared from them keep
+  working. To move to the newer revision, download it and prepare it into another directory (`prepare.out` in a recipe
+  of [your own](#your-own-recipe)).
 - `hf download` puts the checkpoint in the Hugging Face cache. Do not use `--local-dir`: preparation reads the cache.
 - `dgxer doctor` checks the GPU, memory, binaries, Python, checkpoint, disk, API key and port. Each line says `ok`,
   `WARN` or `FAIL`, with what to do. The last line counts them, and the command fails if any check says `FAIL`.
@@ -112,7 +144,7 @@ the server holds about 50 GiB of memory, and with `qwen4` about 42 GiB.
 - `dgxer start --detach` returns when the server is ready and prints `ready in ... s` with the address. It waits at most
   30 minutes (`--wait SECONDS` changes that). With the recipe that `prepare` had, it finds the files that `prepare` wrote. The
   first start reads the whole packed file from disk: 22.6 GB for Qwen4, 75 GB for Qwen3.8. If the server fails to
-  start, the command prints the end of its log.
+  start, the command prints the end of its log. It refuses a port that is in use, also by a server in a container.
 
 **3. Send a first request.** It works for either model.
 
@@ -138,7 +170,7 @@ Without `--recipe`, `dgxer status` lists every server that `dgxer` started, and 
 
 ### Your own recipe
 
-To change a setting, write your own recipe that extends a built-in one (`qwen4`, `qwen4-1m` or `qwen38`), and use its name with
+To change a setting, write your own recipe that extends a built-in one (`dgxer recipe list` shows them), and use its name with
 `--recipe` in `doctor`, `prepare` and `start`. This one keeps Qwen4's prepared weights on another disk:
 
 ```bash
@@ -184,7 +216,7 @@ Model weights and prepared packs are never touched.
 **The container image.** Only Docker needs it. It holds every model. From the repository root, on the Spark:
 
 ```bash
-tools/build-image.sh        # at a release tag: dgxer:v1.7 (the tag's name); anywhere else: dgxer:dev
+tools/build-image.sh        # at a release tag: dgxer:v1.8 (the tag's name); anywhere else: dgxer:dev
 ```
 
 For each model it builds `dgx-serve-cuda`, `dgx-weights` and `dgx-serve` the way `dgxer build` does (see
@@ -206,7 +238,7 @@ build compiles its kernels and takes a while.
 one TOML file that holds the model and checkpoint, the build, the weight preparation and the serve settings. The
 built-in recipes are `qwen4` (the default when you give no `--recipe`), `qwen4-1m` (the same weights and server binary
 with a context of 1,048,576 tokens instead of 262,144; use it only when you need more than 262,144 tokens, because `qwen4`
-is the faster choice below that), `qwen38` and `qwen4-bf16` (experimental). Your own recipes go in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/` and can extend a built-in one with
+is the faster choice below that), `qwen4-fp4local`, `qwen38`, `qwen38-nvfp4` and `qwen4-bf16` (experimental). Your own recipes go in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/` and can extend a built-in one with
 `extends = "qwen4"` in the `[recipe]` table.
 
 `dgxer recipe list`, `show NAME --resolved --origin`, `diff A B` and `validate` read and check recipes; `--set
@@ -275,13 +307,15 @@ took the port while the weights were loading, the server then exits after the re
 These steps do what the [Quickstart](#quickstart) does, without the `dgxer` command: two scripts run the preparation and
 the server in the release image. Use them when you want to see or change each command. They are the same configuration
 as the built-in recipes, and they can share a prepared weights directory with `dgxer`: both write the same files,
-`weights.env` included. A second preparation in that directory checks the files and keeps a pack that the same release
-made.
+`weights.env` included. A second preparation in that directory checks the files. It keeps the pack if the same
+`dgx-weights` made it, or if the release lists the pack's sha256 (see
+[The image](#the-image-one-for-every-model)). An installed release and its image, both built on your Spark, hold the same
+`dgx-weights`.
 
 Run every step from the root of a dgxer source tree, in one shell. Do this once, for either model:
 
-1. Get the source at a release tag, and build its image `dgxer:v1.7` (see [Build](#build)):
-   `git clone --branch v1.7 https://github.com/salient-data/dgxer && cd dgxer && tools/build-image.sh`. A build outside
+1. Get the source at a release tag, and build its image `dgxer:v1.8` (see [Build](#build)):
+   `git clone --branch v1.8 https://github.com/salient-data/dgxer && cd dgxer && tools/build-image.sh`. A build outside
    a release tag is `dgxer:dev`, so use that name in the commands instead.
 2. Make the API key: the line of the Quickstart's step 1 that starts with `[ -f ~/.config/dgxer/api-key ]`.
 3. Define `wait_dgxer`, which the serve steps below use. It returns 0 once `GET /health` answers 200. It returns 1, with
@@ -317,15 +351,15 @@ W=/data/dgxer-weights
 mkdir -p "$W"
 
 # The checkpoint, at the revision dgxer serves by default (95.2 GiB, into the Hugging Face cache).
-hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6887e18c089fdea8509a33e63429a3300
+hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision 3c1a551a78413644741ed0057952b51e4d9df940
 
 # Prepare the weights: verify the download, decode its CSF scales, repack the PLE table, write the packed file.
 # Resumable: rerun the same command after an interruption. Logs go to $W/prepare/.
-tools/prepare-weights.sh --image dgxer:v1.7 --out "$W"
+tools/prepare-weights.sh --image dgxer:v1.8 --out "$W"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen38.
 set -a; . "$W/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.7 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.8 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -334,7 +368,7 @@ wait_dgxer dgxer-qwen38
 What the steps do:
 
 - `tools/prepare-weights.sh` (with the default `--checkpoint fp4local`) runs four steps, each inside the image:
-  1. **hub-verify** hashes the 33 Hub files against `tools/weights/fp4local-b9ce18a6.manifest`.
+  1. **hub-verify** hashes the 34 Hub files against `tools/weights/fp4local-3c1a551a.manifest`.
      `--skip-hub-verify` skips the hashing and keeps the size check.
   2. **decode** runs `tools/csf_decode.py`. It decodes the checkpoint's CSF-compressed NVFP4 scales into standard
      E4M3 scales. It checks that each matrix re-encodes byte-identically, and checks every shard's sha256 as it is
@@ -368,12 +402,11 @@ What the steps do:
   `BIND_HOST`, `EXTRA_ARGS`, `PASS_ENV`, `API_KEY_FILE`), and `SETTINGS.md` explains the server settings
   (`--pack-admission`, `DGX_LANE_CAP`, `DGX_COPY`, `DGX_PLE_ROWS`).
 
-### NVIDIA's NVFP4 checkpoint (not supported pending licence review)
+### Qwen3.8-Flash-Next from the NVFP4 checkpoint
 
-**This path is not supported pending licence review.** The code stays in dgxer, but this release does not support or recommend it. Use
-`nvidia/Qwen3.8-Flash-Next-FP4-Local` (above) or Qwen4-35B-A3B instead.
+Built on NVIDIA Cosmos: this credit is for the checkpoint `nvidia/Qwen3.8-Flash-Next-NVFP4`.
 
-dgxer can also serve `nvidia/Qwen3.8-Flash-Next-NVFP4` at revision `fc694b54fb0174e0913e6adf86691ef85a4ead47`. The
+dgxer also serves `nvidia/Qwen3.8-Flash-Next-NVFP4` at revision `fc694b54fb0174e0913e6adf86691ef85a4ead47`. The
 engine runs the same kernels on it: the routed experts are NVFP4, and the pack step turns the checkpoint's BF16
 attention, GDN and shared-expert weights into the same 128x128-block FP8. Two parts differ: the MTP head's experts
 are FP8, and the server reads the PLE rows from the checkpoint's own shards.
@@ -395,22 +428,24 @@ hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54fb0174e0913e6adf8
 
 # Verify the download and write the packed file (71.4 GiB). The packed file records revision fc694b54, and the
 #    server refuses it with any other checkpoint. Resumable.
-tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.7 --out "$WN"
+tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.8 --out "$WN"
 
-# Serve, with this weights.env, then wait until GET /health answers 200. weights.env sets MODEL_HOST to the checkpoint's directory in the Hugging Face cache. It
-#    also sets DGX_PLE_ROWS empty. The server reads this checkpoint's PLE rows from the shards and ignores
-#    DGX_PLE_ROWS; the empty value clears a rows path that an FP4-Local weights.env sourced earlier may have left in
-#    the shell.
+# Serve, with this weights.env, then wait until GET /health answers 200. weights.env sets MODEL_HOST to the checkpoint's
+#    directory in the Hugging Face cache. It also sets DGX_PLE_ROWS empty. The server reads this checkpoint's PLE rows
+#    from the shards and ignores DGX_PLE_ROWS; the empty value clears a rows path that an FP4-Local weights.env sourced
+#    earlier may have left in the shell.
 set -a; . "$WN/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.7 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.8 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
 ```
 
+Stop it with `docker rm -f dgxer-qwen38`.
+
 ### Qwen4-35B-A3B
 
-dgxer serves Qwen4-35B-A3B from `nvidia/Qwen4-35B-NVFP4` at revision `8e5a3e908c39c939720386f56dccabdcc4da79d1`.
+dgxer serves Qwen4-35B-A3B from `nvidia/Qwen4-35B-A3B-NVFP4` at revision `00b1f612ea8c24739c2fc38d010d92ce54349e22`.
 That one checkpoint holds everything the server reads: the weights, the tokenizer files and the chat template
 (`tokenizer-compat/chat_template.jinja`). Give each model its own `--out` directory; this one needs 26 GiB free. The
 image, the API key and `wait_dgxer` are the ones from the start of
@@ -422,17 +457,17 @@ mkdir -p "$W4"
 
 # The checkpoint (43.7 GiB, into the Hugging Face cache). Keep it after packing: the server reads its PLE rows
 # and the chat template from it. It must be the cache copy, not an `hf download --local-dir` copy.
-hf download nvidia/Qwen4-35B-NVFP4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --revision 00b1f612ea8c24739c2fc38d010d92ce54349e22
 
 # Prepare the weights: verify the download, convert the tokenizer, write the packed file (22.6 GB). Resumable:
 # rerun the same command after an interruption.
-tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.7 --out "$W4"
+tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.8 --out "$W4"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen4.
 # weights.env also sets TOKENIZER and CHAT_TEMPLATE, which serve-engine.sh mounts read-only, and the server's
 # model name follows from MODEL_REV: qwen4-35b-nvidia.
 set -a; . "$W4/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer:v1.7 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.8 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen4
 ```
@@ -446,22 +481,55 @@ the built-in defaults on both models (`SETTINGS.md`), and Qwen4 reads its PLE ro
 
 What `tools/prepare-weights.sh --checkpoint qwen4` does, inside the image like the Qwen3.8 steps:
 
-1. **hub-verify** hashes the 27 Hub files against `tools/weights/qwen4-nvfp4-8e5a3e90.manifest`.
+1. **hub-verify** hashes the 27 Hub files against `tools/weights/qwen4-nvfp4-00b1f612.manifest`.
 2. **tokenizer** runs `tools/qwen4_tokenizer.py` (standard-library Python), without the GPU or the network. It
    reads the checkpoint's `tiktoken.model`, `tokenizer_config.json` and the pre-tokenize pattern in
    `tokenization_qwen4.py` as data: it imports and runs nothing from the checkpoint. It writes
    `$W4/tokenizer/tokenizer.json`, and the step checks both outputs' sha256 against the manifest.
-3. **pack** runs `dgx-weights cold` on the GPU and writes `$W4/packed/qwen4-35b-nvidia-8e5a3e90.dgxw`. The packed
-   file records revision 8e5a3e90, and the server refuses it with any other checkpoint.
+3. **pack** runs `dgx-weights cold` on the GPU and writes `$W4/packed/qwen4-35b-nvidia-00b1f612.dgxw`. The packed
+   file records revision 00b1f612, and the server refuses it with any other checkpoint.
 
 **BF16 dense weights (experimental).** FP8 is the default and the tested configuration. To keep the checkpoint's
-BF16 weights outside the routed experts in BF16 instead, prepare a second weights directory with `--dense bf16` and
-serve from its weights.env:
-`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.7 --out /data/dgxer-weights-qwen4-bf16`.
-Its packed file, `qwen4-35b-nvidia-8e5a3e90-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
+BF16 weights outside the routed experts in BF16 instead, prepare a second weights directory, with 29 GiB free. It needs
+no other download than `qwen4`.
+- With the `dgxer` command, use the recipe `qwen4-bf16` in the Quickstart's `doctor`, `prepare` and `start`. It writes to
+  `/data/dgxer-weights-qwen4-bf16`.
+- With Docker, prepare with `--dense bf16`, then run the serve step above with `. /data/dgxer-weights-qwen4-bf16/weights.env`:
+  `tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.8 --out /data/dgxer-weights-qwen4-bf16`.
+
+Its packed file, `qwen4-35b-nvidia-00b1f612-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
 correspondingly more memory. Its weights.env sets `DENSE_PRECISION=bf16`, which `tools/serve-engine.sh` passes to the
 server as `--qwen4-dense-precision bf16`. The server refuses a BF16 pack served as FP8, and an FP8 pack served as
 BF16. This option may change or be removed in a later release.
+
+### Qwen4-35B-A3B from the FP4-Local checkpoint
+
+dgxer also serves Qwen4-35B-A3B from `nvidia/Qwen4-35B-A3B-FP4-Local` at revision
+`fffdb878884da620f04712f9f7c787ef8c5cd546`, with the same server binary and settings. Its n-gram (PLE) table is 4-bit, so
+preparation writes a row table beside the packed file, and the server reads the PLE rows from there. Give it its own
+`--out` directory, with 38 GiB free. The image, the API key and `wait_dgxer` are the ones from the start of
+[Manual steps with Docker](#manual-steps-with-docker).
+
+```bash
+WF=/data/dgxer-weights-qwen4-fp4local
+mkdir -p "$WF"
+
+# The checkpoint (32.0 GiB, into the Hugging Face cache). Keep it after packing: the server reads the checkpoint's
+# configuration and the chat template from it. It must be the cache copy, not an `hf download --local-dir` copy.
+hf download nvidia/Qwen4-35B-A3B-FP4-Local --revision fffdb878884da620f04712f9f7c787ef8c5cd546
+
+# Prepare the weights: verify the download, write the PLE row table (11.9 GiB), convert the tokenizer, write the packed
+# file. Resumable: rerun the same command after an interruption.
+tools/prepare-weights.sh --checkpoint qwen4-fp4local --image dgxer:v1.8 --out "$WF"
+
+# Serve as for the NVFP4 checkpoint, with DGX_PLE_ROWS from weights.env passed to the server.
+set -a; . "$WF/weights.env"; set +a
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.8 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 PASS_ENV=DGX_PLE_ROWS \
+  API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
+wait_dgxer dgxer-qwen4
+```
+
+Stop it with `docker rm -f dgxer-qwen4`.
 
 ## Clients
 
@@ -518,6 +586,12 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   official Qwen4 encoder's rule applies instead: a tool of type X (not `function`) with a `function` object gets
   HTTP 400 (`type must be "function"`); a tool of type X without one is wrapped as a function tool and offered
   to the model.
+- **A tool call that is cut short.** When the token limit or a stop string ends an answer inside a call's arguments, the reply
+  holds the call without the parameter that was cut. The reason for the end says so, and it is not `tool_calls` or `tool_use`:
+  - the token limit: `length` on `/v1/chat/completions`, `max_tokens` on `/v1/messages`, and status `incomplete` on `/v1/responses`;
+  - a stop string: `stop` on `/v1/chat/completions` and `stop_sequence` on `/v1/messages`.
+
+  Do not run the last call of such an answer. A call that is cut inside its name is not returned.
 - **Chat logprobs.** A streamed and a non-streamed chat response carry the same entries: one for each token whose
   text is returned, whole or in part (a token that a stop string cuts keeps its entry; a token the stop string removes
   entirely has none), and one for the end-of-turn token. With `include_reasoning: false`, no token sampled while the
@@ -615,20 +689,26 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
 
 - **One box, one GPU, a model per server.** Each model has its own server binary (`dgx-serve-cuda-<model>` when
   installed, `/opt/dgxer/<model>/dgx-serve-cuda` in the image), and one server runs at a time.
-  - **Qwen3.8-Flash-Next** (recipe `qwen38`): `nvidia/Qwen3.8-Flash-Next-FP4-Local` at revision `b9ce18a6` by
-    default. (`nvidia/Qwen3.8-Flash-Next-NVFP4` at `fc694b54` is not supported pending licence review: see
-    [NVIDIA's NVFP4 checkpoint](#nvidias-nvfp4-checkpoint-not-supported-pending-licence-review).) The packed file records the revision,
-    and the server refuses a pack from any other.
-  - **Qwen4-35B-A3B** (recipe `qwen4`): `nvidia/Qwen4-35B-NVFP4` at revision `8e5a3e90` only, with the
-    `tokenizer.json` that `tools/qwen4_tokenizer.py` writes (see
-    [Qwen4-35B-A3B](#qwen4-35b-a3b)).
+  - **Qwen3.8-Flash-Next:** `nvidia/Qwen3.8-Flash-Next-FP4-Local` at revision `3c1a551a` or `b9ce18a6` (recipe
+    `qwen38`), and `nvidia/Qwen3.8-Flash-Next-NVFP4` at `fc694b54` (recipe `qwen38-nvfp4`).
+  - **Qwen4-35B-A3B:** `nvidia/Qwen4-35B-A3B-NVFP4` at revision `00b1f612`, or `8e5a3e90` under its earlier name
+    `nvidia/Qwen4-35B-NVFP4` (recipe `qwen4`), and `nvidia/Qwen4-35B-A3B-FP4-Local` at `fffdb878` (recipe
+    `qwen4-fp4local`). Both need the `tokenizer.json` that `tools/qwen4_tokenizer.py` writes, which preparation runs.
+  - The packed file records the revision it was made from, and the server refuses it with a checkpoint of any other.
 
   The binaries run on GB10 (sm_121a) only.
-- **Concurrent sequences share one KV page pool** of 1M tokens (1.2M with `qwen4-1m`). A request that does not fit waits,
+- **Concurrent sequences share one KV page pool** of 1,000,000 tokens (1,200,000 with `qwen4-1m`). A request that does not fit waits,
   and for up to 60 seconds later requests that fit may go ahead of it. It cannot take pages that are reserved for a
   running answer. Several long answers together can still need more pages than the pool has: then an answer can end with
-  an error that says `KV pages exhausted`. A request that has to wait for pages also empties the prefix cache, so the
-  next request that repeats an earlier prompt computes it again.
+  an error that says `KV pages exhausted`. The prefix cache uses the same pool. A request that starts can push out the
+  prompts that were used least recently; a request that waits pushes out nothing.
+- **One long prompt at a time.** While the server reads a long prompt, a new request waits for its first token until that
+  prompt is read. With `qwen4-1m` and a prompt near 1,048,576 tokens that can take several minutes. Close the long
+  request to stop it. The pool of `qwen4-1m` holds one such prompt at a time: it has 18,750 pages of 64 tokens, and the
+  prompt takes up to 16,384 of them. Other requests share what is left. With `qwen4-1m`, running answers can stop for a
+  moment while a very long prompt is read, now and then for more than half a second.
+- **A tag in an old answer.** An assistant message that you send back without a reasoning field can still hold one live
+  `</think>`: its first one is read as the end of its reasoning. Every other special spelling in a conversation's history is text.
 - **Greedy output can differ with batch composition.** Requests share verify rounds, so at a near-tie between two
   tokens, what else is running can decide the pick. Batch equality is tested only at a fixed draft depth.
 - **The default decode path is not run-to-run deterministic for some prompts.** The same greedy request, sent
@@ -668,18 +748,16 @@ build), not authenticity: it was written by whoever built the image.
 
 dgxer does not include model weights. You download them from Hugging Face and use them under their own terms:
 
-- **Served checkpoint:** [`nvidia/Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local)
-  at revision `b9ce18a6887e18c089fdea8509a33e63429a3300`, under the NVIDIA Open Model Agreement. Its model card
-  identifies the base model's terms.
-- **Alternative checkpoint, not supported pending licence review, and the reference tests' checkpoint** (see
-  [NVIDIA's NVFP4 checkpoint](#nvidias-nvfp4-checkpoint-not-supported-pending-licence-review) and [Tests](#tests)):
-  [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) at revision
-  `fc694b54fb0174e0913e6adf86691ef85a4ead47`, under the NVIDIA Open Model License.
-- **Base model:** Qwen3.8-Flash-Next, under the Qwen Community License 1.0.
-- **Qwen4 served checkpoint** (see [Qwen4-35B-A3B](#qwen4-35b-a3b)):
-  [`nvidia/Qwen4-35B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) at revision
-  `8e5a3e908c39c939720386f56dccabdcc4da79d1`, under the Apache License 2.0 as its model card states.
-- **Qwen4 base model:** Qwen4-35B-A3B, under the Apache License 2.0 as its model card states.
+| Checkpoint | Revision | License, as its model card states |
+|---|---|---|
+| [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | `00b1f612ea8c24739c2fc38d010d92ce54349e22` | Apache License 2.0 |
+| [`nvidia/Qwen4-35B-A3B-FP4-Local`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `fffdb878884da620f04712f9f7c787ef8c5cd546` | Apache License 2.0 |
+| [`nvidia/Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | `3c1a551a78413644741ed0057952b51e4d9df940` | NVIDIA Open Model Agreement |
+| [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), Built on NVIDIA Cosmos | `fc694b54fb0174e0913e6adf86691ef85a4ead47` | NVIDIA Open Model License |
+
+- **Base models:** Qwen3.8-Flash-Next, under the Qwen Community License 1.0, and Qwen4-35B-A3B, under the Apache License
+  2.0 as its model card states. Each checkpoint's model card identifies its base model's terms.
+- `nvidia/Qwen3.8-Flash-Next-NVFP4` is also the reference tests' checkpoint (see [Tests](#tests)).
 
 Qwen3.8-Flash-Next and Qwen4-35B-A3B are models of the Qwen team. NVIDIA, DGX, DGX Spark and CUDA are trademarks of NVIDIA
 Corporation. dgxer is an independent project; no endorsement by either is implied.

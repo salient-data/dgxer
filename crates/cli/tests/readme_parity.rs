@@ -19,8 +19,23 @@ fn ctx() -> Context<'static> {
     Context { repo: PathBuf::from("."), env: &env, serve_bin: None }
 }
 
+/// The release that the README's image names carry (`dgxer:v1.7` -> `v1.7`): the same one everywhere. No test repeats it.
+fn readme_release(text: &str) -> String {
+    let tag = |s: &str| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect::<String>().trim_end_matches('.').to_string();
+    let mut all: Vec<String> = text.split("dgxer:").skip(1).map(tag).filter(|t| t.starts_with('v') && t.contains('.')).collect();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 1, "the README names images of these releases: {all:?}");
+    all.remove(0)
+}
+
 /// Recipe name, then the README quickstart's checkpoint repository.
-const CASES: &[(&str, &str)] = &[("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local"), ("qwen4", "nvidia/Qwen4-35B-NVFP4")];
+const CASES: &[(&str, &str)] = &[
+    ("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
+    ("qwen38-nvfp4", "nvidia/Qwen3.8-Flash-Next-NVFP4"),
+    ("qwen4", "nvidia/Qwen4-35B-A3B-NVFP4"),
+    ("qwen4-fp4local", "nvidia/Qwen4-35B-A3B-FP4-Local"),
+];
 
 #[test]
 fn checkpoint_and_prepare_match_the_readme() {
@@ -78,7 +93,7 @@ fn serve_choices_match_the_readme() {
         let family = r.family().unwrap();
         let get = |k: &str| q.serve_env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("NAME"), Some(plan::container_name(family).as_str()), "{name}: container name");
-        assert_eq!(get("IMAGE"), Some(plan::default_image("v1.7").as_str()), "{name}: image (the v1.7 release image)");
+        assert_eq!(get("IMAGE"), Some(plan::default_image(&readme_release(&text)).as_str()), "{name}: image (the release image)");
         assert_eq!(get("ENGINE"), Some("cuda"));
         assert_eq!(get("MAXLEN").map(|v| v.parse::<i64>().unwrap()), r.get("serve", "max_model_len").and_then(|v| v.as_integer()));
         assert_eq!(get("BIND_HOST"), r.str("serve", "host"), "{name}: host");

@@ -71,9 +71,9 @@ impl ModelFiles {
 
 /// The real vocabulary of the tokenizer read from `path`: one past the largest id it defines
 /// ([`tokenizer::Tokenizer::id_limit`]). Logit columns at or above it are padding of the engine's
-/// [`api::DEFAULT_REAL_VOCAB`]-wide lm_head. dgx-serve-cuda gives this one value to the engine's `Options::real_vocab`,
-/// to [`api::AppState::real_vocab`] (through [`app_state_with_files`]) and to the worker, so they cannot disagree. A limit
-/// of zero or wider than the logits fails startup: the padding exclusion is never silently off or clamped.
+/// [`api::DEFAULT_REAL_VOCAB`]-wide lm_head. It is the API's limit for prompt ids ([`api::AppState::real_vocab`], through
+/// [`app_state_with_files`]); the engine and the worker take [`sampled_vocab`], which is never above it. A limit of zero or
+/// wider than the logits fails startup: the padding exclusion is never silently off or clamped.
 pub fn real_vocab(tok: &tokenizer::Tokenizer, path: &Path) -> anyhow::Result<usize> {
     let limit = tok.id_limit() as usize;
     anyhow::ensure!(
@@ -83,6 +83,19 @@ pub fn real_vocab(tok: &tokenizer::Tokenizer, path: &Path) -> anyhow::Result<usi
         api::DEFAULT_REAL_VOCAB
     );
     Ok(limit)
+}
+
+/// One past the last id that the model may sample: the tokenizer's id limit ([`real_vocab`]) without the reserved tokens
+/// at its end. Qwen4's tokenizer names 248,077 to 248,319 `<|reserved_token_N|>`. They are ids like any other, so a
+/// prompt may hold them, but they mean nothing in an answer, and at a high temperature the model did sample them. The
+/// engine and the worker take this limit; the API's check of prompt ids takes [`real_vocab`].
+pub fn sampled_vocab(tok: &tokenizer::Tokenizer) -> usize {
+    let reserved = |id: u32| tok.hf().id_to_token(id).is_some_and(|t| t == format!("<|reserved_token_{id}|>"));
+    let mut limit = tok.id_limit();
+    while limit > 0 && reserved(limit - 1) {
+        limit -= 1;
+    }
+    limit as usize
 }
 
 /// [`app_state_with_vision`] with the tokenizer and chat template taken from `files`.

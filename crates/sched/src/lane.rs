@@ -113,7 +113,7 @@ pub enum LaneState {
 }
 
 /// Host bookkeeping of the lanes and the ops it posts.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LaneTable {
     pub lanes: Vec<LaneState>,
     /// Ops written so far (the next op is `posted + 1`).

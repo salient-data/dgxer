@@ -169,7 +169,7 @@ fn run() -> Result<bool, String> {
                 t.fails += 1;
             }
             // Routed experts: pack_verify's check 1 (its check 2 is the T8 MTP layout, so no MTP experts there).
-            let routed = pv::Opts { layers: opts.layers.clone(), experts: opts.experts.clone(), mtp_experts: Vec::new() };
+            let routed = pv::Opts { layers: opts.layers.clone(), experts: opts.experts.clone(), mtp_experts: Vec::new(), dense: false };
             let r = pv::verify(pack, &ix, &routed, out)?;
             t.fails += r.fails;
             r

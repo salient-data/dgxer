@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Repacks an NVFP4 PLE n-gram table (nvidia/Qwen3.8-Flash-Next-FP4-Local) into
-the flat row file the engine reads (dgx_ple::table, NVFP4 format).
+"""Repacks an NVFP4 PLE n-gram table (nvidia/Qwen3.8-Flash-Next-FP4-Local,
+nvidia/Qwen4-35B-A3B-FP4-Local) into the flat row file the engine reads
+(dgx_ple::table, NVFP4 format).
 
 The checkpoint stores each of its 128 shards as two tensors: `shard_i.weight`
-[rows][80] (E2M1 codes, two per byte, low nibble first) and
-`shard_i.weight_scale` [rows][10] (E4M3 scales, one per 16 values), plus one
+[rows][codes] (E2M1 codes, two per byte, low nibble first) and
+`shard_i.weight_scale` [rows][scales] (E4M3 scales, one per 16 values), plus one
 global `ngram_embedding.weight_scale_2`. One engine row read must fetch a whole
 row, so the output interleaves them: row r of the table (shard r / rows_per_shard)
-is 96 bytes at offset 96 r, codes then scales then 6 zero bytes. 64 zero bytes
-follow the last row, because the reader copies 160 bytes per row.
+is ROW bytes at offset ROW * r, codes then scales then zero bytes. TAIL zero bytes
+follow the last row, because the reader copies a whole cache slot per row.
+
+  model    codes  scales  ROW  cache slot  TAIL
+  Qwen3.8     80      10   96         160    64
+  Qwen4       64       8   80          80     0
 
 A JSON sidecar (OUT.json) records the layout, weight_scale_2 and the source.
 
@@ -23,7 +28,8 @@ import sys
 import numpy as np
 
 PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
-ROW, CODES, SCALES, TAIL = 96, 80, 10, 64
+# Code bytes of a row -> (ROW, SCALES, TAIL): dgx_ple::table NV_ROW_BYTES, NV_SCALES and slot_bytes - NV_ROW_BYTES.
+LAYOUTS = {80: (96, 10, 64), 64: (80, 8, 0)}
 CHUNK = 1 << 18  # rows per read
 
 
@@ -47,7 +53,9 @@ def main(snap, out):
     with open(p, "rb") as f:
         f.seek(off)
         scale2 = struct.unpack("<f", f.read(4))[0]
-    rows_per_shard = loc[PREFIX + "shard_0.weight"][2][0]
+    rows_per_shard, CODES = loc[PREFIX + "shard_0.weight"][2]
+    assert CODES in LAYOUTS, f"no row layout for {CODES} code bytes a row"
+    ROW, SCALES, TAIL = LAYOUTS[CODES]
     total = 0
     tmp = out + ".partial"
     with open(tmp, "wb") as o:

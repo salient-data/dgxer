@@ -1574,9 +1574,13 @@ impl Engine {
             }
             let nv = self.ple.nvfp4();
             // One uint4 per thread over 16 heads x 96-byte (NVFP4), 160-byte (FP8), 128-byte (FP8, Qwen4) or 256-byte (BF16, Qwen4) rows.
-            let no_nv = || Error::Other("the NVFP4 PLE kernels are not in this build's module (Qwen4 reads BF16 or FP8 rows)".into());
+            // Qwen4 NVFP4 rows are BF16 tokens after the gather, which takes the table's scale (as in ple_layer_at).
+            let no_nv = || Error::Other("the NVFP4 PLE kernels are not in this build's module".into());
             let no_f8 = || Error::Other("the Qwen4 FP8-row PLE kernels are not in this build's module".into());
-            let (gather, gather_threads, kv) = if nv {
+            let nv4 = self.ple.nvfp4_at_qwen4();
+            let (gather, gather_threads, kv) = if nv4 {
+                (self.k.ple_gather_nv_bf16.as_ref().ok_or_else(no_nv)?, crate::PLE_GATHER_THREADS, &pf.k.ple_kv)
+            } else if nv {
                 (
                     self.k.ple_gather_nv.as_ref().ok_or_else(no_nv)?,
                     crate::PLE_NV_GATHER_THREADS,
@@ -1591,7 +1595,12 @@ impl Engine {
             } else {
                 (&self.k.ple_gather, crate::PLE_GATHER_THREADS, &pf.k.ple_kv)
             };
-            self.stream.launch(gather, &self.pf_cfg((n as u32, 1, 1), gather_threads, 0), &mut args![cache, slots, e8])?;
+            let gcfg = self.pf_cfg((n as u32, 1, 1), gather_threads, 0);
+            if nv4 {
+                self.stream.launch(gather, &gcfg, &mut args![cache, slots, e8, scale])?;
+            } else {
+                self.stream.launch(gather, &gcfg, &mut args![cache, slots, e8])?;
+            }
             self.stream.launch(&self.k.ple_round_done, &self.pf_cfg((1, 1, 1), 32, 0), &mut args![tab, nr])?;
             // y: (C + H) / 16 output tiles over 8 tiles per CTA (ple_prefill.cu OUT_TILES): 100 for Qwen3.8, 80 for Qwen4.
             // Qwen4: the row scales of the per-channel FP8 [key; value] projections last (0 = none).

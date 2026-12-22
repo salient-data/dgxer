@@ -10,6 +10,7 @@
 //! (native BF16, `weights cold --dense-bf16-native`).
 use std::collections::BTreeMap;
 
+use dgx_loader::dgxw::region_offsets;
 use dgx_loader::{REGIONS, plan};
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 
@@ -30,6 +31,10 @@ fn main() {
     for r in REGIONS {
         println!("region {:12} {:7.2} GB", r.name(), p.manifest.region_bytes[r as usize] as f64 / 1e9);
     }
+    // The writer rounds the last region up to a direct-I/O block, as each of its chunks.
+    let last = REGIONS.iter().map(|&r| r as usize).max_by_key(|&r| region_offsets(&p.manifest)[r]).unwrap();
+    let end = region_offsets(&p.manifest)[last] + p.manifest.region_bytes[last].next_multiple_of(dgx_loader::uring::ALIGN);
+    println!("packed file {end} bytes");
     let mut kinds: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for j in &p.jobs {
         let k = format!("{:?}", j.work);

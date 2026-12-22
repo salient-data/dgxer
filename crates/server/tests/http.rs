@@ -201,6 +201,35 @@ async fn a_shortened_tool_name_is_never_a_call() {
     }
 }
 
+/// A stop string that ends the reply inside a tool call is the reason for its end: a client that reads "tool_calls" or
+/// "tool_use" would run a call whose last parameter is missing. A stop string after a whole call changes nothing, and that
+/// includes "</tool_call>", which agents send. "</function>" itself counts as inside: the call was never closed.
+#[tokio::test]
+async fn a_stop_string_inside_a_tool_call_is_not_a_tool_call_ending() {
+    let Some(f) = fixture_script(&format!("{READ_CALL}\nDONE")) else { return eprintln!("no checkpoint; skipped") };
+    let read = &weather_tools()[1]["function"];
+    for (stop, cut) in [("main.py", true), ("20", true), ("</function>", true), ("</tool_call>", false), ("DONE", false)] {
+        for stream in [false, true] {
+            let body = json!({"messages": user("x"), "tools": weather_tools(), "stop": [stop]});
+            let (names, _, finish) = chat_calls(&f.app, body, stream).await;
+            assert_eq!(names, ["read_file"], "stop {stop:?}, stream {stream}");
+            assert_eq!(finish, if cut { "stop" } else { "tool_calls" }, "stop {stop:?}, stream {stream}");
+            let body = json!({"model": "m", "max_tokens": 200, "messages": user("x"), "stop_sequences": [stop], "stream": stream,
+                              "tools": [{"name": "read_file", "input_schema": read["parameters"]}]});
+            let (s, r) = post(&f.app, "/v1/messages", body).await;
+            assert_eq!(s, StatusCode::OK, "{r}");
+            let end = if stream {
+                let raw = r["raw"].as_str().unwrap();
+                raw.lines().filter_map(|l| l.strip_prefix("data: ")).map(|j| serde_json::from_str::<Value>(j).unwrap()).find(|e| e["type"] == "message_delta").unwrap()["delta"].clone()
+            } else {
+                r
+            };
+            let want = if cut { (json!("stop_sequence"), json!(stop)) } else { (json!("tool_use"), Value::Null) };
+            assert_eq!((end["stop_reason"].clone(), end["stop_sequence"].clone()), want, "stop {stop:?}, stream {stream}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn named_tool_choice_is_forced_by_the_grammar() {
     // The script says something else entirely; the grammar overrides every

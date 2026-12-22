@@ -1,0 +1,49 @@
+# Pinned inputs and outputs of tools/prepare-weights.sh --checkpoint qwen4-fp4local, for nvidia/Qwen4-35B-A3B-FP4-Local
+# at revision fffdb878884da620f04712f9f7c787ef8c5cd546. Tab-separated: kind, path, bytes, sha256.
+#   hub        the Hub snapshot, paths relative to snapshots/<revision>/. Hashes of the shards, the index, tiktoken.model
+#              and tokenizer-compat/tokenizer.json are the Hub's LFS sha256 (their blob names in the HF cache); the other
+#              small files were hashed on 2026-12-22.
+#   tokenizer  files in OUT/tokenizer, written by tools/qwen4_tokenizer.py from the snapshot. Its inputs are those of
+#              nvidia/Qwen4-35B-A3B-NVFP4, so the pins are the same.
+#   packed     files in the packed directory. A "-" hash: prepare-weights.sh records the hash it computes and does not
+#              fail on it. A "-" size: it checks only that the file is not empty, and budgets the disk with its own
+#              estimate.
+#
+hub	.gitattributes	1652	dfc94114fc56ea4ef0908cb478a76c44f17085aa10d480dc54bb3b5657e2fdf9
+hub	LICENSE	11544	bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a
+hub	README-tokenizer.md	7431	2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75
+hub	README.md	11205	7cb949938aa1d4f9de3747b8ffae12acc7c379d96021be63179480f6efcdca21
+hub	config.json	64162	1c80b02ca9650876457ff578a5b68729f9778d701fb7bcd1aeb7ad44446fb5e6
+hub	configuration.json	29	8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa
+hub	encoding_qwen4.py	32745	65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7
+hub	export-manifest.json	1205	13b9e8c5bee93575aa17b84c8a1750a21d623f88412136b025df301b92d7e412
+hub	generation_config.json	201	fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc
+hub	hf_quant_config.json	56434	cbc24e607b55d4874f0a27731c39d172993a0dda8c10b574dd42ce10907dfcfe
+hub	model-00001-of-00009.safetensors	4080603032	1e032e66d4687c65d90149f2adc74362923049156f931a63b16c4748caa9f2f8
+hub	model-00002-of-00009.safetensors	4080627608	356a8cbac314b68332b358b6af31fcc94c89694732b1bdd99f070c56d57385ed
+hub	model-00003-of-00009.safetensors	4080630680	caad372bfd263b0e4670229db7d35b8b574041f3e24e7dab04b8191278e4221d
+hub	model-00004-of-00009.safetensors	4080630680	f17bc2674ddda914a55a1168efee05dc9efdcba8d24159b70d9ee58f338062ff
+hub	model-00005-of-00009.safetensors	4243676056	64492b107c898a0e6757ae2c4899b7dbc388fa9383cd5092fb0debf793d64974
+hub	model-00006-of-00009.safetensors	4230109856	ca154243e774a241aa7ca5dadf3e247ffede08638321dc3ccde6cdfdba39cdc4
+hub	model-00007-of-00009.safetensors	4230109904	7c4f1ddb40a72f77d4eba9a228b9b285b5a0e54cec000a95726541d47a128ab9
+hub	model-00008-of-00009.safetensors	4288028740	5b37877de8ef99dfd46ea1ba409770bec779991a05134d71079814ecab138dff
+hub	model-00009-of-00009.safetensors	1009172256	66587f0f3740021b4b95c8e4c5899fcc052eaa5c14c35adc4881604e7ba0ebd7
+hub	model.safetensors.index.json	13989245	67cce9ec7ed123fa4f13f77ef86a0111e0c1af7e77117dacc8c63fc2924970c4
+hub	preprocessor_config.json	476	87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b
+hub	processing_qwen4.py	31336	8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8
+hub	processor_config.json	132	7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af
+hub	publisher.json	465	908f3fffa361d25fd6fc7fe3f9a6045148836a0b10df0a4ebc1226afe9b9ca8f
+hub	qwen4_detector.py	7781	c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05
+hub	tiktoken.model	4827458	0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315
+hub	tokenization_qwen4.py	14766	ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18
+hub	tokenizer-compat/chat_template.jinja	11897	33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0
+hub	tokenizer-compat/merges.txt	3600846	c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd
+hub	tokenizer-compat/tokenizer.json	13305274	acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e
+hub	tokenizer-compat/tokenizer_config.json	8645	316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9
+hub	tokenizer-compat/vocab.json	6970804	af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42
+hub	tokenizer_config.json	7334	905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15
+hub	video_preprocessor_config.json	471	c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a
+tokenizer	tokenizer.json	9122387	1f8f5caf7bf5803a8ad71d0ff6528724d30aba6069a5e7b905ec396dc254e84a
+tokenizer	tokenizer-data.json	9085232	ee17f1d25c7f5c2d60d476b02e4e0cccb3096a5acea320526e756ec0ef494b7e
+packed	ple-fffdb878-nvfp4.rows	12800286720	-
+packed	qwen4-35b-fp4local-fffdb878.dgxw	-	-

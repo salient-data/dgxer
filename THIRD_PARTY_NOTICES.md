@@ -138,9 +138,10 @@ checkpoints:
 
 | Checkpoint (Hugging Face Hub) | Revision | License, as its model card gives it |
 |---|---|---|
-| `nvidia/Qwen3.8-Flash-Next-FP4-Local` | `b9ce18a6887e18c089fdea8509a33e63429a3300` | NVIDIA Open Model Agreement |
-| `nvidia/Qwen4-35B-A3B-NVFP4` (the Hub redirects the earlier name `nvidia/Qwen4-35B-NVFP4` to it) | `8e5a3e908c39c939720386f56dccabdcc4da79d1` | Apache-2.0 |
-| `nvidia/Qwen3.8-Flash-Next-NVFP4` (not supported pending licence review) | `fc694b54fb0174e0913e6adf86691ef85a4ead47` | NVIDIA Open Model License |
+| `nvidia/Qwen4-35B-A3B-NVFP4` (the Hub redirects the earlier name `nvidia/Qwen4-35B-NVFP4` to it) | `00b1f612ea8c24739c2fc38d010d92ce54349e22`, and the earlier `8e5a3e908c39c939720386f56dccabdcc4da79d1` | Apache-2.0 |
+| `nvidia/Qwen4-35B-A3B-FP4-Local` | `fffdb878884da620f04712f9f7c787ef8c5cd546` | Apache-2.0 |
+| `nvidia/Qwen3.8-Flash-Next-FP4-Local` | `3c1a551a78413644741ed0057952b51e4d9df940`, and the earlier `b9ce18a6887e18c089fdea8509a33e63429a3300` | NVIDIA Open Model Agreement |
+| `nvidia/Qwen3.8-Flash-Next-NVFP4`, Built on NVIDIA Cosmos | `fc694b54fb0174e0913e6adf86691ef85a4ead47` | NVIDIA Open Model License |
 
 The model cards of both Qwen3.8 checkpoints also reference the Qwen Community License 1.0 of the base model
 (`Qwen/Qwen3.8-Flash-Next`). Read the base model's terms as well as NVIDIA's before you use either checkpoint.

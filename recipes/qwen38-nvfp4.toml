@@ -1,0 +1,18 @@
+# Built-in recipe: Qwen3.8-Flash-Next from NVIDIA's NVFP4 checkpoint. The server settings are recipe qwen38's; the
+# checkpoint and its prepared weights are its own.
+
+[recipe]
+name = "qwen38-nvfp4"
+extends = "qwen38"
+description = "Qwen3.8-Flash-Next, NVIDIA NVFP4 checkpoint, FP8 dense weights"
+
+[model]
+repo = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+revision = "fc694b54fb0174e0913e6adf86691ef85a4ead47"
+
+[prepare]
+checkpoint = "nvfp4"
+out = "/data/dgxer-weights-nvfp4"
+
+[requires]
+prepare_disk_gib = 77

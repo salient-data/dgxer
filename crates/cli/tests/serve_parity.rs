@@ -157,6 +157,8 @@ fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>, s
     let q = quickstart(&readme, readme_repo).unwrap();
     let st = Store::load(None).unwrap();
     let mut r = st.resolve(recipe).unwrap();
+    // The README's quickstart downloads the checkpoint that the recipe names.
+    assert_eq!((r.str("model", "repo"), r.str("model", "revision")), (Some(readme_repo), Some(q.revision.as_str())), "{recipe}");
     let family = r.family().unwrap().to_string();
     let bin = serve_bin(&family);
     let schema = Schema::from_binary(&bin).unwrap();
@@ -242,26 +244,26 @@ fn qwen38_matches_serve_engine() {
 #[test]
 #[ignore = "needs both serve binaries; tools/check-recipes.sh runs it"]
 fn qwen4_matches_serve_engine() {
-    assert_same("qwen4", "nvidia/Qwen4-35B-NVFP4", "fp8");
+    assert_same("qwen4", "nvidia/Qwen4-35B-A3B-NVFP4", "fp8");
 }
 
 #[test]
 #[ignore = "needs both serve binaries; tools/check-recipes.sh runs it"]
 fn qwen4_bf16_matches_serve_engine() {
-    assert_same("qwen4-bf16", "nvidia/Qwen4-35B-NVFP4", "bf16");
+    assert_same("qwen4-bf16", "nvidia/Qwen4-35B-A3B-NVFP4", "bf16");
 }
 
 #[test]
 #[ignore = "needs both serve binaries; tools/check-recipes.sh runs it"]
 fn a_changed_setting_is_caught() {
-    let differ = run_case("qwen4", "nvidia/Qwen4-35B-NVFP4", "fp8", Some("serve.lanes=4"), &[]);
+    let differ = run_case("qwen4", "nvidia/Qwen4-35B-A3B-NVFP4", "fp8", Some("serve.lanes=4"), &[]);
     assert_eq!(differ.len(), 1, "{differ:?}");
     assert!(differ[0].starts_with("lanes: serve-engine.sh Some(\"8\"), dgxer Some(\"4\")"), "{differ:?}");
     let differ = run_case("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local", "fp8", Some("serve.lane_cap=unset"), &[]);
     assert!(differ.iter().any(|d| d.starts_with("lane_cap:")), "{differ:?}");
     // A variable passed to the script's container only (a bare-name -e, which the flag comparison strips as PASS_ENV)
     // still shows: its value reaches the script's settings and not dgxer's.
-    let differ = run_case("qwen4", "nvidia/Qwen4-35B-NVFP4", "fp8", None, &[("PASS_ENV", "DGX_COPY"), ("DGX_COPY", "0")]);
+    let differ = run_case("qwen4", "nvidia/Qwen4-35B-A3B-NVFP4", "fp8", None, &[("PASS_ENV", "DGX_COPY"), ("DGX_COPY", "0")]);
     assert_eq!(differ.len(), 1, "{differ:?}");
     assert!(differ[0].starts_with("copy: serve-engine.sh Some(\"false\"), dgxer Some(\"true\")"), "{differ:?}");
 }

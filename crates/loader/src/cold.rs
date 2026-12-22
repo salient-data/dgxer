@@ -320,7 +320,6 @@ struct Scratch<'a> {
     t16_stage: Option<&'a dgx_gpu::DeviceBuffer<u8>>,
 }
 
-/// `mxfp8_to_bf16` of `n` elements at `w` (scales at `sc`) into `out`.
 /// An E4M3 (fn) code as BF16 bits, exactly: its f32 has at most 4 significant bits, so the low half is zero.
 pub(crate) fn ple_code_bf16(c: u8) -> u16 {
     let f = dgx_ple::fp8_e4m3fn_to_f32(c).to_bits();
@@ -328,6 +327,7 @@ pub(crate) fn ple_code_bf16(c: u8) -> u16 {
     (f >> 16) as u16
 }
 
+/// `mxfp8_to_bf16` of `n` elements at `w` (scales at `sc`) into `out`.
 fn expand_mxfp8(p: &Packers, stream: &Stream, w: sys::CUdeviceptr, sc: sys::CUdeviceptr, n: usize, out: sys::CUdeviceptr) -> Result<()> {
     let nn = n as i64;
     let cfg = LaunchConfig::linear((n.div_ceil(256) as u32).min(48 * 32), 256);
@@ -604,6 +604,10 @@ fn run_job(
             let len = job.srcs[0].len as usize;
             cuda(unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src_h(0).cast(), len, stream.raw()) }, "cuMemcpyHtoDAsync")?;
         }
+        Work::DraftRowsMx { at, rows } => {
+            let staged = scratch.draft_rows.expect("draft rows without a staging buffer");
+            expand_mxfp8(p, stream, src_d(0), src_d(1), rows * HIDDEN, staged.device_ptr() + at)?;
+        }
     }
     Ok(())
 }
@@ -678,6 +682,63 @@ mod rowscale_tests {
         }
         assert_eq!(bad, 0, "{bad} of {checked} products round");
         assert!(checked > 10_000_000, "{checked}");
+    }
+}
+
+#[cfg(test)]
+mod draft_rows_mx_tests {
+    use super::*;
+    use crate::plan::{DRAFT_BASE, N_SPECIAL, SPECIAL0};
+
+    /// GPU test (run with --ignored): `Work::DraftRowsMx`'s expansion against the CPU rule, for the added tokens' rows
+    /// (from [`SPECIAL0`]) and the last ordinary rows. The sources are a whole `lm_head` and its scales, each at 8 mod 16 as a
+    /// tensor in a file can be, with content only in the rows read and their neighbours, so a wrong row or a wrong scale
+    /// offset gives wrong values. `tests/plan_nvidia.rs` checks that the plan's jobs have these offsets.
+    #[test]
+    #[ignore]
+    fn added_token_rows_expand_like_the_cpu_rule() {
+        let ctx = Context::new(0).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+        let stream = Stream::new(&ctx).unwrap();
+        let p = Packers::load(&module).unwrap();
+        let k = HIDDEN;
+        // Every finite E4M3 code, and scales 2^-27 .. 2^20: each product is a normal BF16 value or zero.
+        let code = |row: usize, i: usize| {
+            let b = (row.wrapping_mul(167) ^ i.wrapping_mul(37) ^ (i >> 7)) as u8;
+            if b & 0x7F == 0x7F { b ^ 2 } else { b }
+        };
+        let scale = |row: usize, g: usize| 100 + ((row * 13 + g * 5) % 48) as u8;
+        let total = SPECIAL0 + N_SPECIAL + 8;
+        let mut w = dgx_gpu::DeviceBuffer::<u8>::alloc(&ctx, total * k + 16).unwrap();
+        let mut sc = dgx_gpu::DeviceBuffer::<u8>::alloc(&ctx, total * k / 32 + 16).unwrap();
+        w.memset_u8(0).unwrap();
+        sc.memset_u8(0).unwrap();
+        let (wp, sp) = (w.device_ptr() + 8, sc.device_ptr() + 8);
+        let up = |at: sys::CUdeviceptr, v: &[u8]| {
+            cuda(unsafe { sys::cuMemcpyHtoD_v2(at, v.as_ptr().cast(), v.len()) }, "cuMemcpyHtoD").unwrap();
+        };
+        for (r0, r1) in [(DRAFT_BASE - 40, DRAFT_BASE + 8), (SPECIAL0 - 8, total)] {
+            let codes: Vec<u8> = (r0..r1).flat_map(|r| (0..k).map(move |i| code(r, i))).collect();
+            let scales: Vec<u8> = (r0..r1).flat_map(|r| (0..k / 32).map(move |g| scale(r, g))).collect();
+            up(wp + (r0 * k) as u64, &codes);
+            up(sp + (r0 * k / 32) as u64, &scales);
+        }
+        for (first, rows) in [(SPECIAL0, N_SPECIAL), (DRAFT_BASE - 32, 32)] {
+            let mut out = dgx_gpu::DeviceBuffer::<u16>::alloc(&ctx, rows * k).unwrap();
+            out.memset_u8(0xA5).unwrap();
+            expand_mxfp8(&p, &stream, wp + (first * k) as u64, sp + (first * k / 32) as u64, rows * k, out.device_ptr()).unwrap();
+            stream.synchronize().unwrap();
+            let mut got = vec![0u16; rows * k];
+            out.copy_to_host(&mut got).unwrap();
+            for r in 0..rows {
+                for i in 0..k {
+                    let row = first + r;
+                    let v = dgx_ple::fp8_e4m3fn_to_f32(code(row, i)) * 2f32.powi(scale(row, i / 32) as i32 - 127);
+                    assert_eq!(v.to_bits() & 0xFFFF, 0, "the product is a BF16 value");
+                    assert_eq!(got[r * k + i], (v.to_bits() >> 16) as u16, "row {row} column {i}");
+                }
+            }
+        }
     }
 }
 

@@ -15,6 +15,7 @@ use dgx_spec::round::{ERR_CATCHUP, ERR_ROWS, LERR_CATCHUP, LERR_NONFINITE};
 use dgx_spec::sample::SampleSeq;
 use tokio::sync::mpsc;
 
+use crate::admit_gate::{AdmitGate, Mark, PARK, Wake, park};
 use crate::robust::Robust;
 use crate::sample::{self, Rng};
 
@@ -117,6 +118,11 @@ impl KvDeferral {
         self.stopped = None;
         Some(format!("[kv] deferral end: req {w} left the queue while waiting for KV pages"))
     }
+
+    /// When backfill closes for the deferred front request; None once it has, or with no deferral.
+    fn backfill_end(&self) -> Option<std::time::Instant> {
+        self.wait.filter(|&(w, _)| self.stopped != Some(w)).map(|(_, t)| t + BACKFILL_WINDOW)
+    }
 }
 
 /// DGX_ADMIT_TRACE's skip line: request `id` (a prompt of `n` tokens, waiting `waited_ms`) stays queued for `why`.
@@ -187,7 +193,7 @@ pub struct WorkerConfig {
     /// `DGX_QUEUE_TIMEOUT_S`): [`crate::CudaEngine::submit`] fails over the bound,
     /// and the worker ends a request still waiting past the timeout.
     pub queue: QueueLimits,
-    /// The real vocabulary (`dgx_server::real_vocab`: the tokenizer's id limit, max id + 1): the host sampler
+    /// The sampled vocabulary (`dgx_server::sampled_vocab`: the tokenizer's ids without its reserved ones): the host sampler
     /// (`--no-spec`) never chooses or reports an id at or above it. The logits row is `dgx_engine::VOCAB` wide, which
     /// is more. The default is `dgx_engine::VOCAB`, which excludes nothing; dgx-serve-cuda sets it to the same value
     /// as the engine's `Options::real_vocab`.
@@ -259,6 +265,14 @@ struct PrefillQuantum {
     scale_span: Option<(f64, f64)>,
     /// The prompt's first [`FIRST_PIECES`] measured pieces, as its `prefill pacing:` line prints them.
     first: Vec<String>,
+    /// An event that ended at a known wall time (unix seconds), at startup: it places a slow piece in time
+    /// ([`Self::report_slow`]). The two clocks may drift apart by some parts per million. None: it could not be taken.
+    clock: Option<(dgx_gpu::Event, f64)>,
+}
+
+/// The wall clock, in unix seconds.
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 /// What a prefill-quantum piece is.
@@ -306,7 +320,8 @@ impl PrefillQuantum {
         let table = eng.table_layer().map(|layer| TableWait { layer, ms_per_row: TableWait::QWEN4_GB10_MS_PER_ROW });
         let cfg = PlanConfig { t_q_ms, pass_rows, row_align: dgx_engine::PREFILL_SELECT_ROWS, cut: QsaCut::SelectGroups, table };
         let pacer = Pacer::new(layout, LayerModel::QWEN4_GB10, cfg);
-        PrefillQuantum { pacer, grant: false, left: 0, row_end: None, open: None, timing: VecDeque::new(), ends: 0, end_worst_ms: 0.0, cut_calls: 0, last_host_ms: 0.0, scale_span: None, first: Vec::new() }
+        let clock = eng.stream_event().ok().and_then(|e| eng.stream.synchronize().ok().map(|()| (e, unix_now())));
+        PrefillQuantum { pacer, grant: false, left: 0, row_end: None, open: None, timing: VecDeque::new(), ends: 0, end_worst_ms: 0.0, cut_calls: 0, last_host_ms: 0.0, scale_span: None, first: Vec::new(), clock }
     }
 
     /// Reads the finished pieces' GPU times without waiting for the rest: planned pieces feed the pacer, end
@@ -344,18 +359,25 @@ impl PrefillQuantum {
         }
     }
 
-    /// One line for a piece that took more than [`SLOW_PIECE_BUDGETS`] budgets: what it was, how it was priced, and
-    /// when its time was read (at or after its end).
+    /// Two lines for a piece that took more than [`SLOW_PIECE_BUDGETS`] budgets: what it was, how it was priced and
+    /// when its time was read (at or after its end); then when it ran.
     fn report_slow(&self, p: &OpenPiece, ms: f64) {
         let budget = self.pacer.config().t_q_ms;
         if ms <= SLOW_PIECE_BUDGETS * budget {
             return;
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let now = unix_now();
         eprintln!(
             "prefill piece over budget: {ms:.1} ms, budget {budget} ms, kind {:?}, predicted {:.1} ms, scale at grant {:.3}, unread at grant {}, layers {}..{}, rows {}..{} of the pass at {}, read at unix {now:.3}",
             p.kind, p.predicted_ms, p.scale, p.unread, p.layers.start, p.layers.end, p.rows.start, p.rows.end, p.pos0
         );
+        // A line of its own: log parsers match the line above to its end.
+        if let Some((e, at)) = &self.clock
+            && let Ok(since) = p.start.elapsed_ms_since(e)
+        {
+            let start = at + f64::from(since) / 1e3;
+            eprintln!("prefill piece times: started at unix {start:.3}, ended at unix {:.3}", start + ms / 1e3);
+        }
     }
 
     /// The `prefill quantum:` line of the prompt that just finished (`last_ms`: its last pass end's GPU time, if
@@ -417,13 +439,15 @@ struct Req {
     ticket: Option<WaitTicket>,
     /// DGX_ADMIT_TRACE only: when the worker received the request (None with the trace off: no clock read).
     arrived: Option<std::time::Instant>,
+    /// Admissions of this request refused for KV pages (DGX_KV_TRACE prints them).
+    refusals: u64,
 }
 
 impl Req {
     fn new(id: RequestId, r: GenerateRequest, tx: mpsc::UnboundedSender<EngineEvent>, cached: Arc<AtomicUsize>, ticket: WaitTicket) -> Self {
         let seed = r.params.seed.unwrap_or(id.wrapping_mul(0x2545f4914f6cdd1d));
         let arrived = admit_trace().then(std::time::Instant::now);
-        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket), arrived }
+        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket), arrived, refusals: 0 }
     }
 
     fn end(&self, reason: FinishReason) {
@@ -498,8 +522,13 @@ struct Prefilling {
 /// returns how many requests it failed. For a PLE reader failure: requests sent while the worker was blocked (in a
 /// long prefill, say) are still in the channel then, and would otherwise see their stream close with no event.
 fn fail_unread(inbox: &std_mpsc::Receiver<Msg>, msg: &str) -> usize {
+    fail_messages(std::iter::from_fn(|| inbox.try_recv().ok()), msg)
+}
+
+/// [`fail_unread`] for messages already taken from the channel.
+fn fail_messages(msgs: impl IntoIterator<Item = Msg>, msg: &str) -> usize {
     let mut n = 0;
-    while let Ok(m) = inbox.try_recv() {
+    for m in msgs {
         if let Msg::Submit(_, _, tx, _, _) = m {
             let _ = tx.send(EngineEvent::Error(msg.to_string()));
             n += 1;
@@ -508,10 +537,32 @@ fn fail_unread(inbox: &std_mpsc::Receiver<Msg>, msg: &str) -> usize {
     n
 }
 
+/// Whether an open pass hands control back to the worker's loop between two pieces, beyond the yields to decode rounds.
+///
+/// `client_gone`: an open prompt's client has left or cancelled it, so the loop must cancel it before more of it runs.
+/// With nothing decoding (`busy` false) nothing else interrupts a prompt, however long: then any message in the channel
+/// is a reason too. The messages read here go to `early`, in order, which the loop handles before the channel's.
+/// While lanes decode the channel is not read here, so the rounds' schedule does not depend on it.
+fn called_away(inbox: &std_mpsc::Receiver<Msg>, early: &mut Vec<Msg>, busy: bool, client_gone: bool) -> bool {
+    if !busy {
+        early.extend(std::iter::from_fn(|| inbox.try_recv().ok()));
+    }
+    client_gone || !early.is_empty()
+}
+
+/// Whether an open prompt's client has gone, or has cancelled it and still holds the handle (`cancels`:
+/// [`Counts::cancels`]), and the prompt is not yet marked cancelled. A prompt cancelled inside a packed pass stays open
+/// until the pass ends; it counts once, or the pass would never go on.
+fn client_gone(pf: &[Prefilling], cancels: &[RequestId]) -> bool {
+    pf.iter().any(|p| !p.cancelled && (p.req.tx.is_closed() || cancels.contains(&p.req.id)))
+}
+
 struct Worker {
     /// The server's requests and cancels, in order. Read by the loop in [`run`]; drained by
     /// [`Worker::fail_everything`] on a PLE reader failure.
     inbox: std_mpsc::Receiver<Msg>,
+    /// Messages an open pass has read from `inbox` ([`called_away`]); the loop in [`run`] handles them first.
+    early: Vec<Msg>,
     eng: Gpu,
     sched: Scheduler,
     mb: Box<Mailbox>,
@@ -525,8 +576,8 @@ struct Worker {
     layer_credit: usize,
     /// The prefill quantum; None (the default) leaves the schedule to `layer_credit`.
     quantum: Option<PrefillQuantum>,
-    /// DGX_KV_TRACE: admissions refused for pages since the last admission.
-    kv_nopages: u64,
+    /// Holds admission while the front request waits for KV pages and nothing has changed ([`AdmitGate`]).
+    gate: AdmitGate,
     /// The front request's deferral for KV pages and its bounded backfill ([`KvDeferral`]).
     kv_defer: KvDeferral,
     /// DGX_ADMIT_TRACE: the (request, reason) of the last skip line, so a request logs once per reason change.
@@ -793,6 +844,7 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
     let quantum = (cfg.prefill_quantum_ms > 0.0 && !cfg.prefill_first).then(|| PrefillQuantum::new(&eng, cfg.pass_rows, cfg.prefill_quantum_ms));
     let mut w = Worker {
         inbox: rx,
+        early: Vec::new(),
         eng,
         sched,
         mb: Box::default(),
@@ -802,7 +854,7 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         pf: Vec::new(),
         layer_credit: 0,
         quantum,
-        kv_nopages: 0,
+        gate: AdmitGate::default(),
         kv_defer: KvDeferral::default(),
         admit_last: None,
         counted_round: 0,
@@ -830,8 +882,8 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
             w.reader_failed(why);
         }
         let host_idle = w.waiting.is_empty() && w.pf.is_empty() && w.lanes.iter().all(Option::is_none) && w.pending.iter().all(Option::is_none) && w.prompt_pending.iter().all(Option::is_none);
-        let mut msgs = Vec::new();
-        if host_idle && !w.mr.as_ref().is_some_and(|m| m.busy()) {
+        let mut msgs = std::mem::take(&mut w.early);
+        if msgs.is_empty() && host_idle && !w.mr.as_ref().is_some_and(|m| m.busy()) {
             match w.inbox.recv() {
                 Ok(m) => msgs.push(m),
                 Err(_) => return w.shutdown(),
@@ -844,6 +896,13 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
                     msgs.push(m);
                 }
             }
+        }
+        // The front request waits for pages and nothing decodes: what frees them is an insert check's answer, polled
+        // below. A short sleep on the channel; a new message ends it.
+        if w.only_waits_for_pages()
+            && let Some(m) = park(&w.inbox, PARK)
+        {
+            msgs.push(m);
         }
         // Rounds in flight: no waiting here. The round driver needs prompt polls (the
         // next round's PLE rows go to the reader when a round publishes, a draft
@@ -858,7 +917,10 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         for m in msgs {
             match m {
                 Msg::Submit(id, req, tx, cached, ticket) => w.waiting.push_back(Req::new(id, *req, tx, cached, ticket)),
-                Msg::Cancel(id) => w.cancel(id)?,
+                Msg::Cancel(id) => {
+                    counts.cancel_taken(id);
+                    w.cancel(id)?
+                }
             }
         }
         w.fail_if_reader_failed();
@@ -917,7 +979,10 @@ impl Worker {
 
     /// Sends `msg` as an error to every waiting, prefilling and running request.
     fn fail_everything(&mut self, msg: &str) {
+        fail_messages(std::mem::take(&mut self.early), msg);
         fail_unread(&self.inbox, msg);
+        // The cancels among those messages do not reach the loop, which would have cleared their notes.
+        self.counts.cancels.lock().unwrap().clear();
         for r in std::mem::take(&mut self.waiting) {
             r.fail(msg.to_string());
         }
@@ -1129,7 +1194,8 @@ impl Worker {
 
     /// Called when the front request is refused for KV pages on a busy engine. Starts (and logs, once) its
     /// deferral, and returns the queue index of the first later request that backfill may admit ahead of it: one whose
-    /// whole need (prompt and its first promise) fits in the free pages above every promise, without evicting. None
+    /// whole need (prompt and its first promise) fits above every promise in the pages that are free or that only the
+    /// prefix cache holds ([`dgx_sched::Scheduler::fits_now`]). None
     /// once the front has waited [`BACKFILL_WINDOW`] (logged once), so a stream of small requests cannot starve it.
     fn backfill_candidate(&mut self, usable: usize) -> Option<usize> {
         let head = self.waiting.front()?;
@@ -1148,7 +1214,7 @@ impl Worker {
         }
         (1..self.waiting.len()).find(|&j| {
             let r = &self.waiting[j];
-            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_pending(&r.prompt, &self.pending) && self.sched.fits_free(r.prompt.len(), r.params.max_tokens as usize)
+            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_pending(&r.prompt, &self.pending) && self.sched.fits_now(r.prompt.len(), r.params.max_tokens as usize)
         })
     }
 
@@ -1171,8 +1237,41 @@ impl Worker {
         }
     }
 
+    /// Whether something holds pages that it will give back. A pending lane holds pages that its check's answer frees or
+    /// caches, so the engine is not idle then.
+    fn pages_in_use(&self) -> bool {
+        self.lanes.iter().any(Option::is_some) || !self.pf.is_empty() || self.pending.iter().any(Option::is_some) || self.release_deferred.iter().any(Option::is_some)
+    }
+
+    /// The state that decides an admission ([`Mark`]).
+    fn admit_mark(&self) -> Mark {
+        let id = |r: Option<&Req>| r.map_or(0, |r| r.id);
+        Mark {
+            sched: self.sched.state_mark(),
+            front: id(self.waiting.front()),
+            back: id(self.waiting.back()),
+            len: self.waiting.len(),
+            busy: self.pages_in_use(),
+            checks: self.pending.iter().flatten().count(),
+        }
+    }
+
+    /// Whether the front request is held for pages while no lane decodes, no pass is open and no round is in flight, so
+    /// that nothing needs prompt polls.
+    fn only_waits_for_pages(&self) -> bool {
+        !self.waiting.is_empty()
+            && self.pf.is_empty()
+            && self.lanes.iter().all(Option::is_none)
+            && !self.mr.as_ref().is_some_and(|m| m.busy())
+            && self.gate.wake(self.admit_mark(), std::time::Instant::now()).is_none()
+    }
+
     fn admit(&mut self) -> anyhow::Result<()> {
         self.drop_stale_kv_wait();
+        if self.waiting.is_empty() {
+            self.gate.open();
+            return Ok(());
+        }
         // A pass opens with at most one round queued (MultiRound::pump_max; the
         // worker then keeps it at one while the pass is open).
         if !self.pf.is_empty() || self.mr.as_ref().is_some_and(|m| m.in_flight() > 1) {
@@ -1190,6 +1289,12 @@ impl Worker {
             self.note_skip("first round wait", 0);
             return Ok(());
         }
+        // A front request refused for pages is tried again when the scheduler or the queue has changed, not at every
+        // pass of the loop.
+        let now = std::time::Instant::now();
+        let Some(wake) = self.gate.wake(self.admit_mark(), now) else { return Ok(()) };
+        self.gate.open();
+        let mut admitted_any = false;
         let max_ctx = self.eng.options().max_ctx;
         // The API's limit: a prompt past it would fail admission or stop early.
         let usable = crate::usable_context(max_ctx, self.eng.options().seq_rows);
@@ -1223,8 +1328,7 @@ impl Worker {
                 self.note_skip("pending insert", rows);
                 break;
             }
-            // A pending lane holds pages that its check's answer frees or caches: the engine is not idle.
-            let busy = self.lanes.iter().any(Option::is_some) || !self.pf.is_empty() || self.pending.iter().any(Option::is_some) || self.release_deferred.iter().any(Option::is_some);
+            let busy = self.pages_in_use();
             let mut admitted = self.sched.admit_reserving(req.id, &req.prompt, req.params.max_tokens as usize);
             // A cached-completion hit needs one page more than a cold admission (its tail page is pinned while a
             // fresh page takes the copy): on an idle engine nothing will free a page, so retry cold once.
@@ -1239,23 +1343,23 @@ impl Worker {
                     break;
                 }
                 Err(AdmitError::NoPages) if busy => {
-                    // Backfill: while the front waits for pages, a later request whose whole need fits in the
-                    // free pages above every promise is admitted ahead of it, for BACKFILL_WINDOW after its first
+                    // Backfill: while the front waits for pages, a later request whose whole need fits above every
+                    // promise (Scheduler::fits_now) is admitted ahead of it, for BACKFILL_WINDOW after its first
                     // refusal. A backfill candidate refused here (it fit a moment ago) ends this round of admission.
                     // (The request's id and length are copied first: backfill_candidate borrows the worker mutably.)
-                    let (id, n) = (req.id, req.prompt.len());
+                    let (id, n, first) = (req.id, req.prompt.len(), req.refusals == 0);
+                    self.waiting[idx].refusals += 1;
+                    if first && kv_trace() {
+                        self.kv_line(format_args!("nopages req {id} prompt {n} tokens"));
+                    }
                     if idx == 0
                         && let Some(j) = self.backfill_candidate(usable)
                     {
                         idx = j;
                         continue;
                     }
-                    if kv_trace() {
-                        if self.kv_nopages == 0 {
-                            self.kv_line(format_args!("nopages req {id} prompt {n} tokens"));
-                        }
-                        self.kv_nopages += 1;
-                    }
+                    let mark = self.admit_mark();
+                    self.gate.refused(mark, now, self.kv_defer.backfill_end());
                     self.note_skip("no pages", rows);
                     break;
                 }
@@ -1269,6 +1373,11 @@ impl Worker {
             let mut req = self.waiting.remove(idx).unwrap();
             self.note_admitted(&req, idx);
             idx = 0;
+            // The state had not changed since the refusal, and now there is room: the mark misses something.
+            if !admitted_any && matches!(wake, Wake::TimeLimit | Wake::BackfillEnd) {
+                eprintln!("[kv] fault: missed wake-up: req {} admitted by {wake:?}, with nothing seen to change since its refusal", req.id);
+            }
+            admitted_any = true;
             // Admitted: the request leaves the wait queue's count.
             req.ticket = None;
             let lane = adm.lane;
@@ -1276,9 +1385,8 @@ impl Worker {
             // The page-swap count on its own line: the admit line's format ends in 'in flight N' (log parsers anchor on it).
             dbg_line!("prefix cache: page swaps {} (req {})", self.sched.cache.page_swaps(), req.id);
             if kv_trace() {
-                let (id, n, k) = (req.id, req.prompt.len(), self.kv_nopages);
+                let (id, n, k) = (req.id, req.prompt.len(), req.refusals);
                 self.kv_line(format_args!("admit req {id} lane {lane} prompt {n} tokens restored {} after {k} nopages", adm.restored));
-                self.kv_nopages = 0;
             }
             let eng = &mut self.eng;
             eng.lane = lane;
@@ -1520,6 +1628,14 @@ impl Worker {
         }
         let lane = p.lane;
         loop {
+            // Between pieces (between layers without the quantum), once the pass has joined its PLE round: a cancelled
+            // prompt must not run on to its end, which can take minutes and holds every other request back.
+            if self.quantum.as_ref().is_none_or(|q| q.left == 0)
+                && self.eng.prefill_can_interleave()
+                && called_away(&self.inbox, &mut self.early, busy, client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))
+            {
+                return Ok(());
+            }
             // The prefill quantum's next piece, when the last one is enqueued: the pass's end, a layer up to the new
             // pass's PLE layer (inside an end piece), or planned layers.
             let mut end_piece = false;
@@ -2957,6 +3073,143 @@ mod unread_tests {
             assert!(matches!(&got, Ok(EngineEvent::Error(m)) if m == "the PLE reader failed: x"), "request {i}: no error event");
         }
         assert_eq!(fail_unread(&srx, "again"), 0, "the channel is empty after the drain");
+    }
+}
+
+/// A cancelled prompt must stop between two pieces, also when nothing decodes. (`serve_check cancelprefill` checks the
+/// same on the GPU: how soon the next request gets its first token.)
+#[cfg(test)]
+mod cancel_in_prefill_tests {
+    use super::*;
+    use dgx_server::engine::WaitQueue;
+
+    fn submit(id: RequestId) -> (Msg, mpsc::UnboundedReceiver<EngineEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None };
+        let ticket = WaitQueue::new(QueueLimits::default()).enter().unwrap();
+        (Msg::Submit(id, Box::new(req), tx, Arc::new(AtomicUsize::new(0)), ticket), rx)
+    }
+
+    /// An open prompt and its client's end of the event channel.
+    fn open(id: RequestId) -> (Prefilling, mpsc::UnboundedReceiver<EngineEvent>) {
+        let (Msg::Submit(id, req, tx, cached, ticket), rx) = submit(id) else { unreachable!() };
+        let req = Req::new(id, *req, tx, cached, ticket);
+        (Prefilling { lane: 0, req, from: 0, end: 2, snapshots: Vec::new(), pass_rows: 2, cancelled: false, restored_to_end: false }, rx)
+    }
+
+    #[test]
+    fn an_idle_engines_prompt_gives_way_to_a_cancel() {
+        let (stx, srx) = std_mpsc::channel();
+        let mut early = Vec::new();
+        assert!(!called_away(&srx, &mut early, false, false), "nothing to do: the prompt goes on");
+        stx.send(Msg::Cancel(7)).unwrap();
+        assert!(called_away(&srx, &mut early, false, false), "the cancel is seen while the prompt is open");
+        assert!(matches!(early[..], [Msg::Cancel(7)]), "and kept for the loop");
+        assert!(srx.try_recv().is_err(), "taken from the channel once");
+        early.clear(); // the loop took it
+        assert!(!called_away(&srx, &mut early, false, false), "one return for a message, then the prompt goes on");
+    }
+
+    #[test]
+    fn the_messages_keep_their_order_and_none_is_lost() {
+        let (stx, srx) = std_mpsc::channel();
+        let mut early = Vec::new();
+        let (a, _a) = submit(1);
+        let (b, _b) = submit(2);
+        stx.send(a).unwrap();
+        assert!(called_away(&srx, &mut early, false, false));
+        stx.send(b).unwrap();
+        stx.send(Msg::Cancel(1)).unwrap();
+        assert!(called_away(&srx, &mut early, false, false));
+        let got: Vec<(bool, RequestId)> = early
+            .iter()
+            .map(|m| match m {
+                Msg::Submit(id, ..) => (true, *id),
+                Msg::Cancel(id) => (false, *id),
+            })
+            .collect();
+        assert_eq!(got, [(true, 1), (true, 2), (false, 1)]);
+    }
+
+    #[test]
+    fn beside_decoding_lanes_the_channel_is_left_to_the_loop() {
+        let (stx, srx) = std_mpsc::channel();
+        let mut early = Vec::new();
+        stx.send(Msg::Cancel(7)).unwrap();
+        assert!(!called_away(&srx, &mut early, true, false), "a message alone changes no schedule beside decoding lanes");
+        assert!(early.is_empty() && matches!(srx.try_recv(), Ok(Msg::Cancel(7))), "and it is still in the channel");
+        assert!(called_away(&srx, &mut early, true, true), "a prompt nobody waits for stops there too");
+    }
+
+    #[test]
+    fn a_prompt_whose_client_left_counts_until_it_is_marked() {
+        let (a, rx_a) = open(1);
+        let (b, _rx_b) = open(2);
+        let mut pf = vec![a, b];
+        assert!(!client_gone(&pf, &[]), "both clients are there");
+        drop(rx_a);
+        assert!(client_gone(&pf, &[]), "one of a packed pass left");
+        pf[0].cancelled = true;
+        assert!(!client_gone(&pf, &[]), "marked cancelled: the packed pass goes on to its end");
+    }
+
+    /// A prompt that began while an earlier request's round was in flight counts the engine as busy to its end, so the
+    /// channel is not read. A cancel whose events are still read must stop it all the same.
+    #[test]
+    fn a_cancel_with_the_handle_held_stops_a_prompt_that_began_busy() {
+        let (stx, srx) = std_mpsc::channel();
+        let (counts, mut early) = (Counts::default(), Vec::new());
+        let (p, mut rx) = open(7);
+        let mut pf = vec![p];
+        let ask = |early: &mut Vec<Msg>, pf: &[Prefilling]| called_away(&srx, early, true, client_gone(pf, &counts.cancels.lock().unwrap()));
+        assert!(!ask(&mut early, &pf), "nobody cancelled it");
+        // CudaEngine::cancel, for another request and then for this one.
+        for (id, away) in [(8, false), (7, true)] {
+            counts.cancel_sent(id);
+            stx.send(Msg::Cancel(id)).unwrap();
+            assert_eq!(ask(&mut early, &pf), away, "after the cancel of request {id}");
+        }
+        assert!(rx.try_recv().is_err() && !pf[0].req.tx.is_closed(), "the client still listens");
+        assert!(early.is_empty(), "the messages stay in the channel for the loop");
+        // The loop takes both messages; a packed pass then runs on with the prompt marked.
+        for m in std::iter::from_fn(|| srx.try_recv().ok()) {
+            let Msg::Cancel(id) = m else { unreachable!() };
+            counts.cancel_taken(id);
+        }
+        pf[0].cancelled = true;
+        assert!(counts.cancels.lock().unwrap().is_empty(), "nothing is left behind");
+        assert!(!ask(&mut early, &pf));
+    }
+
+    #[test]
+    fn a_failure_also_fails_the_messages_an_open_pass_has_read() {
+        let (m, mut rx) = submit(1);
+        let mut early = vec![m, Msg::Cancel(1)];
+        assert_eq!(fail_messages(std::mem::take(&mut early), "x"), 1);
+        assert_eq!(fail_messages(std::mem::take(&mut early), "x"), 0);
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::Error(e)) if e == "x"));
+        assert!(rx.try_recv().is_err(), "the error is sent once");
+    }
+
+    /// The places that make the above hold in the worker, as source checks: the worker itself needs a GPU.
+    #[test]
+    fn the_prefill_loop_asks_before_each_piece_and_the_main_loop_takes_the_messages() {
+        const SRC: &str = include_str!("worker.rs");
+        let body = |name: &str| {
+            let at = SRC.find(&format!("    fn {name}(")).unwrap();
+            &SRC[at..at + SRC[at..].find("\n    }\n").unwrap()]
+        };
+        let prefill = body("prefill");
+        let ask = prefill.find("called_away(&self.inbox, &mut self.early, busy, client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))").expect("prefill never asks whether it is called away");
+        assert!(prefill.find("        loop {\n").unwrap() < ask, "asked in the loop, not once before it");
+        assert!(ask < prefill.find("q.pacer.next(cur)").unwrap(), "asked before a piece is planned");
+        assert!(ask < prefill.find("self.eng.prefill_layer()?").unwrap(), "asked before a layer is enqueued");
+        assert!(SRC.contains("let mut msgs = std::mem::take(&mut w.early);\n        if msgs.is_empty() && host_idle"), "the loop handles them first and never sleeps on them");
+        assert!(body("fail_everything").contains("fail_messages(std::mem::take(&mut self.early), msg)"), "a failure reaches them");
+        assert!(SRC.contains("counts.cancel_taken(id);\n                    w.cancel(id)?"), "the loop clears a cancel's note as it takes the message");
+        assert!(body("fail_everything").contains("self.counts.cancels.lock().unwrap().clear();"), "a failure drops the messages, so it clears their notes");
+        const LIB: &str = include_str!("lib.rs");
+        assert!(LIB.contains("self.counts.cancel_sent(id);\n        self.send(Msg::Cancel(id));"), "the note is there before the message, so none stays behind");
     }
 }
 

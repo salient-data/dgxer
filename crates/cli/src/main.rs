@@ -601,6 +601,7 @@ fn native_prepare(r: &Resolved, ctx: &Context, a: &StageArgs, repo: &Path, targe
     let family = r.family()?;
     let wb = settings::find_tool(Tool::Weights, family, a.weights_bin.as_deref(), target)?;
     let c = native_prepare_cmd(r, ctx, repo, &wb, a.redo.as_deref())?;
+    native::raise_memlock();
     run_cmd(&c, repo)?;
     println!("prepared {}: dgxer start --recipe {} serves it", plan::out_dir(r, ctx)?.display(), r.name);
     Ok(())
@@ -622,6 +623,11 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     }
     let found = settings::find_tool(Tool::Serve, family, a.serve_bin.as_deref(), target)?;
     let bin = std::fs::canonicalize(&found).with_context(|| format!("serve binary {}", found.display()))?;
+    // One CARGO_TARGET_DIR for two models holds the binary of the last build.
+    let built = settings::Schema::from_binary(&bin)?.family;
+    if built != family {
+        bail!("{} is built for {built}, the recipe needs {family}: run dgxer build --recipe {}", bin.display(), r.name);
+    }
     let ctx = Context { repo: ctx.repo.clone(), env: ctx.env, serve_bin: Some(bin.clone()) };
     let p = plan::start_plan(r, &ctx, Backend::Native, Some(&we), "")?;
     if let Some(pk) = we.get("PACKED").filter(|v| !v.is_empty()) {
@@ -670,6 +676,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         args,
         cwd,
     };
+    native::raise_memlock();
     let mut cmd = std::process::Command::new(&bin);
     cmd.args(["--config", &cfg]);
     if !a.detach {
@@ -871,8 +878,10 @@ fn api_key_help(path: &str) -> String {
 
 fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> Result<()> {
     let dir = native::state_dir(&env)?;
+    // Held to the end. A recipe whose first start began after this look has no lock here and is left alone.
+    let held = native::hold_starts(&dir, recipe, Duration::from_secs(30))?;
     let (mut recs, mut unreadable): (Vec<(PathBuf, RunRecord)>, Vec<PathBuf>) = (Vec::new(), Vec::new());
-    for (p, r) in RunRecord::all(&dir) {
+    for (p, r) in RunRecord::all(&dir).into_iter().filter(|(p, _)| held.iter().any(|(n, _)| p.file_stem().is_some_and(|s| s == n.as_str()))) {
         match r {
             Ok(r) => recs.push((p, r)),
             Err(_) => unreadable.push(p),
@@ -1028,10 +1037,12 @@ fn recipe_stages(name: &str) -> Result<serde_json::Value> {
     let out = plan::out_dir(&r, &ctx)?;
     let prepare = match std::fs::read_to_string(out.join("weights.env")).ok().map(|t| plan::parse_weights_env(&t)) {
         Some(Ok(we)) => {
-            let rev_ok = we.get("MODEL_REV").map(String::as_str) == r.str("model", "revision");
+            let rev = we.get("MODEL_REV").map(String::as_str).unwrap_or("");
+            let rev_ok = r.accepts_revision(rev);
+            let from = if Some(rev) == r.str("model", "revision") { String::new() } else { format!(", from revision {}", &rev[..rev.len().min(8)]) };
             let pk = we.get("PACKED").cloned().unwrap_or_default();
             match (rev_ok, Path::new(&pk).is_file()) {
-                (true, true) => format!("prepared in {} ({pk})", out.display()),
+                (true, true) => format!("prepared in {} ({pk}{from})", out.display()),
                 (false, _) => format!("{} is for another revision: run dgxer prepare", out.display()),
                 (true, false) => format!("{pk} is missing: run dgxer prepare"),
             }
@@ -1109,17 +1120,20 @@ fn doctor_cmd(recipe: &str, sets: &[String], repo: Option<&Path>, serve_bin: Opt
         Some(v) => checks.push(c(Level::Ok, "python3", v.trim().to_string())),
         None => checks.push(c(Level::Warn, "python3", "not found: dgxer prepare needs it".into())),
     }
-    if checkpoint == "fp4local" && native::output_of(&["python3", "-c", "import numpy"]).is_none() {
-        checks.push(c(Level::Warn, "numpy", "not importable: the fp4local prepare's ple step needs NumPy".into()));
+    if checkpoint.ends_with("fp4local") && native::output_of(&["python3", "-c", "import numpy"]).is_none() {
+        checks.push(c(Level::Warn, "numpy", format!("not importable: the {checkpoint} prepare's ple step needs NumPy")));
     }
     let hub = native::hub_cache(&env);
     let repo_id = r.str("model", "repo").unwrap_or("");
     let rev = r.str("model", "revision").unwrap_or("");
-    let snap = hub.join(format!("models--{}", repo_id.replace('/', "--"))).join("snapshots").join(rev);
-    checks.push(if snap.is_dir() {
+    // Any accepted revision does; the recipe's own is looked for first and is the one named when none is there.
+    let snaps: Vec<PathBuf> = (r.accepted_revisions().iter())
+        .map(|(p, v)| hub.join(format!("models--{}", p.replace('/', "--"))).join("snapshots").join(v))
+        .collect();
+    checks.push(if let Some(snap) = snaps.iter().find(|s| s.is_dir()) {
         c(Level::Ok, "checkpoint", snap.display().to_string())
     } else {
-        c(Level::Warn, "checkpoint", format!("{repo_id} @ {rev} is not in the Hub cache ({}): dgxer prepare needs it", snap.display()))
+        c(Level::Warn, "checkpoint", format!("{repo_id} @ {rev} is not in the Hub cache ({}): dgxer prepare needs it", snaps[0].display()))
     });
     let ctx = Context { repo: src.clone().unwrap_or_else(|| PathBuf::from(".")), env: &env, serve_bin: None };
     let out = plan::out_dir(&r, &ctx)?;

@@ -9,7 +9,7 @@ description = "Qwen3.8-Flash-Next, NVIDIA FP4-Local checkpoint, FP8 dense weight
 [model]
 family = "qwen38"
 repo = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
-revision = "b9ce18a6887e18c089fdea8509a33e63429a3300"
+revision = "3c1a551a78413644741ed0057952b51e4d9df940"
 
 [build]
 kernels_gencode = "sm_121a"

@@ -6,7 +6,7 @@
 //! The container backend mounts what it needs and writes container paths into the serve config file, as
 //! `tools/serve-engine.sh` does with its command-line flags.
 
-use crate::recipe::Resolved;
+use crate::recipe::{Resolved, revision_group};
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -249,7 +249,9 @@ pub fn build_plan(r: &Resolved, backend: Backend, image: &str) -> Result<Cmd> {
 }
 
 /// The prepare command, as the README writes it: `--checkpoint` only when it is not the default `fp4local`,
-/// `--dense` only for bf16.
+/// `--dense` only for bf16, `--revision` only when the recipe names another revision than the newest accepted one
+/// (without it, the script takes the revision the weights directory was prepared from, else the newest one in the Hub
+/// cache).
 pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str) -> Result<Cmd> {
     r.family()?;
     let mut argv = vec!["tools/prepare-weights.sh".to_string()];
@@ -259,6 +261,10 @@ pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str) -> Result<Cmd> {
     }
     if r.str("prepare", "dense") == Some("bf16") {
         argv.extend(["--dense".into(), "bf16".into()]);
+    }
+    let rev = r.str("model", "revision").unwrap_or("");
+    if revision_group(rev).is_none_or(|g| g[0].1 != rev) {
+        argv.extend(["--revision".into(), rev.into()]);
     }
     argv.extend(["--image".into(), image.to_string(), "--out".into(), out_dir(r, ctx)?.display().to_string()]);
     Ok(Cmd { env: vec![], argv })
@@ -295,15 +301,19 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             None => Some(placeholder(k)),
         }
     };
+    // The revision the weights were prepared from, which the pack's header names too: any revision the recipe accepts.
+    let mut model_rev = r.str("model", "revision").unwrap_or("").to_string();
     if let Some(m) = weights_env {
-        let rev = r.str("model", "revision").unwrap_or("");
-        if m.get("MODEL_REV").map(String::as_str) != Some(rev) {
+        let have = m.get("MODEL_REV").map(String::as_str).unwrap_or("");
+        if !r.accepts_revision(have) {
+            let want: Vec<String> = r.accepted_revisions().into_iter().map(|(_, v)| v).collect();
             bail!(
-                "{}/weights.env is for revision {:?}, the recipe needs {rev}: run the prepare step for this recipe",
+                "{}/weights.env is for revision {have:?}, the recipe needs {}: run the prepare step for this recipe",
                 out.display(),
-                m.get("MODEL_REV").map(String::as_str).unwrap_or("")
+                want.join(" or ")
             );
         }
+        model_rev = have.to_string();
         let dense = m.get("DENSE_PRECISION").map(String::as_str).filter(|v| !v.is_empty()).unwrap_or("fp8");
         let want = r.str("prepare", "dense").unwrap_or("fp8");
         if dense != want {
@@ -311,7 +321,6 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
         }
     }
     let model_host = we("MODEL_HOST").ok_or_else(|| anyhow!("weights.env has no MODEL_HOST"))?;
-    let model_rev = r.str("model", "revision").unwrap_or("").to_string();
     let packed = we("PACKED").ok_or_else(|| anyhow!("weights.env has no PACKED"))?;
     let tokenizer = we("TOKENIZER");
     let template = we("CHAT_TEMPLATE");
@@ -525,6 +534,14 @@ mod tests {
         let mut bad = we.clone();
         bad.insert("MODEL_REV".into(), "0".repeat(40));
         assert!(start_plan(&r, &ctx, Backend::Container, Some(&bad), "dgxer:dev").unwrap_err().to_string().contains("revision"));
+        // Weights of another checkpoint are refused although their revision is an accepted one elsewhere.
+        bad.insert("MODEL_REV".into(), "fffdb878884da620f04712f9f7c787ef8c5cd546".into());
+        assert!(start_plan(&r, &ctx, Backend::Container, Some(&bad), "dgxer:dev").unwrap_err().to_string().contains("revision"));
+        // Weights prepared from the recipe's own revision start too, and the server is given that snapshot.
+        let mut newer = we.clone();
+        newer.insert("MODEL_REV".into(), r.str("model", "revision").unwrap().into());
+        let q = start_plan(&r, &ctx, Backend::Container, Some(&newer), "dgxer:dev").unwrap();
+        assert!(q.serve_toml.contains("checkpoint = \"/hfrepo/snapshots/00b1f612ea8c24739c2fc38d010d92ce54349e22\"\n"), "{}", q.serve_toml);
 
         let p = start_plan(&r, &ctx, Backend::Container, None, "img:x").unwrap();
         assert!(p.cmd.shell().contains("'<directory of PACKED from weights.env>:/packed:ro'"), "{}", p.cmd.shell());
@@ -560,6 +577,14 @@ mod tests {
         assert_eq!(
             bf.shell(),
             "tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:dev --out /data/dgxer-weights-qwen4-bf16"
+        );
+        // A recipe pinned to an earlier revision prepares that one.
+        let mut old = s.resolve("qwen4").unwrap();
+        old.set("model.revision=8e5a3e908c39c939720386f56dccabdcc4da79d1").unwrap();
+        assert_eq!(
+            prepare_plan(&old, &ctx, "dgxer:dev").unwrap().shell(),
+            "tools/prepare-weights.sh --checkpoint qwen4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1 --image dgxer:dev \
+             --out /data/dgxer-weights-qwen4"
         );
     }
 

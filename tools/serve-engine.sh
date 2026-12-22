@@ -6,7 +6,7 @@
 # answers 200; follow the boot with `docker logs -f $NAME`.
 #
 #   set -a; . "$W/weights.env"; set +a        # written by tools/prepare-weights.sh
-#   IMAGE=dgxer:v1.6 ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
+#   IMAGE=dgxer:<release> ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
 #     DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
 #     API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 #
@@ -30,9 +30,9 @@
 #               $HF_HUB_CACHE, else $HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub, else ~/.cache/huggingface/hub;
 #               ENGINE=cuda requires it set explicitly, normally by sourcing the weights.env that
 #               tools/prepare-weights.sh writes, which points at the decoded copy)
-#   MODEL_REV   snapshot revision                   (default b9ce18a6887e18c089fdea8509a33e63429a3300)
-#   MODEL_NAME  the served model name (--model; GET /v1/models lists it). Default: qwen4-35b-nvidia for
-#               MODEL_REV 8e5a3e90... (nvidia/Qwen4-35B-NVFP4), otherwise qwen3.8-flash-next
+#   MODEL_REV   snapshot revision                   (default 3c1a551a78413644741ed0057952b51e4d9df940)
+#   MODEL_NAME  the served model name (--model; GET /v1/models lists it). Default: qwen4-35b-nvidia for a Qwen4
+#               checkpoint's MODEL_REV, otherwise qwen3.8-flash-next
 #   TOKENIZER, CHAT_TEMPLATE  ENGINE=cuda only, optional: a tokenizer.json and a chat template (host files),
 #               each mounted read-only and passed as --tokenizer and --chat-template. The weights.env of
 #               prepare-weights.sh --checkpoint qwen4 sets both. Unset: the server reads the checkpoint's own.
@@ -66,18 +66,23 @@ MAXLEN="${MAXLEN:-262144}"
 KV_TOKENS="${KV_TOKENS:-1000000}"
 LANES="${LANES:-8}"
 SNAPSHOTS="${SNAPSHOTS:-16}"
-# Defaults follow the README: FP4-Local at b9ce18a6, never the NVFP4 test checkpoint.
+# Defaults follow the README and the qwen38 recipe: FP4-Local at 3c1a551a.
 MODEL_HOST_SET="${MODEL_HOST:+1}"
 MODEL_HOST="${MODEL_HOST:-${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local}"
-MODEL_REV="${MODEL_REV:-b9ce18a6887e18c089fdea8509a33e63429a3300}"
+MODEL_REV="${MODEL_REV:-3c1a551a78413644741ed0057952b51e4d9df940}"
 if [[ "$ENGINE" == cuda && -z "$MODEL_HOST_SET" ]]; then
   echo "ERROR: ENGINE=cuda needs MODEL_HOST: source the weights.env that tools/prepare-weights.sh wrote (see README)" >&2; exit 3
 fi
 
 [[ -f "$MODEL_HOST/snapshots/$MODEL_REV/config.json" ]] || { echo "ERROR: no checkpoint at $MODEL_HOST/snapshots/$MODEL_REV" >&2; exit 3; }
+# Absolute, symlinks kept: docker reads a relative path in -v as the name of a volume.
+MODEL_HOST="$(realpath -ms "$MODEL_HOST")"
+PACKED="${PACKED:+$(realpath -ms "$PACKED")}"
 
+# The Qwen4 checkpoints: NVFP4 (00b1f612, 8e5a3e90) and FP4-Local (fffdb878). Every other revision is Qwen3.8.
 case "$MODEL_REV" in
-  8e5a3e908c39c939720386f56dccabdcc4da79d1) MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}"; FAMILY=qwen4 ;;
+  00b1f612ea8c24739c2fc38d010d92ce54349e22|8e5a3e908c39c939720386f56dccabdcc4da79d1|fffdb878884da620f04712f9f7c787ef8c5cd546)
+    MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}"; FAMILY=qwen4 ;;
   *) MODEL_NAME="${MODEL_NAME:-qwen3.8-flash-next}"; FAMILY=qwen38 ;;
 esac
 ARGS=(--host "$BIND_HOST" --port "$PORT" --checkpoint "/hfrepo/snapshots/$MODEL_REV"
@@ -108,8 +113,8 @@ case "$ENGINE" in
     case "${DENSE_PRECISION:-fp8}" in
       fp8) ;;
       bf16)
-        [[ "$MODEL_REV" == 8e5a3e908c39c939720386f56dccabdcc4da79d1 ]] || {
-          echo "ERROR: DENSE_PRECISION=bf16 is for Qwen4 (MODEL_REV 8e5a3e90...) only" >&2; exit 3; }
+        [[ "$FAMILY" == qwen4 && "$MODEL_REV" != fffdb878884da620f04712f9f7c787ef8c5cd546 ]] || {
+          echo "ERROR: DENSE_PRECISION=bf16 is for Qwen4's NVFP4 checkpoint only" >&2; exit 3; }
         ARGS+=(--qwen4-dense-precision bf16) ;;
       *) echo "ERROR: DENSE_PRECISION must be fp8 or bf16, not '$DENSE_PRECISION'" >&2; exit 3 ;;
     esac

@@ -11,6 +11,8 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("qwen38", include_str!("../../../recipes/qwen38.toml")),
     ("qwen4-1m", include_str!("../../../recipes/qwen4-1m.toml")),
     ("qwen4-bf16", include_str!("../../../recipes/qwen4-bf16.toml")),
+    ("qwen4-fp4local", include_str!("../../../recipes/qwen4-fp4local.toml")),
+    ("qwen38-nvfp4", include_str!("../../../recipes/qwen38-nvfp4.toml")),
 ];
 
 /// The recipe used when none is named.
@@ -156,6 +158,27 @@ mod tests {
         let own = toml::from_str::<toml::Table>(BUILTIN.iter().find(|b| b.0 == "qwen4-1m").unwrap().1).unwrap();
         assert_eq!(own.keys().collect::<Vec<_>>(), ["recipe", "serve"]);
         assert_eq!(own["serve"].as_table().unwrap().len(), 3);
+    }
+
+    /// The second checkpoint of each model changes the checkpoint and its weights directory only: the same build and
+    /// the same serve settings. Every built-in recipe names the newest revision of its group.
+    #[test]
+    fn the_second_checkpoints_change_only_the_checkpoint() {
+        let s = Store::load(None).unwrap();
+        for (name, base) in [("qwen4-fp4local", "qwen4"), ("qwen38-nvfp4", "qwen38")] {
+            let (r, b) = (s.resolve(name).unwrap(), s.resolve(base).unwrap());
+            assert_eq!(r.serve(), b.serve(), "{name}: serve settings");
+            assert_eq!(r.family().unwrap(), b.family().unwrap());
+            for k in ["checkpoint", "out"] {
+                assert_ne!(r.str("prepare", k), b.str("prepare", k), "{name}: prepare.{k}");
+            }
+            assert!(!r.accepts_revision(b.str("model", "revision").unwrap()));
+        }
+        for (name, _) in BUILTIN {
+            let r = s.resolve(name).unwrap();
+            let own = (r.str("model", "repo").unwrap(), r.str("model", "revision").unwrap());
+            assert_eq!(crate::recipe::revision_group(own.1).unwrap()[0], own, "{name}");
+        }
     }
 
     fn scratch(tag: &str) -> PathBuf {

@@ -249,9 +249,10 @@ fn a_run_record_keeps_argv_only_never_the_api_key() {
     let key = f.d.join("key");
     std::fs::write(&key, "KEY-CONTENT-7f3a\n").unwrap();
     let port = free_port();
-    // A serve binary that answers --print-config with an address and otherwise sleeps (it never answers /health).
+    // A serve binary that answers --settings-json with its model and --print-config with an address, and otherwise
+    // sleeps (it never answers /health).
     let bin = f.d.join("serve");
-    sh(&bin, &format!("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --print-config ] && {{ echo 'host = 127.0.0.1 # default'; echo 'port = {port} # file'; exit 0; }}; done\nexec sleep 30\n"));
+    sh(&bin, &format!("#!/bin/sh\n[ \"$1\" = --settings-json ] && {{ echo '{{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}}'; exit 0; }}\nfor a in \"$@\"; do [ \"$a\" = --print-config ] && {{ echo 'host = 127.0.0.1 # default'; echo 'port = {port} # file'; exit 0; }}; done\nexec sleep 30\n"));
     // In the foreground: dgxer writes the record under its own pid, then becomes the "server" (exec), so the record
     // stays while it runs. (A --detach start would drop it: the script's pid runs sleep, not the recorded binary.)
     let argv = ["start", "--set", &format!("prepare.out={}", w.display()), "--serve-bin", &bin.display().to_string(), "--set", &format!("api_key_file={}", key.display())]

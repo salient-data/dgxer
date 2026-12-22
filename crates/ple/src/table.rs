@@ -18,6 +18,8 @@
 //! `~/.cache/dgxer/ple-<revision prefix>-nvfp4.rows`, so a row is still one
 //! read. Reads still copy 160 bytes per row into the row cache; the file ends
 //! with 64 zero bytes so the last row's copy stays inside it.
+//! nvidia/Qwen4-35B-A3B-FP4-Local does the same with 128 values a row: 80-byte
+//! rows (64 code bytes, 8 scales, 8 zero bytes), copied into 80-byte slots.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
@@ -34,8 +36,14 @@ use dgx_model::index::IndexError;
 /// `dgx_shapes::PLE_ROW_BYTES`, so the kernels' PLE_ROW_BYTES. It sizes buffers and arrays; the bytes a row really
 /// takes in a table, in the row cache and in the gather kernel's e8 are [`RowFormat::slot_bytes`].
 pub const ROW_BYTES: usize = dgx_shapes::PLE_ROW_BYTES;
-/// Bytes per row in the NVFP4 row file (Qwen3.8 only; its rows are copied into 160-byte cache slots).
-pub const NV_ROW_BYTES: usize = 96;
+/// Code bytes of one NVFP4 row: two E2M1 codes a byte (80 at Qwen3.8, 64 at Qwen4).
+pub const NV_CODES: usize = dgx_shapes::PLE_HEAD / 2;
+/// Scale bytes of one NVFP4 row: one E4M3 scale per 16 values (10 at Qwen3.8, 8 at Qwen4).
+pub const NV_SCALES: usize = dgx_shapes::PLE_HEAD / 16;
+/// Bytes per row in the NVFP4 row file: codes, scales, then zero bytes up to a multiple of 16 (96 at Qwen3.8, 80 at
+/// Qwen4), so that the gather kernels read whole 16-byte words. Qwen3.8 copies its rows into 160-byte cache slots.
+pub const NV_ROW_BYTES: usize = (NV_CODES + NV_SCALES).next_multiple_of(16);
+const _: () = assert!(NV_ROW_BYTES == if dgx_shapes::IS_QWEN4 { 80 } else { 96 }, "NVFP4 PLE row bytes per model");
 /// O_DIRECT alignment for offset, length and buffer address.
 pub const DIRECT_ALIGN: usize = 4096;
 // A row must fit in the two pages `DirectBuf` holds, wherever it starts. (256 divides 4096, but a shard's
@@ -117,8 +125,8 @@ pub enum RowFormat {
     /// for bit (E4M3 values are exact in BF16 and the FP32 product is exact).
     /// `scale_bf16` is the table's global scale as BF16 bits (a checkpoint's F32 scale, narrowed exactly).
     Fp8 { scale_bf16: u16 },
-    /// 160 NVFP4 values in 96 bytes: E2M1 codes (low nibble first), one E4M3
-    /// scale per 16 values, then padding; a value is
+    /// `PLE_HEAD` NVFP4 values in [`NV_ROW_BYTES`] bytes (160 in 96 at Qwen3.8, 128 in 80 at Qwen4):
+    /// E2M1 codes (low nibble first), one E4M3 scale per 16 values, then padding; a value is
     /// bf16(e2m1 * (e4m3 * scale2)) with both products in FP32.
     Nvfp4 { scale2: f32 },
     /// Qwen4: `PLE_HEAD` (128) BF16 values in 256 bytes, little-endian, stored as they are: no scale and
@@ -128,13 +136,19 @@ pub enum RowFormat {
 
 impl RowFormat {
     /// Bytes of one row as stored in the table and as a row-cache slot and the gather kernel hold it. The Qwen4 build
-    /// serves two formats at different sizes (FP8 128, BF16 256), so this is the format's real stride; [`ROW_BYTES`]
-    /// is the largest of them, for array sizes. NVFP4 rows (Qwen3.8 only) sit in 160-byte slots.
+    /// serves three formats at different sizes (NVFP4 80, FP8 128, BF16 256), so this is the format's real stride;
+    /// [`ROW_BYTES`] is the largest of them, for array sizes. Qwen3.8's NVFP4 rows sit in 160-byte slots.
     pub const fn slot_bytes(self) -> usize {
         match self {
             RowFormat::Fp8 { .. } => dgx_shapes::PLE_HEAD,
             RowFormat::Bf16 => 2 * dgx_shapes::PLE_HEAD,
-            RowFormat::Nvfp4 { .. } => ROW_BYTES,
+            RowFormat::Nvfp4 { .. } => {
+                if dgx_shapes::IS_QWEN4 {
+                    NV_ROW_BYTES
+                } else {
+                    ROW_BYTES
+                }
+            }
         }
     }
 }
@@ -192,13 +206,6 @@ impl PleTable {
             return Err(TableError::Layout("no PLE shards in the checkpoint".into()));
         }
         if shard_entries[0].dtype == safetensors::Dtype::U8 {
-            if dgx_shapes::PLE_BF16 {
-                return Err(TableError::Layout(format!(
-                    "{} is an NVFP4 (U8) PLE table; the {} build reads only BF16 or FP8 rows",
-                    shard_entries[0].name,
-                    dgx_shapes::MODEL
-                )));
-            }
             return Self::open_nvfp4(idx, &shard_entries);
         }
         // The row layout is chosen by the shard dtype: FP8 [rows][PLE_HEAD] (both builds) or, in the Qwen4 build only,
@@ -208,7 +215,7 @@ impl PleTable {
             safetensors::Dtype::BF16 if dgx_shapes::PLE_BF16 => safetensors::Dtype::BF16,
             _ if dgx_shapes::PLE_BF16 => {
                 return Err(TableError::Layout(format!(
-                    "{} is {:?}: the {} build reads only BF16 or F8_E4M3 PLE rows",
+                    "{} is {:?}: the {} build reads only BF16, F8_E4M3 or NVFP4 (U8) PLE rows",
                     shard_entries[0].name,
                     shard_entries[0].dtype,
                     dgx_shapes::MODEL
@@ -276,7 +283,7 @@ impl PleTable {
         Ok(Self { paths, direct, buffered, shards, rows_per_shard, num_rows, row_stride, format })
     }
 
-    /// The NVFP4 table (`shard_i.weight` [rows][80] U8 in the checkpoint) from
+    /// The NVFP4 table (`shard_i.weight` [rows][[`NV_CODES`]] U8 in the checkpoint) from
     /// its repacked row file, checked against the checkpoint and the file's
     /// JSON sidecar.
     fn open_nvfp4(idx: &CheckpointIndex, shards: &[&dgx_model::TensorEntry]) -> Result<Self, TableError> {
@@ -284,8 +291,13 @@ impl PleTable {
         let rows_per_shard = shards[0].shape[0] as u64;
         let mut num_rows = 0;
         for t in shards {
-            if t.shape.len() != 2 || t.shape[1] != 80 {
-                return Err(layout(format!("unexpected NVFP4 shard {} {:?}", t.name, t.shape)));
+            if t.shape.len() != 2 || t.shape[1] != NV_CODES {
+                return Err(layout(format!(
+                    "unexpected NVFP4 shard {} {:?}: the {} build reads [rows][{NV_CODES}]",
+                    t.name,
+                    t.shape,
+                    dgx_shapes::MODEL
+                )));
             }
             num_rows += t.shape[0] as u64;
         }
@@ -309,7 +321,10 @@ impl PleTable {
         {
             return Err(layout(format!("{} does not describe this checkpoint's {num_rows}-row NVFP4 table; {hint}", meta_path.display())));
         }
-        let want_len = num_rows * NV_ROW_BYTES as u64 + (ROW_BYTES - NV_ROW_BYTES) as u64;
+        // A reader copies a whole cache slot for each row, so zero bytes after the last row keep that copy in the file
+        // (64 at Qwen3.8; none at Qwen4, whose slot is the row).
+        let slot = RowFormat::Nvfp4 { scale2: 0.0 }.slot_bytes();
+        let want_len = num_rows * NV_ROW_BYTES as u64 + (slot - NV_ROW_BYTES) as u64;
         let len = std::fs::metadata(&path).map_err(|e| TableError::Io(path.clone(), e))?.len();
         if len != want_len {
             return Err(layout(format!("{} is {len} bytes, expected {want_len}; {hint}", path.display())));
@@ -418,7 +433,7 @@ impl PleTable {
             }
             RowFormat::Nvfp4 { scale2 } => std::array::from_fn(|i| {
                 let code = (raw[i / 2] >> (4 * (i % 2))) & 15;
-                let sc = fp8_e4m3fn_to_f32(raw[80 + i / 16]) * scale2;
+                let sc = fp8_e4m3fn_to_f32(raw[NV_CODES + i / 16]) * scale2;
                 f32_to_bf16_rne(e2m1_to_f32(code) * sc)
             }),
             // BF16 rows are the values themselves (little-endian pairs); a plain conversion, no rounding.

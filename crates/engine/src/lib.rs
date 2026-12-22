@@ -159,7 +159,7 @@ pub struct Options {
     /// pieces of this many rows. Splitting is exact: the dense kernels sum in an order that does
     /// not depend on the row count. Tests set it lower to exercise the split at 32 rows or fewer.
     pub dense_piece: usize,
-    /// The tokenizer's id limit (max id + 1), at most [`VOCAB`]. The lm_head stores -inf in logit columns at or above
+    /// One past the last id that may be sampled (the tokenizer's ids without its reserved ones), at most [`VOCAB`]. The lm_head stores -inf in logit columns at or above
     /// it, so a padded id is never sampled, listed or counted in the log-sum-exp. `VOCAB`: no padding (the default
     /// for tests and tools; the server sets it from the tokenizer at startup).
     pub real_vocab: usize,
@@ -225,6 +225,9 @@ struct Kernels {
     /// so None in a Qwen4 build.
     ple_gather_nv: Option<Function>,
     ple_kv_nv: Option<Function>,
+    /// NVFP4 PLE rows in a Qwen4 build (FP4-Local): `ple_gather_nvfp4_bf16`, which writes the BF16 tokens that
+    /// `ple_kv` reads. None in a Qwen3.8 build. Chosen by [`ple_rows::PleRows::nvfp4_at_qwen4`].
+    ple_gather_nv_bf16: Option<Function>,
     /// FP8 E4M3 PLE rows in a Qwen4 build (the NVIDIA checkpoint): `ple_gather_f8`, `ple_kv_f8`. Compiled only
     /// into the Qwen4 kernels, so None in a Qwen3.8 build (its plain kernels already read FP8 rows). Chosen per
     /// checkpoint from the table's format ([`ple_rows::PleRows::fp8_at_qwen4`]).
@@ -350,8 +353,10 @@ impl Kernels {
             // (Qwen4's BF16 ple_kv uses no dynamic shared memory, so its attribute is left alone.)
             ple_kv.set_max_dynamic_shared_mem((o.max_rows.min(dense::MAX_ROWS).div_ceil(8) * 8 * PLE_E8_STRIDE) as u32)?;
         }
+        // Qwen4 expands NVFP4 rows to BF16 tokens in the gather and has no NVFP4 key/value kernel.
+        let ple_gather_nv_bf16 = if dgx_shapes::IS_QWEN4 { Some(f(names::PLE_GATHER_NVFP4_BF16)?) } else { None };
         let (ple_gather_nv, ple_kv_nv) = if dgx_shapes::PLE_BF16 {
-            (None, None) // no NVFP4 PLE kernels in the Qwen4 module
+            (None, None)
         } else {
             let kv_nv = f(names::PLE_KV_NVFP4)?;
             kv_nv.set_max_dynamic_shared_mem((o.max_rows.min(dense::MAX_ROWS).div_ceil(8) * 8 * PLE_NV_STRIDE) as u32)?;
@@ -394,6 +399,7 @@ impl Kernels {
             ple_gather: f(names::PLE_GATHER)?,
             ple_gather_nv,
             ple_kv_nv,
+            ple_gather_nv_bf16,
             ple_gather_f8,
             ple_kv_f8,
             ple_round_done: f(names::PLE_ROUND_DONE)?,
@@ -1893,13 +1899,17 @@ impl Engine {
         let nv = self.ple.nvfp4();
         // ple_kv takes at most 32 rows (4 tiles of 8; at Qwen3.8 also its shared memory, ceil(rows/8)*8 token strides):
         // larger forwards run it in dense_piece-row pieces. Token bytes in e8: NVFP4 1536, FP8 2560, BF16 (Qwen4) 4096.
-        // Qwen4 FP8 rows (NVIDIA checkpoint) take 2048 bytes a token (the *_f8 kernels).
+        // Qwen4 FP8 rows (NVIDIA checkpoint) take 2048 bytes a token (the *_f8 kernels). Qwen4 NVFP4 rows (FP4-Local)
+        // are BF16 tokens after the gather, which therefore takes the table's scale.
         let f8 = self.ple.fp8_at_qwen4();
         let tok = if nv { PLE_NV_STRIDE - 16 } else if f8 { PLE_TOKEN_BYTES_F8 } else { PLE_TOKEN_BYTES };
         // One uint4 per thread over 16 heads x 96-byte (NVFP4), 160-byte (FP8), 128-byte (FP8, Qwen4) or 256-byte (BF16) rows.
-        let no_nv = || Error::Other("the NVFP4 PLE kernels are not in this build's module (Qwen4 reads BF16 or FP8 rows)".into());
+        let no_nv = || Error::Other("the NVFP4 PLE kernels are not in this build's module".into());
         let no_f8 = || Error::Other("the Qwen4 FP8-row PLE kernels are not in this build's module".into());
-        let (gather, gather_threads, kv) = if nv {
+        let nv4 = self.ple.nvfp4_at_qwen4();
+        let (gather, gather_threads, kv) = if nv4 {
+            (self.k.ple_gather_nv_bf16.as_ref().ok_or_else(no_nv)?, PLE_GATHER_THREADS, &self.k.ple_kv)
+        } else if nv {
             (
                 self.k.ple_gather_nv.as_ref().ok_or_else(no_nv)?,
                 PLE_NV_GATHER_THREADS,
@@ -1921,7 +1931,12 @@ impl Engine {
             if !self.spec {
                 self.stream.wait_value32(self.ple.ready_ptr(), n, WaitCond::Geq)?;
             }
-            self.stream.launch(gather, &self.cfg((r as u32, 1, 1), gather_threads, 0), &mut args![cache, slots, e8])?;
+            let gcfg = self.cfg((r as u32, 1, 1), gather_threads, 0);
+            if nv4 {
+                self.stream.launch(gather, &gcfg, &mut args![cache, slots, e8, scale])?;
+            } else {
+                self.stream.launch(gather, &gcfg, &mut args![cache, slots, e8])?;
+            }
             self.stream.launch(&self.k.ple_round_done, &self.cfg((1, 1, 1), 32, 0), &mut args![tab, n])?;
             for (r0, rr) in self.dense_pieces(r) {
                 let kv_smem = (rr.div_ceil(8) * 8 * if nv { PLE_NV_STRIDE } else { PLE_E8_STRIDE }) as u32;

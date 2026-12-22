@@ -5,7 +5,8 @@
 //
 // Row formats (kernels/shapes.cuh PLE_ROW_BYTES): Qwen3.8 rows are FP8 E4M3 (160 bytes, one BF16 table scale;
 // also NVFP4 rows from the repacked row file). Qwen4 rows are plain BF16 (128 values, 256 bytes, no scale): ple_kv
-// reads them as they are and its `scale` argument is unused. The NVFP4 kernels exist only in the Qwen3.8 build.
+// reads them as they are and its `scale` argument is unused. The kernels that keep NVFP4 rows packed up to the
+// multiplication exist only in the Qwen3.8 build; the Qwen4 build expands them in the gather (ple_gather_nvfp4_bf16).
 // The Qwen4 build also has ple_gather_f8 / ple_kv_f8 for FP8 E4M3 rows (128 bytes, one F32 table scale that is exactly
 // BF16): value = bf16_rne(f32(e4m3) * scale), applied in registers; the rows are never widened to BF16 in memory.
 //
@@ -377,6 +378,36 @@ extern "C" __global__ void __launch_bounds__(ple::KV_WARPS * 32, 1)
 ple_kv_f8(const uint8_t* __restrict__ e8, float scale, const uint4* __restrict__ w_tiled, __nv_bfloat16* __restrict__ key,
           __nv_bfloat16* __restrict__ value, uint32_t rows DGX_RS_PARAM) {
     kv_body<false, true>(e8, scale, w_tiled, key, value, rows DGX_RS_ARG);
+}
+
+// NVFP4 PLE rows at Qwen4 (the FP4-Local checkpoint, repacked by tools/ple_repack_nvfp4.py): PLE_HEAD / 2 = 64 bytes of
+// E2M1 codes (low nibble first), the 8 E4M3 scales of the row's 16-value blocks, then 8 zero bytes. A cache slot is
+// the 80-byte row. This gather writes the BF16 tokens that ple_kv (and the prefill's BF16 kernel) reads:
+//   value = bf16_rne(e2m1 * (e4m3 * scale2)), both products in FP32, the same rule as ple_kv_nvfp4 of Qwen3.8,
+// so no other kernel knows about the format. Thread i writes uint4 u = i % ROW_U4 of head i / ROW_U4: values
+// 8u .. 8u+7, which are the row's code bytes 4u .. 4u+3 under scale u / 2.
+// Grid: R blocks of HEADS * ROW_U4 = 256 threads, as ple_gather.
+extern "C" __global__ void __launch_bounds__(ple::HEADS * ple::ROW_U4)
+ple_gather_nvfp4_bf16(const uint8_t* __restrict__ cache, const uint32_t* __restrict__ slots, uint4* __restrict__ e8,
+                      float scale2) {
+    constexpr int CODES = dgx_shape::PLE_HEAD / 2, SLOT = 80;
+    static_assert(CODES + dgx_shape::PLE_HEAD / 16 <= SLOT && SLOT % 16 == 0, "an NVFP4 row fits its slot of whole uint4");
+    static_assert(ple::ROW_U4 * 4 == CODES, "one uint4 of BF16 output takes one 32-bit word of codes");
+    pdl_wait();
+    const int r = blockIdx.x, i = threadIdx.x, u = i % ple::ROW_U4;
+    // The host writes the slots and the rows for each round, so no load of them may move above the wait. A plain load
+    // through a const __restrict__ pointer may become ld.global.nc and be scheduled before it; asm volatile stays put
+    // (stream.cuh ld_act_*).
+    uint32_t slot, codes, sb;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(slot) : "l"(slots + r * ple::HEADS + i / ple::ROW_U4) : "memory");
+    const uint8_t* row = cache + (size_t)slot * SLOT;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(codes) : "l"(row + 4 * u) : "memory");
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(sb) : "l"(row + CODES + u / 2) : "memory");
+    const float sc = ple::e4m3f(sb) * scale2;
+    e8[r * (ple::HEADS * ple::ROW_U4) + i] =
+        make_uint4(ple::nvfp4x2_dequant(codes & 0xff, sc), ple::nvfp4x2_dequant((codes >> 8) & 0xff, sc),
+                   ple::nvfp4x2_dequant((codes >> 16) & 0xff, sc), ple::nvfp4x2_dequant(codes >> 24, sc));
+    pdl_launch_dependents();
 }
 #endif
 

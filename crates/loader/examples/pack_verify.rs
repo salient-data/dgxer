@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! DGX_CHECKPOINT=<nvidia snapshot> target-qwen4/release/examples/pack_verify PACK.dgxw[.partial] \
-//!     [--layers 0,20,36] [--experts 0,1,127,255] [--mtp-experts 0,255]
+//!     [--layers 0,20,36] [--experts 0,1,127,255] [--mtp-experts 0,255] [--dense]
 //! ```
 //!
 //! **Check 1, routed experts, bit for bit.** For each sampled layer and expert it inverts the T4 tile layout of
@@ -26,6 +26,18 @@
 //! `code * scale`. The source of gate is rows 0..INTER of `gate_up_proj[e]`, of up rows INTER..2 INTER, of down
 //! `down_proj[e]`. To prove the split order, the dequantized gate is also compared with the source up rows and the
 //! dequantized up with the source gate rows: that error must exceed 3 times the matrix's largest bound.
+//! A checkpoint whose MTP experts are NVFP4 (nvidia/Qwen4-35B-A3B-FP4-Local) packs them as routed experts, and check 1
+//! runs on them instead.
+//!
+//! **Check 3, MXFP8 dense weights, code for code.** The packer expands an MXFP8 weight (E4M3 with one power-of-two scale
+//! per 32 inputs) to BF16 and packs it as FP8 with one power-of-two scale per 128 x 128 block. This computes the same
+//! codes and block scales on the CPU from the checkpoint and compares every element of the sampled layers' attention
+//! and shared-expert entries (strip layout and T8 tiles) and of `lm_head`. It also counts the elements whose packed
+//! value differs from the checkpoint's, which happens only where a value falls into the FP8 subnormal range.
+//!
+//! **Check 4, the draft head.** `mtp.draft_head` is NVFP4 made from the draft vocabulary's `lm_head` rows. The global
+//! scale and every block scale must equal the CPU's, and every code must be a nearest E2M1 value of its source.
+//! Checks 3 and 4 run with `--dense`.
 //!
 //! Exit status: 0 on PASS, 1 on any mismatch, 2 on a usage or read error.
 
@@ -410,8 +422,9 @@ fn u16s(b: &[u8]) -> Vec<u16> {
     b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
-fn ckpt_expert(ix: &CheckpointIndex, l: usize, e: usize) -> Result<ExpertSrc, String> {
-    let p = format!("{LM}layers.{l}.mlp.experts.{e}.");
+/// The NVFP4 expert `e` under `prefix` (which ends in `experts.`).
+fn ckpt_expert(ix: &CheckpointIndex, prefix: &str, e: usize) -> Result<ExpertSrc, String> {
+    let p = format!("{prefix}{e}.");
     let shapes = [(INTER, HIDDEN), (INTER, HIDDEN), (HIDDEN, INTER)];
     let mut src = ExpertSrc { codes: Default::default(), scales: Default::default(), scale2: [[0; 4]; 3] };
     for (q, proj) in PROJ.iter().enumerate() {
@@ -431,12 +444,14 @@ pub struct Opts {
     pub layers: Vec<usize>,
     pub experts: Vec<usize>,
     pub mtp_experts: Vec<usize>,
+    /// Also run checks 3 and 4.
+    pub dense: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
         let n = dgx_shapes::NEXP;
-        Self { layers: vec![0, 20, 36], experts: vec![0, 1, n / 2 - 1, n - 1], mtp_experts: vec![0, n - 1] }
+        Self { layers: vec![0, 20, 36], experts: vec![0, 1, n / 2 - 1, n - 1], mtp_experts: vec![0, n - 1], dense: false }
     }
 }
 
@@ -463,23 +478,30 @@ fn read_scale2(pack: &Pack, entry: &str, slot: usize) -> Result<[[u8; 4]; 3], St
 pub fn verify(pack: &Pack, ix: &CheckpointIndex, opts: &Opts, out: &mut dyn Write) -> Result<Tally, String> {
     let mut t = Tally::default();
     let w = |e: std::io::Error| e.to_string();
-    for &l in &opts.layers {
-        let (ename, sname) = (format!("L{l}.moe.experts"), format!("L{l}.moe.scale2"));
+    // The MTP head's experts are fused BF16 tensors (check 2) or NVFP4 as the target layers' (check 1).
+    let mtp_nvfp4 = ix.get(&format!("{MTP}0.gate_proj.weight")).is_some_and(|e| format!("{:?}", e.dtype) == "U8");
+    let mut routed: Vec<(String, String, String, &[usize])> =
+        opts.layers.iter().map(|l| (format!("L{l}.moe"), format!("{LM}layers.{l}.mlp.experts."), format!("layer {l}"), &opts.experts[..])).collect();
+    if mtp_nvfp4 && !opts.mtp_experts.is_empty() {
+        routed.push(("mtp.L0.moe".into(), MTP.into(), "mtp".into(), &opts.mtp_experts[..]));
+    }
+    for (entry, prefix, l, experts) in &routed {
+        let (ename, sname) = (format!("{entry}.experts"), format!("{entry}.scale2"));
         let ent = pack.manifest.get(&ename).ok_or_else(|| format!("pack has no entry {ename}"))?;
         let n = ent.bytes as usize / EXPERT_BYTES;
-        for &e in &opts.experts {
+        for &e in *experts {
             if e >= n {
                 return Err(format!("{ename} holds {n} experts, asked for {e}"));
             }
             let slot = pack.read(&ename, (e * EXPERT_BYTES) as u64, EXPERT_BYTES as u64)?;
             let s2 = read_scale2(pack, &sname, e)?;
-            let src = ckpt_expert(ix, l, e)?;
+            let src = ckpt_expert(ix, prefix, e)?;
             for (q, c) in check_expert(&slot, &s2, &src).iter().enumerate() {
                 t.routed_checks += 1;
                 let bytes = (c.code_bytes + c.scale_bytes + 4) as u64;
                 if c.pass() {
                     t.bytes += bytes;
-                    writeln!(out, "layer {l} expert {e} {}: PASS ({} code bytes, {} scale bytes, scale2 {:#010x})", PROJ[q], c.code_bytes, c.scale_bytes, u32::from_le_bytes(s2[q])).map_err(w)?;
+                    writeln!(out, "{l} expert {e} {}: PASS ({} code bytes, {} scale bytes, scale2 {:#010x})", PROJ[q], c.code_bytes, c.scale_bytes, u32::from_le_bytes(s2[q])).map_err(w)?;
                 } else {
                     t.fails += 1;
                     let mut why = Vec::new();
@@ -492,12 +514,12 @@ pub fn verify(pack: &Pack, ix: &CheckpointIndex, opts: &Opts, out: &mut dyn Writ
                     if !c.scale2_ok {
                         why.push(format!("scale2 {:#010x}, checkpoint {:#010x}", u32::from_le_bytes(s2[q]), u32::from_le_bytes(src.scale2[q])));
                     }
-                    writeln!(out, "layer {l} expert {e} {}: FAIL ({})", PROJ[q], why.join("; ")).map_err(w)?;
+                    writeln!(out, "{l} expert {e} {}: FAIL ({})", PROJ[q], why.join("; ")).map_err(w)?;
                 }
             }
         }
     }
-    if !opts.mtp_experts.is_empty() {
+    if !opts.mtp_experts.is_empty() && !mtp_nvfp4 {
         let ent = pack.manifest.get("mtp.L0.moe.experts").ok_or("pack has no entry mtp.L0.moe.experts")?;
         let n = ent.bytes as usize / SHARED_BYTES;
         let (part, dn_bytes) = ((INTER * HIDDEN * 2) as u64, (HIDDEN * INTER * 2) as u64);
@@ -535,6 +557,293 @@ pub fn verify(pack: &Pack, ix: &CheckpointIndex, opts: &Opts, out: &mut dyn Writ
     Ok(t)
 }
 
+// ---- check 3: MXFP8 dense weights -------------------------------------------------------------------------------
+
+/// Byte index of W[r][k] in an FP8 strip-layout weight with `kch` = K / 64 chunks a strip (kernels/stream.cuh).
+pub fn strip_index(kch: usize, r: usize, k: usize) -> usize {
+    let (s, g, c, kk) = (r / 8, r % 8, k / 64, k % 64);
+    let (t, p) = (kk / 16, kk % 16);
+    let (q, j) = ((p % 8) / 2, (p / 8) * 2 + p % 2);
+    ((s * kch + c) * 32 + 4 * g + q) * 16 + 4 * t + j
+}
+
+/// An MXFP8 matrix of the checkpoint: E4M3 `codes` [rows][k], one UE8M0 exponent byte per 32 inputs.
+pub struct Mx {
+    pub rows: usize,
+    pub k: usize,
+    pub codes: Vec<u8>,
+    pub scales: Vec<u8>,
+}
+
+impl Mx {
+    pub fn value(&self, r: usize, c: usize) -> f32 {
+        e4m3(self.codes[r * self.k + c]) * 2f32.powi(self.scales[(r * self.k + c) / 32] as i32 - 127)
+    }
+}
+
+/// What the packer must make of an [`Mx`]: codes [rows][k] and power-of-two scales [rows / 128][k / 128] (both rounded up).
+pub struct Requant {
+    pub codes: Vec<u8>,
+    pub scales: Vec<f32>,
+    /// Elements whose packed value is not the checkpoint's.
+    pub inexact: u64,
+}
+
+pub fn requant(m: &Mx) -> Requant {
+    use dgx_kernels::dense::x2::{e4m3_rn_sat, pow2_scale};
+    let (rb, kb) = (m.rows.div_ceil(128), m.k.div_ceil(128));
+    let mut out = Requant { codes: vec![0; m.rows * m.k], scales: vec![0.0; rb * kb], inexact: 0 };
+    // The new code depends only on the old one and on the two exponents' difference.
+    let mut tables: std::collections::HashMap<i32, Vec<(u8, bool)>> = Default::default();
+    for b in 0..rb * kb {
+        let (r0, c0) = (b / kb * 128, b % kb * 128);
+        let (r1, c1) = ((r0 + 128).min(m.rows), (c0 + 128).min(m.k));
+        let mut amax = 0f32;
+        for r in r0..r1 {
+            for c in c0..c1 {
+                amax = amax.max(m.value(r, c).abs());
+            }
+        }
+        let scale = pow2_scale(amax);
+        let exp = ((scale.to_bits() >> 23) & 0xff) as i32 - 127;
+        out.scales[b] = scale;
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let i = r * m.k + c;
+                let shift = m.scales[i / 32] as i32 - 127 - exp;
+                let t = tables.entry(shift).or_insert_with(|| {
+                    (0..=255u8)
+                        .map(|q| {
+                            let x = e4m3(q) as f64 * 2f64.powi(shift);
+                            let n = e4m3_rn_sat(x as f32);
+                            (n, e4m3(n) as f64 != x)
+                        })
+                        .collect()
+                });
+                let (n, off) = t[m.codes[i] as usize];
+                out.codes[i] = n;
+                out.inexact += off as u64;
+            }
+        }
+    }
+    out
+}
+
+/// Equal codes; +0 and -0 are the same value.
+fn same_code(a: u8, b: u8) -> bool {
+    a == b || (a & 0x7f == 0 && b & 0x7f == 0)
+}
+
+/// One segment of a strip-layout entry (`codes`, `scales` of the whole entry) against `want`; `None` if all is equal.
+pub fn check_strips(codes: &[u8], scales: &[f32], strip0: usize, m: &Mx, want: &Requant) -> Option<String> {
+    let (kch, ksb) = (m.k / 64, m.k.div_ceil(128));
+    for r in 0..m.rows.div_ceil(8) * 8 {
+        for c in 0..m.k {
+            let got = codes[strip_index(kch, strip0 * 8 + r, c)];
+            let w = if r < m.rows { want.codes[r * m.k + c] } else { 0 };
+            if !same_code(got, w) {
+                return Some(format!("row {r} column {c}: code {got:#04x}, expected {w:#04x}"));
+            }
+        }
+    }
+    for st in 0..m.rows.div_ceil(8) {
+        for kb in 0..ksb {
+            let (got, w) = (scales[(strip0 + st) * ksb + kb], want.scales[st / 16 * ksb + kb]);
+            if got.to_bits() != w.to_bits() {
+                return Some(format!("strip {st} block {kb}: scale {got:e}, expected {w:e}"));
+            }
+        }
+    }
+    None
+}
+
+/// One matrix of a T8 expert against `want`.
+pub fn check_t8(codes: &[u8], scales: &[f32], want: &Requant) -> Option<String> {
+    if let Some(i) = codes.iter().zip(&want.codes).position(|(a, b)| !same_code(*a, *b)) {
+        return Some(format!("element {i}: code {:#04x}, expected {:#04x}", codes[i], want.codes[i]));
+    }
+    if let Some(i) = scales.iter().zip(&want.scales).position(|(a, b)| a.to_bits() != b.to_bits()) {
+        return Some(format!("block {i}: scale {:e}, expected {:e}", scales[i], want.scales[i]));
+    }
+    (codes.len() != want.codes.len() || scales.len() != want.scales.len()).then(|| "sizes differ".into())
+}
+
+/// Weight `name` if it is MXFP8, `None` if it is BF16; any other format is an error.
+fn read_mx(ix: &CheckpointIndex, name: &str) -> Result<Option<Mx>, String> {
+    let t = ix.get(name).ok_or_else(|| format!("checkpoint has no tensor {name}"))?;
+    let d = format!("{:?}", t.dtype);
+    if d == "BF16" {
+        return Ok(None);
+    }
+    if d != "F8_E4M3" || t.shape.len() != 2 || t.shape[1] % 64 != 0 {
+        return Err(format!("{name}: {d} {:?} is neither BF16 nor MXFP8", t.shape));
+    }
+    let (rows, k) = (t.shape[0], t.shape[1]);
+    let sn = format!("{name}_scale");
+    let sd = format!("{:?}", ix.get(&sn).ok_or_else(|| format!("checkpoint has no tensor {sn}"))?.dtype);
+    let codes = ckpt_range(ix, name, "F8_E4M3", None, 0, (rows * k) as u64)?;
+    let scales = ckpt_range(ix, &sn, &sd, Some(&[rows, k / 32]), 0, (rows * k / 32) as u64)?;
+    Ok(Some(Mx { rows, k, codes, scales }))
+}
+
+fn whole(pack: &Pack, name: &str) -> Result<Vec<u8>, String> {
+    let n = pack.manifest.get(name).ok_or_else(|| format!("pack has no entry {name}"))?.bytes;
+    pack.read(name, 0, n)
+}
+
+fn f32s(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// Checks 3 and 4. Returns the number of MXFP8 matrices checked and the number of failures.
+pub fn verify_dense(pack: &Pack, ix: &CheckpointIndex, opts: &Opts, out: &mut dyn Write) -> Result<(u64, u64), String> {
+    let w = |e: std::io::Error| e.to_string();
+    let (mut checked, mut fails) = (0u64, 0u64);
+    // Strip-layout entries and the tensors they are made of (the order of crates/loader/src/plan.rs).
+    let mut entries: Vec<(String, Vec<String>)> = vec![("lm_head".into(), vec!["lm_head.weight".into()])];
+    for &l in &opts.layers {
+        let p = format!("{LM}layers.{l}.");
+        let names = |base: &str, t: &[&str]| t.iter().map(|n| format!("{p}{base}{n}.weight")).collect::<Vec<_>>();
+        if pack.manifest.get(&format!("L{l}.gdn.in")).is_some() {
+            entries.push((format!("L{l}.gdn.in"), names("linear_attn.", &["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"])));
+            entries.push((format!("L{l}.gdn.out"), names("linear_attn.", &["out_proj"])));
+        } else {
+            entries.push((format!("L{l}.qsa.in"), names("self_attn.", &["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"])));
+            entries.push((format!("L{l}.qsa.out"), names("self_attn.", &["o_proj"])));
+        }
+        entries.push((format!("L{l}.moe.shared_gu"), names("mlp.shared_expert.", &["gate_proj", "up_proj"])));
+        entries.push((format!("L{l}.moe.shared_down"), names("mlp.shared_expert.", &["down_proj"])));
+    }
+    let mut line = |out: &mut dyn Write, what: &str, n: u64, inexact: u64, bad: Option<String>| -> Result<(), String> {
+        checked += 1;
+        match bad {
+            None => writeln!(out, "{what}: PASS ({n} codes as computed on the CPU, {inexact} values not the checkpoint's)").map_err(w),
+            Some(why) => {
+                fails += 1;
+                writeln!(out, "{what}: FAIL ({why})").map_err(w)
+            }
+        }
+    };
+    for (entry, tensors) in &entries {
+        let mut loaded: Option<(Vec<u8>, Vec<f32>)> = None;
+        let mut strip0 = 0;
+        for t in tensors {
+            let Some(m) = read_mx(ix, t)? else {
+                writeln!(out, "{entry} {t}: BF16 in the checkpoint, not covered by check 3").map_err(w)?;
+                strip0 += ix.get(t).unwrap().shape[0].div_ceil(8);
+                continue;
+            };
+            if loaded.is_none() {
+                loaded = Some((whole(pack, entry)?, f32s(&whole(pack, &format!("{entry}_scales"))?)));
+            }
+            let (codes, scales) = loaded.as_ref().unwrap();
+            if codes.len() < (strip0 + m.rows.div_ceil(8)) * 8 * m.k {
+                return Err(format!("entry {entry} is too short for {t}"));
+            }
+            let want = requant(&m);
+            line(&mut *out, &format!("{entry} {t}"), (m.rows * m.k) as u64, want.inexact, check_strips(codes, scales, strip0, &m, &want))?;
+            strip0 += m.rows.div_ceil(8);
+        }
+    }
+    for &l in &opts.layers {
+        let p = format!("{LM}layers.{l}.mlp.shared_expert.");
+        let (Some(g), Some(u), Some(d)) =
+            (read_mx(ix, &format!("{p}gate_proj.weight"))?, read_mx(ix, &format!("{p}up_proj.weight"))?, read_mx(ix, &format!("{p}down_proj.weight"))?)
+        else {
+            continue;
+        };
+        let slot = whole(pack, &format!("L{l}.moe.shared"))?;
+        if slot.len() != SHARED_BYTES {
+            return Err(format!("entry L{l}.moe.shared has {} bytes, expected {SHARED_BYTES}", slot.len()));
+        }
+        let gu = unpack_t8(&slot[..SHARED_GU_BYTES], true, A_UNITS, HIDDEN);
+        let dn = unpack_t8(&slot[SHARED_GU_BYTES..], false, B_UNITS, INTER);
+        let clash = gu.scale_conflicts + gu.scale_missing + dn.scale_conflicts + dn.scale_missing;
+        for (name, m, codes, scales) in [("gate", &g, &gu.codes[0], &gu.scales[0]), ("up", &u, &gu.codes[1], &gu.scales[1]), ("down", &d, &dn.codes[0], &dn.scales[0])] {
+            let want = requant(m);
+            let bad = if clash > 0 { Some(format!("{clash} block scales missing or stored twice with different bits")) } else { check_t8(codes, scales, &want) };
+            line(&mut *out, &format!("L{l}.moe.shared {name}"), codes.len() as u64, want.inexact, bad)?;
+        }
+    }
+    if pack.manifest.get("mtp.draft_head").is_some() {
+        match draft_head(pack, ix)? {
+            None => writeln!(out, "mtp.draft_head: PASS (global scale, block scales and nearest codes)").map_err(w)?,
+            Some(why) => {
+                fails += 1;
+                writeln!(out, "mtp.draft_head: FAIL ({why})").map_err(w)?;
+            }
+        }
+    }
+    Ok((checked, fails))
+}
+
+// ---- check 4: the draft head ------------------------------------------------------------------------------------
+
+/// The draft rows [rows][k] in f32 (padding rows absent) against decoded NVFP4: `codes` [n][k / 2], low nibble first, and
+/// E4M3 `scales` [n][k / 16], n >= rows, with global scale `g` (the rule of `mtp_head_quant`). `row0` is for messages.
+pub fn check_draft_rows(codes: &[u8], scales: &[u8], src: &[f32], k: usize, g: f32, row0: usize) -> Option<String> {
+    const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    for i in 0..scales.len() {
+        let at = i * 16;
+        let zero = [0f32; 16];
+        let v: &[f32] = if at < src.len() { &src[at..at + 16] } else { &zero };
+        let (row, col) = (row0 + at / k, at % k);
+        let a = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let sq = dgx_kernels::dense::x2::e4m3_rn_sat(a / 6.0 / g);
+        if scales[i] != sq {
+            return Some(format!("row {row} column {col}: block scale {:#04x}, expected {sq:#04x}", scales[i]));
+        }
+        let sf = e4m3(sq) * g;
+        for (j, x) in v.iter().enumerate() {
+            let c = codes[(at + j) / 2] >> (4 * (j & 1)) & 15;
+            let got = if c & 8 != 0 { -E2M1[(c & 7) as usize] } else { E2M1[(c & 7) as usize] };
+            let y = if sf > 0.0 { x / sf } else { 0.0 };
+            let best = E2M1.iter().fold(f32::MAX, |m, q| m.min((y.abs() - q).abs()));
+            if (y - got).abs() > best * 1.00001 + 1e-6 {
+                return Some(format!("row {row} column {}: {x:e} is code {c:#x} ({got} of {y}), not the nearest", col + j));
+            }
+        }
+    }
+    None
+}
+
+fn draft_head(pack: &Pack, ix: &CheckpointIndex) -> Result<Option<String>, String> {
+    use dgx_loader::plan::{DRAFT_BASE, DRAFT_HEAD_BYTES, DRAFT_ROWS, N_SPECIAL, SPECIAL0};
+    let k = HIDDEN;
+    let (name, sn) = ("lm_head.weight", "lm_head.weight_scale");
+    let dtype = format!("{:?}", ix.get(name).ok_or("checkpoint has no lm_head.weight")?.dtype);
+    let mut src: Vec<f32> = Vec::with_capacity((DRAFT_BASE + N_SPECIAL) * k);
+    for (first, n) in [(0, DRAFT_BASE), (SPECIAL0, N_SPECIAL)] {
+        if dtype == "BF16" {
+            let b = ckpt_range(ix, name, "BF16", None, (first * k * 2) as u64, (n * k * 2) as u64)?;
+            src.extend(u16s(&b).into_iter().map(bf16));
+        } else {
+            let sd = format!("{:?}", ix.get(sn).ok_or("checkpoint has no lm_head.weight_scale")?.dtype);
+            let codes = ckpt_range(ix, name, "F8_E4M3", None, (first * k) as u64, (n * k) as u64)?;
+            let scales = ckpt_range(ix, sn, &sd, None, (first * k / 32) as u64, (n * k / 32) as u64)?;
+            let m = Mx { rows: n, k, codes, scales };
+            src.extend((0..n * k).map(|i| m.value(i / k, i % k)));
+        }
+    }
+    let amax = src.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let want = amax / (6.0 * 448.0);
+    let g = f32s(&pack.read("mtp.draft_head_gscale", 0, 4)?)[0];
+    if g.to_bits() != want.to_bits() {
+        return Ok(Some(format!("global scale {g:e}, expected {want:e}")));
+    }
+    let slices = DRAFT_ROWS / 32;
+    let per = DRAFT_HEAD_BYTES as usize / slices;
+    for s0 in (0..slices).step_by(50) {
+        let n = 50.min(slices - s0);
+        let (codes, scales) = unpack_t4(&pack.read("mtp.draft_head", (s0 * per) as u64, (n * per) as u64)?, false, n, k);
+        let (a, b) = ((s0 * 32 * k).min(src.len()), ((s0 + n) * 32 * k).min(src.len()));
+        if let Some(why) = check_draft_rows(&codes[0], &scales[0], &src[a..b], k, g, s0 * 32) {
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
+}
+
 fn list(s: &str) -> Result<Vec<usize>, String> {
     s.split(',').map(|x| x.trim().parse::<usize>().map_err(|e| format!("{x:?}: {e}"))).collect()
 }
@@ -553,12 +862,13 @@ pub fn parse_args(args: &[String]) -> Result<(String, Opts), String> {
                     _ => opts.mtp_experts = v,
                 }
             }
+            "--dense" => opts.dense = true,
             x if x.starts_with("--") => return Err(format!("unknown option {x}")),
             x if path.is_none() => path = Some(x.to_string()),
             x => return Err(format!("unexpected argument {x}")),
         }
     }
-    Ok((path.ok_or("usage: pack_verify PACK.dgxw [--layers L,..] [--experts E,..] [--mtp-experts E,..]")?, opts))
+    Ok((path.ok_or("usage: pack_verify PACK.dgxw [--layers L,..] [--experts E,..] [--mtp-experts E,..] [--dense]")?, opts))
 }
 
 fn run() -> Result<bool, String> {
@@ -577,8 +887,14 @@ fn run() -> Result<bool, String> {
     }
     let t = verify(&pack, &ix, &opts, &mut std::io::stdout().lock())?;
     fails += t.fails;
+    if opts.dense {
+        let (checked, bad) = verify_dense(&pack, &ix, &opts, &mut std::io::stdout().lock())?;
+        println!("dense: {checked} MXFP8 matrices checked, {bad} failures");
+        fails += bad;
+    }
     let verdict = if fails == 0 { "PASS" } else { "FAIL" };
-    println!("pack_verify: {verdict} ({} routed checks, {} bytes bit-identical; {} MTP experts)", t.routed_checks, t.bytes, t.mtp);
+    // MTP experts in NVFP4 are among the routed checks; only fused ones have a check of their own.
+    println!("pack_verify: {verdict} ({} routed checks, {} bytes bit-identical; {} fused MTP experts)", t.routed_checks, t.bytes, t.mtp);
     Ok(fails == 0)
 }
 

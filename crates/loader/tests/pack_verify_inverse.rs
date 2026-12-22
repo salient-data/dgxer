@@ -452,7 +452,7 @@ fn verify_on_files_passes_then_fails_on_a_flipped_pack_byte() {
     write_pack(&pack_path, REV, &m, &[("L0.moe.experts", ex), ("L0.moe.scale2", s2), ("mtp.L0.moe.experts", mt)]);
 
     let ix = CheckpointIndex::open(&ck).unwrap();
-    let opts = Opts { layers: vec![0], experts: vec![0, 1], mtp_experts: vec![0, 1] };
+    let opts = Opts { layers: vec![0], experts: vec![0, 1], mtp_experts: vec![0, 1], dense: false };
     let pack = Pack::open(&pack_path).unwrap();
     assert_eq!(pack.revision, REV);
     let mut log = Vec::new();
@@ -463,8 +463,8 @@ fn verify_on_files_passes_then_fails_on_a_flipped_pack_byte() {
     assert!(log.contains("layer 0 expert 1 down_proj: PASS"), "{log}");
 
     // An expert or layer the pack does not hold is a read error, not a mismatch.
-    assert!(verify(&pack, &ix, &Opts { layers: vec![0], experts: vec![2], mtp_experts: vec![] }, &mut Vec::new()).is_err());
-    assert!(verify(&pack, &ix, &Opts { layers: vec![1], experts: vec![0], mtp_experts: vec![] }, &mut Vec::new()).is_err());
+    assert!(verify(&pack, &ix, &Opts { layers: vec![0], experts: vec![2], mtp_experts: vec![], dense: false }, &mut Vec::new()).is_err());
+    assert!(verify(&pack, &ix, &Opts { layers: vec![1], experts: vec![0], mtp_experts: vec![], dense: false }, &mut Vec::new()).is_err());
 
     // Flip one code byte of expert 1 in the pack file (gate-up tile 0, uint4 40: tile row 2, so gate_proj): exactly
     // that one check fails.

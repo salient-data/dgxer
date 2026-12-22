@@ -8,6 +8,13 @@
 //!    and must match the same request on a fresh cache.
 //! 3. `cancel`: a request cancelled mid-generation reports Cancelled, its lane
 //!    is free by the next round, and a waiting request starts there.
+//! 4. `cancelprefill`: a prompt of eight passes alone on the engine, cancelled at several points: the next request's
+//!    first token must come within a quarter of the prompt's full time (the last of its runs alone, which repeat until
+//!    two in a row are within 5 %, at most five). A case whose prompt had ended before the cancel is INVALID, and so is
+//!    a full time that never settles; both fail the check by that name. Requests sent during such a prompt wait and
+//!    leave its tokens as they are. A lane that decodes while such a prompt is dropped or cancelled finishes with the
+//!    text of its run alone (run it with `--prefill-first` on Qwen3.8, its server's default). Then two prompts in one
+//!    packed pass, one dropped: the other must finish.
 //! 6. `multipass`: five requests decode while a prompt of two and a half
 //!    passes (`--pass-rows`) is admitted; it must finish within 180 s (a pass
 //!    that yields before its PLE layer deadlocks the rounds) and produce its
@@ -103,7 +110,7 @@ fn main() -> Result<()> {
     let dgxw: PathBuf = arg(&args, "--dgxw", PathBuf::from(std::env::var("HOME")? + "/.cache/dgxer/qwen38-flash-next.dgxw"));
     let n_tok: u32 = arg(&args, "--tokens", 48);
     let long: usize = arg(&args, "--long", 5000);
-    let all = !args.iter().any(|a| ["lanes", "prefix", "cancel", "multipass", "turnlanes", "onetoken", "ctxend"].contains(&a.as_str()));
+    let all = !args.iter().any(|a| ["lanes", "prefix", "cancel", "cancelprefill", "multipass", "turnlanes", "onetoken", "ctxend"].contains(&a.as_str()));
     let want = |c: &str| all || args.iter().any(|a| a == c);
     let max_ctx: usize = arg(&args, "--max-ctx", 262_144);
     let kv_tokens: usize = arg(&args, "--kv-tokens", 600_000);
@@ -224,6 +231,17 @@ fn main() -> Result<()> {
     }
     if want("cancel") {
         cancel(&rt, &eng, n_tok, &mut failed)?;
+    }
+    if want("cancelprefill") {
+        cancel_prefill(&rt, &eng, pass_rows, n_tok, &mut failed)?;
+        drop(eng);
+        eng = start(WorkerConfig { pack_admission: true, ..wc })?;
+        cancel_packed(&rt, &eng, pass_rows, n_tok, &mut failed)?;
+        // The checks after this one run without packed admission; alone, this one saves the reload.
+        if want("multipass") || want("turnlanes") || want("onetoken") || args.iter().any(|a| a == "ctxend") {
+            drop(eng);
+            eng = start(wc)?;
+        }
     }
     if want("multipass") {
         multipass(&rt, &eng, pass_rows, n_tok, &mut failed)?;
@@ -424,6 +442,252 @@ fn cancel(rt: &tokio::runtime::Runtime, eng: &Arc<CudaEngine>, n_tok: u32, faile
         drop(hs);
         anyhow::Ok(())
     })
+}
+
+/// Whether the last two run times differ by at most 5 % of the longer one.
+fn settled(runs: &[Duration]) -> bool {
+    matches!(runs, [.., a, b] if a.abs_diff(*b) <= (*a).max(*b).mul_f64(0.05))
+}
+
+/// A long prompt alone on the engine, cancelled at several points: the next request must not wait for the rest of it.
+/// Then the prompt with short requests sent beside it: they wait, and the prompt's tokens do not change. `long` is
+/// eight passes; a full run of it is the measure, and a cancelled one may hold the engine for a quarter of that.
+/// The measure is taken again until two runs in a row are close ([`settled`]), at most five times.
+fn cancel_prefill(rt: &tokio::runtime::Runtime, eng: &Arc<CudaEngine>, pass_rows: usize, n_tok: u32, failed: &mut Vec<&str>) -> Result<()> {
+    let mut text: Vec<u32> = prompts("long", 12, 0)?.concat();
+    while text.len() < 8 * pass_rows {
+        text.extend_from_within(..);
+    }
+    text.truncate(8 * pass_rows);
+    // Another first token for each run, so that none restores another's pages.
+    let long = |k: usize| {
+        let mut p = text.clone();
+        p[0] = text[k + 1];
+        p[1] = 1000 + k as u32;
+        p
+    };
+    let short = prompts("prose", 6, 0)?;
+    // The measure: the first runs after a load are slower, and the points below would then lie past the prompt's end. So
+    // the prompt runs until two runs in a row are close, and the last one counts.
+    let mut runs: Vec<Duration> = Vec::new();
+    for k in [0, 8, 10, 11, 12] {
+        let t = Instant::now();
+        rt.block_on(run_one(eng, greedy(&long(k), 1)))?;
+        runs.push(t.elapsed());
+        if settled(&runs) {
+            break;
+        }
+    }
+    let full = runs[runs.len() - 1];
+    // Without a settled measure the cases still run: one that is too late fails, and the others prove nothing.
+    let (mut ok, mut invalid) = (true, !settled(&runs));
+    println!(
+        "cancelprefill: {} tokens alone, first token after {} s: {}",
+        text.len(),
+        runs.iter().map(|r| format!("{:.2}", r.as_secs_f64())).collect::<Vec<_>>().join(", "),
+        if invalid { "INVALID: no two runs in a row within 5 %" } else { "the last run is the measure" }
+    );
+    // By dropping the handle (a client that disconnects) and by a cancel whose events are still read.
+    for (k, (part, drop_it)) in [(0.05, true), (0.5, true), (0.5, false), (0.9, true)].into_iter().enumerate() {
+        let (freed, first, ended) = rt.block_on(async {
+            let mut h = eng.clone().submit(greedy(&long(k + 1), n_tok))?;
+            tokio::time::sleep(full.mul_f64(part)).await;
+            // An event here: the prompt is done, and what follows would show nothing about a prompt.
+            let ended = h.events.try_recv().is_ok();
+            let t = Instant::now();
+            let mut kept = None;
+            if drop_it {
+                drop(h);
+            } else {
+                h.cancel();
+                kept = Some(h);
+            }
+            let mut next = eng.clone().submit(greedy(&short[k], 4))?;
+            let freed = match kept {
+                None => None,
+                Some(mut h) => loop {
+                    match h.events.recv().await {
+                        Some(EngineEvent::Finished(FinishReason::Cancelled)) => break Some(t.elapsed()),
+                        Some(EngineEvent::Token { .. }) => {}
+                        e => bail!("cancelprefill: the cancelled prompt ended with {e:?}"),
+                    }
+                },
+            };
+            anyhow::ensure!(matches!(next.next().await, Some(EngineEvent::Token { .. })), "cancelprefill: the next request got no token");
+            let first = t.elapsed();
+            collect(next).await?;
+            anyhow::Ok((freed, first, ended))
+        })?;
+        let good = first < full / 4;
+        invalid |= ended;
+        println!(
+            "cancelprefill: {} at {:.0} % of the prompt: the next request's first token after {:.2} s{}: {}",
+            if drop_it { "dropped" } else { "cancelled" },
+            100.0 * part,
+            first.as_secs_f64(),
+            freed.map_or(String::new(), |f| format!(" (cancel answered after {:.2} s)", f.as_secs_f64())),
+            if ended { "INVALID: the prompt had ended before" } else if good { "ok" } else { "TOO LATE" }
+        );
+        ok &= good || ended;
+    }
+    // Requests that arrive during the prompt: each makes the pass return once; they are answered after it.
+    let p = long(5);
+    let (beside, early) = rt.block_on(async {
+        let mut h = eng.clone().submit(greedy(&p, n_tok))?;
+        let mut waiters = Vec::new();
+        for q in &short[..4] {
+            tokio::time::sleep(full / 10).await;
+            waiters.push(eng.clone().submit(greedy(q, 4))?);
+        }
+        let first = h.next().await;
+        let early = waiters.iter_mut().map(|w| usize::from(w.events.try_recv().is_ok())).sum::<usize>();
+        let mut toks = collect(h).await?.0;
+        if let Some(EngineEvent::Token { id, .. }) = first {
+            toks.insert(0, id);
+        }
+        for w in waiters {
+            collect(w).await?;
+        }
+        anyhow::Ok((toks, early))
+    })?;
+    let alone = rt.block_on(run_one(eng, greedy(&p, n_tok)))?;
+    println!(
+        "cancelprefill: four requests sent during the prompt: {early} answered before its first token; its tokens {} the run alone",
+        if beside == alone { "equal" } else { "DIFFER from" }
+    );
+    ok &= beside == alone;
+    // A lane that decodes while such a prompt is dropped: it finishes, with the text of its run alone. With
+    // `--prefill-first` the prompt's passes do not yield to the lane, so there the drop is seen inside the prefill.
+    // Long enough that the lane still decodes at the drop when prefill and rounds take turns.
+    let live_len = 64 * n_tok;
+    let live_alone = rt.block_on(run_one(eng, greedy(&short[5], live_len)))?;
+    // The lane beside such a prompt, which is dropped at 30 %, cancelled there with its events still read, or kept to its
+    // end: the lane's tokens, how it finished, how many were out at that point, the time from there to the next request's
+    // first token, and whether the prompt had ended before.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fate {
+        Dropped,
+        Cancelled,
+        Kept,
+    }
+    let limit = Duration::from_secs(240);
+    let lane = |prompt: Vec<u32>, fate: Fate| rt.block_on(async {
+        tokio::time::timeout(limit, async {
+            let mut live = eng.clone().submit(greedy(&short[5], live_len))?;
+            let mut toks = Vec::new();
+            match live.next().await {
+                Some(EngineEvent::Token { id, .. }) => toks.push(id),
+                e => bail!("cancelprefill: the live lane began with {e:?}"),
+            }
+            let mut beside = eng.clone().submit(greedy(&prompt, n_tok))?;
+            tokio::time::sleep(full.mul_f64(0.3)).await;
+            let ended = beside.events.try_recv().is_ok();
+            // Tokens already waiting here, then the lane's end: the drop must come while the lane still decodes.
+            while let Ok(e) = live.events.try_recv() {
+                match e {
+                    EngineEvent::Token { id, .. } => toks.push(id),
+                    e => bail!("no result from cancelprefill: the live lane ended before the drop: {e:?}"),
+                }
+            }
+            let before = toks.len();
+            let t = Instant::now();
+            let mut kept = Some(beside);
+            match fate {
+                Fate::Dropped => drop(kept.take()),
+                Fate::Cancelled => kept.as_mut().unwrap().cancel(),
+                Fate::Kept => {}
+            }
+            let mut next = eng.clone().submit(greedy(&short[4], 4))?;
+            anyhow::ensure!(matches!(next.next().await, Some(EngineEvent::Token { .. })), "cancelprefill: the request after the drop got no token");
+            let first = t.elapsed();
+            collect(next).await?;
+            let (rest, end) = collect(live).await?;
+            toks.extend(rest);
+            if let Some(h) = kept {
+                let how = collect(h).await?.1;
+                anyhow::ensure!(ended || (how == FinishReason::Cancelled) == (fate == Fate::Cancelled), "cancelprefill: the prompt beside the lane ended with {how:?}");
+            }
+            anyhow::Ok((toks, end, before, first, ended))
+        })
+        .await
+    });
+    let differs_at = |t: &[u32]| t.iter().zip(&live_alone).position(|(a, b)| a != b).or((t.len() != live_alone.len()).then(|| t.len().min(live_alone.len())));
+    let mut control: Option<Option<usize>> = None;
+    for (k, fate, word) in [(6, Fate::Dropped, "dropped"), (9, Fate::Cancelled, "cancelled")] {
+        let Ok(r) = lane(long(k), fate) else {
+            println!("cancelprefill: STALLED: a prompt {word} beside a decoding lane, no finish in {} s", limit.as_secs());
+            std::process::exit(2);
+        };
+        let (toks, end, before, first, ended) = r?;
+        // Only if the lane's text differs from its run alone: the same lane beside a prompt that is kept (other first
+        // tokens, so that nothing comes from the cache). A difference that appears there too does not come from the drop.
+        let mut text_ok = true;
+        if let Some(d) = differs_at(&toks) {
+            if control.is_none() {
+                let Ok(r) = lane(long(7), Fate::Kept) else {
+                    println!("cancelprefill: STALLED: the control, a prompt kept beside a decoding lane, no finish in {} s", limit.as_secs());
+                    std::process::exit(2);
+                };
+                control = Some(differs_at(&r?.0));
+            }
+            let c = control.flatten();
+            text_ok = c.is_some();
+            println!(
+                "cancelprefill: control: the lane's first token that differs from its run alone: {d} beside the {word} prompt (after token {before}), {} beside a kept one: {}",
+                c.map_or("none".to_string(), |c| c.to_string()),
+                if text_ok { "the difference does not come from the drop" } else { "ONLY WITH THE DROP" }
+            );
+        }
+        let good = text_ok && end == FinishReason::Length && first < full / 4;
+        println!(
+            "cancelprefill: {word} at 30 % beside a decoding lane ({before} of its {live_len} tokens out): the next request's first token after {:.2} s; the lane finished {end:?}, tokens {} its run alone: {}",
+            first.as_secs_f64(),
+            if toks == live_alone { "equal" } else { "DIFFER from" },
+            if ended { "INVALID: the prompt had ended before" } else if good { "ok" } else { "WRONG" }
+        );
+        invalid |= ended;
+        ok &= good || ended;
+    }
+    if !ok {
+        failed.push("cancelprefill");
+    } else if invalid {
+        failed.push("cancelprefill INVALID");
+    }
+    Ok(())
+}
+
+/// Two prompts packed into one pass, one of them dropped while it runs: the other finishes with its own tokens, and
+/// the dropped one's lane is free afterwards. `eng` packs admissions.
+fn cancel_packed(rt: &tokio::runtime::Runtime, eng: &Arc<CudaEngine>, pass_rows: usize, n_tok: u32, failed: &mut Vec<&str>) -> Result<()> {
+    let mut text: Vec<u32> = prompts("long", 12, 0)?.concat();
+    while text.len() < pass_rows {
+        text.extend_from_within(..);
+    }
+    let half = pass_rows / 2 - 64;
+    let (a, b) = (text[..half].to_vec(), text[half..2 * half].to_vec());
+    let got = rt.block_on(async {
+        let live = eng.clone().submit(greedy(&a, n_tok))?;
+        let gone = eng.clone().submit(greedy(&b, n_tok))?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(gone);
+        tokio::time::timeout(MULTIPASS_LIMIT, collect(live)).await.map_err(|_| anyhow::anyhow!("cancelpacked: the live prompt never finished"))?
+    })?;
+    let idle = rt.block_on(async {
+        for _ in 0..200 {
+            if eng.running() == 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    });
+    let alone = rt.block_on(run_one(eng, greedy(&a, n_tok)))?;
+    let ok = got.0 == alone && got.1 == FinishReason::Length && idle;
+    println!("cancelpacked: one of two packed prompts dropped: the other finished {:?}, tokens {} the run alone; lanes free: {idle}", got.1, if got.0 == alone { "equal" } else { "DIFFER from" });
+    if !ok {
+        failed.push("cancelpacked");
+    }
+    Ok(())
 }
 
 /// The multipass check's stall limit.

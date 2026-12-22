@@ -20,12 +20,19 @@ pub struct RefPool {
     cached: Vec<u32>,
     /// Items whose references are all the cache's (`refs == cached > 0`).
     evictable: u32,
+    /// References taken and dropped so far: while it stays the same, so does everything else here.
+    changes: u64,
 }
 
 impl RefPool {
     pub fn new(n: u32) -> Self {
         // Pop from the end: hand out low indices first.
-        Self { refs: vec![0; n as usize], free: (0..n).rev().collect(), cached: vec![0; n as usize], evictable: 0 }
+        Self { refs: vec![0; n as usize], free: (0..n).rev().collect(), cached: vec![0; n as usize], evictable: 0, changes: 0 }
+    }
+
+    /// How many times a reference was taken or dropped.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn capacity(&self) -> u32 {
@@ -45,6 +52,7 @@ impl RefPool {
     pub fn alloc(&mut self) -> Option<u32> {
         let i = self.free.pop()?;
         debug_assert_eq!(self.refs[i as usize], 0);
+        self.changes += 1;
         self.refs[i as usize] = 1;
         Some(i)
     }
@@ -59,6 +67,7 @@ impl RefPool {
 
     /// Adds a reference to a live item.
     pub fn retain(&mut self, i: u32) {
+        self.changes += 1;
         let r = &mut self.refs[i as usize];
         assert!(*r > 0, "retain of free item {i}");
         if *r == self.cached[i as usize] {
@@ -69,6 +78,7 @@ impl RefPool {
 
     /// Adds the prefix cache's reference to a live item. It never makes an item evictable, nor stops it being so.
     pub fn retain_cached(&mut self, i: u32) {
+        self.changes += 1;
         let r = &mut self.refs[i as usize];
         assert!(*r > 0, "retain of free item {i}");
         *r += 1;
@@ -77,6 +87,7 @@ impl RefPool {
 
     /// Drops a reference that is not the cache's; the item is free again when none remain.
     pub fn release(&mut self, i: u32) {
+        self.changes += 1;
         let (r, c) = (&mut self.refs[i as usize], self.cached[i as usize]);
         assert!(*r > 0, "release of free item {i}");
         assert!(*r > c, "release of item {i}: its {r} references are all the prefix cache's");
@@ -90,6 +101,7 @@ impl RefPool {
 
     /// Drops one of the prefix cache's references; the item is free again when none of any kind remain.
     pub fn release_cached(&mut self, i: u32) {
+        self.changes += 1;
         let (r, c) = (&mut self.refs[i as usize], &mut self.cached[i as usize]);
         assert!(*c > 0, "the prefix cache holds no reference to item {i}");
         *r -= 1;

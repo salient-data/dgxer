@@ -53,6 +53,46 @@ fn a_real_vocab_wider_than_the_logits_fails_with_one_line_and_no_clamp() {
     }
 }
 
+/// A tokenizer whose ids from `from` to `limit - 1` are `<|reserved_token_N|>`, but for the ids in `named`.
+fn with_reserved(from: u32, limit: u32, named: &[u32]) -> Tokenizer {
+    let p = std::env::temp_dir().join(format!("dgx-reserved-{}-{from}-{limit}-{}.json", std::process::id(), named.len()));
+    let mut vocab = serde_json::Map::from_iter([("<|im_end|>".to_string(), 0.into()), ("<|endoftext|>".to_string(), 1.into())]);
+    vocab.extend((2..limit).map(|i| (if i >= from && !named.contains(&i) { format!("<|reserved_token_{i}|>") } else { format!("w{i}") }, i.into())));
+    let j = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+        "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w2"}
+    });
+    std::fs::write(&p, j.to_string()).unwrap();
+    let t = Tokenizer::from_file(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    t
+}
+
+/// The reserved ids at the end of a vocabulary are real ids, which a prompt may hold, but no model output: sampling
+/// stops below them.
+#[test]
+fn reserved_ids_at_the_end_are_not_sampled() {
+    assert_eq!(dgx_server::sampled_vocab(&with_reserved(40, 60, &[])), 40);
+    assert_eq!(dgx_server::sampled_vocab(&with_reserved(60, 60, &[])), 60, "no reserved id: the whole vocabulary");
+    // The limit cannot cut below a real token: reserved ids under one stay samplable.
+    assert_eq!(dgx_server::sampled_vocab(&with_reserved(40, 60, &[50])), 51);
+}
+
+/// Qwen4's tokenizer reserves 248,077 to 248,319; Qwen3.8's ends at 248,077 without any.
+#[test]
+fn both_models_sample_below_248077() {
+    let qwen4 = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/dgxer/qwen4-tok/tokenizer.json"));
+    let paths = [ckpt().map(|d| d.join("tokenizer.json")), qwen4];
+    let mut seen = 0;
+    for p in paths.into_iter().flatten().filter(|p| p.exists()) {
+        let tok = Tokenizer::from_file(&p).unwrap();
+        assert_eq!(dgx_server::sampled_vocab(&tok), 248_077, "{}", p.display());
+        seen += 1;
+    }
+    eprintln!("{seen} tokenizers checked");
+}
+
 #[test]
 fn the_checkpoint_tokenizer_gives_one_value_to_the_server_state() {
     let Some(d) = ckpt() else { return };

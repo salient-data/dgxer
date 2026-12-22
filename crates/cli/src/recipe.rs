@@ -40,7 +40,7 @@ const KEYS: &[(&str, &str, Allowed)] = &[
     ("model", "repo", Allowed::Str),
     ("model", "revision", Allowed::Hex40),
     ("build", "kernels_gencode", Allowed::Str),
-    ("prepare", "checkpoint", Allowed::OneOf(&["fp4local", "nvfp4", "qwen4"])),
+    ("prepare", "checkpoint", Allowed::OneOf(&["fp4local", "nvfp4", "qwen4", "qwen4-fp4local"])),
     ("prepare", "dense", Allowed::OneOf(&["fp8", "bf16"])),
     ("prepare", "out", Allowed::Str),
     ("requires", "gpu_arch", Allowed::Str),
@@ -48,6 +48,27 @@ const KEYS: &[(&str, &str, Allowed)] = &[
     ("requires", "prepare_disk_gib", Allowed::Int),
     ("container", "image", Allowed::Str),
 ];
+
+/// Checkpoint revisions that stand in for each other, as (repository, revision), the newest first. A recipe that names
+/// one of them starts from weights prepared from any of them, so an update that moves a recipe to a newer revision
+/// asks for no download and no new pack. `checkpoint_revs` in tools/prepare-weights.sh holds the same lists.
+pub const REVISION_GROUPS: &[&[(&str, &str)]] = &[
+    &[
+        ("nvidia/Qwen3.8-Flash-Next-FP4-Local", "3c1a551a78413644741ed0057952b51e4d9df940"),
+        ("nvidia/Qwen3.8-Flash-Next-FP4-Local", "b9ce18a6887e18c089fdea8509a33e63429a3300"),
+    ],
+    &[("nvidia/Qwen3.8-Flash-Next-NVFP4", "fc694b54fb0174e0913e6adf86691ef85a4ead47")],
+    &[
+        ("nvidia/Qwen4-35B-A3B-NVFP4", "00b1f612ea8c24739c2fc38d010d92ce54349e22"),
+        ("nvidia/Qwen4-35B-NVFP4", "8e5a3e908c39c939720386f56dccabdcc4da79d1"),
+    ],
+    &[("nvidia/Qwen4-35B-A3B-FP4-Local", "fffdb878884da620f04712f9f7c787ef8c5cd546")],
+];
+
+/// The [`REVISION_GROUPS`] entry that holds `revision`.
+pub fn revision_group(revision: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    REVISION_GROUPS.iter().find(|g| g.iter().any(|(_, r)| *r == revision)).copied()
+}
 
 /// The value that removes an inherited key.
 pub const UNSET: &str = "unset";
@@ -197,6 +218,20 @@ impl Resolved {
         self.str("model", "family").ok_or_else(|| anyhow!("recipe {}: model.family is not set", self.name))
     }
 
+    /// The checkpoints whose prepared weights this recipe starts from, as (repository, revision): the recipe's own
+    /// first, then the rest of its [`REVISION_GROUPS`] entry, the newest first.
+    pub fn accepted_revisions(&self) -> Vec<(String, String)> {
+        let own = (self.str("model", "repo").unwrap_or("").to_string(), self.str("model", "revision").unwrap_or("").to_string());
+        let rest = revision_group(&own.1).unwrap_or(&[]).iter().filter(|(_, r)| *r != own.1);
+        let rest: Vec<_> = rest.map(|(p, r)| (p.to_string(), r.to_string())).collect();
+        std::iter::once(own).chain(rest).collect()
+    }
+
+    /// Whether weights prepared from `revision` fit this recipe.
+    pub fn accepts_revision(&self, revision: &str) -> bool {
+        !revision.is_empty() && self.accepted_revisions().iter().any(|(_, r)| r == revision)
+    }
+
     pub fn experimental(&self) -> bool {
         self.get("recipe", "experimental").and_then(Value::as_bool).unwrap_or(false)
     }
@@ -249,7 +284,7 @@ impl Resolved {
         let family = self.family()?;
         let checkpoint = self.str("prepare", "checkpoint").unwrap_or("");
         let fits = match family {
-            "qwen4" => checkpoint == "qwen4",
+            "qwen4" => checkpoint == "qwen4" || checkpoint == "qwen4-fp4local",
             _ => checkpoint == "fp4local" || checkpoint == "nvfp4",
         };
         if !fits {
@@ -260,6 +295,9 @@ impl Resolved {
         if family == "qwen4" {
             if dense != serve_dense {
                 bail!("recipe {n}: prepare.dense is {dense} but serve.qwen4_dense_precision is {serve_dense}; they must match");
+            }
+            if dense != "fp8" && checkpoint != "qwen4" {
+                bail!("recipe {n}: prepare.dense {dense} is for prepare.checkpoint qwen4 only");
             }
         } else {
             if dense != "fp8" {
@@ -400,7 +438,41 @@ copy = true
         assert!(r.check_cross().unwrap_err().to_string().contains("must match"));
         r.set("serve.qwen4_dense_precision=bf16").unwrap();
         r.check_cross().unwrap();
+        r.set("prepare.checkpoint=qwen4-fp4local").unwrap();
+        assert!(r.check_cross().unwrap_err().to_string().contains("prepare.checkpoint qwen4 only"));
         r.set("prepare.checkpoint=fp4local").unwrap();
         assert!(r.check_cross().unwrap_err().to_string().contains("does not fit"));
+    }
+
+    #[test]
+    fn a_recipe_accepts_its_revision_group() {
+        let mut r = merge(&[&file(BASE)]).unwrap();
+        // A revision of no group: only itself.
+        assert_eq!(r.accepted_revisions(), [("org/model".to_string(), "0123456789abcdef0123456789abcdef01234567".to_string())]);
+        assert!(!r.accepts_revision("") && !r.accepts_revision("8e5a3e908c39c939720386f56dccabdcc4da79d1"));
+        // Either member of a group accepts the other, whichever one the recipe names.
+        let [new, old] = REVISION_GROUPS[2] else { panic!("two Qwen4 NVFP4 revisions") };
+        for (own, other) in [(new, old), (old, new)] {
+            r.set(&format!("model.repo={}", own.0)).unwrap();
+            r.set(&format!("model.revision=\"{}\"", own.1)).unwrap();
+            let want = [own, other].map(|(p, v)| (p.to_string(), v.to_string()));
+            assert_eq!(r.accepted_revisions(), want);
+            assert!(r.accepts_revision(own.1) && r.accepts_revision(other.1));
+            assert!(!r.accepts_revision(REVISION_GROUPS[0][0].1), "another checkpoint's revision");
+        }
+    }
+
+    /// The groups are the lists tools/prepare-weights.sh accepts, in the same order.
+    #[test]
+    fn the_prepare_script_accepts_the_same_revisions() {
+        let sh = include_str!("../../../tools/prepare-weights.sh");
+        let body = sh.split("checkpoint_revs() {").nth(1).unwrap().split("\n}").next().unwrap();
+        let listed: Vec<(&str, &str)> = body
+            .split("echo \"")
+            .skip(1)
+            .map(|l| l.split('"').next().unwrap().split_once(' ').unwrap())
+            .map(|(rev, repo)| (repo, rev))
+            .collect();
+        assert_eq!(listed, REVISION_GROUPS.concat());
     }
 }

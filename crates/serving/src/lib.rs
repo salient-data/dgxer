@@ -34,6 +34,7 @@
 //! ([`robust`]). If the reset itself fails on a CUDA call the process exits with
 //! [`EXIT_WORKER_RESET_FAILED`].
 
+mod admit_gate;
 pub mod config;
 mod ple_watch;
 pub mod robust;
@@ -136,9 +137,22 @@ pub(crate) struct Counts {
     pub ple: std::sync::OnceLock<Arc<dgx_ple::ReaderFailure>>,
     /// The front request admission has deferred for KV pages, and since when (None: no deferral).
     pub kv_wait: Mutex<Option<(RequestId, std::time::Instant)>>,
+    /// The requests whose [`Msg::Cancel`] is on its way to the worker's loop: an open prompt reads this between two
+    /// pieces, where the channel is not read while lanes decode.
+    pub cancels: Mutex<Vec<RequestId>>,
 }
 
 impl Counts {
+    /// Before the worker is sent [`Msg::Cancel`] for `id`.
+    pub(crate) fn cancel_sent(&self, id: RequestId) {
+        self.cancels.lock().unwrap().push(id);
+    }
+
+    /// The worker's loop has taken that message.
+    pub(crate) fn cancel_taken(&self, id: RequestId) {
+        self.cancels.lock().unwrap().retain(|&c| c != id);
+    }
+
     /// The worker starts (Some) or ends (None) a deferral of the front request for KV pages.
     pub(crate) fn kv_wait_since(&self, id: Option<RequestId>) {
         *self.kv_wait.lock().unwrap() = id.map(|id| (id, std::time::Instant::now()));
@@ -259,6 +273,7 @@ impl Engine for CudaEngine {
     }
 
     fn cancel(&self, id: RequestId) {
+        self.counts.cancel_sent(id);
         self.send(Msg::Cancel(id));
     }
 

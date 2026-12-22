@@ -335,6 +335,12 @@ impl StreamParser {
         self.mode == Mode::Thinking
     }
 
+    /// True while a tool call is open: after `<tool_call>` or `<function=`, before `</function>`. After
+    /// [`finish`](Self::finish) it says whether the output ended inside a call, so that its last call is cut short.
+    pub fn in_call(&self) -> bool {
+        matches!(self.mode, Mode::Wrapper | Mode::Name | Mode::Body)
+    }
+
     /// Adds one generated token. `text` is the detokenizer's output for it;
     /// it is ignored for marker and other special tokens, which act by id.
     pub fn push(&mut self, g: &Qwen3Grammar, tok: &Tokenizer, id: u32, text: &str) -> Delta {

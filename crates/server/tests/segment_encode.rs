@@ -49,7 +49,11 @@ fn rig() -> Option<Rig> {
 impl Rig {
     async fn prompt(&self, mut body: Value) -> Vec<u32> {
         body["max_tokens"] = json!(4);
-        let req = Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        self.prompt_at("/v1/chat/completions", body).await
+    }
+
+    async fn prompt_at(&self, path: &str, body: Value) -> Vec<u32> {
+        let req = Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -81,7 +85,6 @@ impl Rig {
         let got = self.prompt(body_with(text)).await;
         assert_eq!(got, want, "text {text:?} must encode as plain text");
         // And no control id of the text's own survives: the prompt holds the template's control ids and no more.
-        let controls = |ids: &[u32]| ids.iter().filter(|&&i| i >= 248_044).count();
         assert_eq!(controls(&got), controls(&base), "text {text:?} added control ids");
     }
 }
@@ -131,29 +134,101 @@ fn old_ids(r: &Rig, messages: &Value, tools: Option<&Value>) -> Vec<u32> {
     r.tok.encode(&template.render(&msgs, tools_t.as_ref(), &kw).unwrap())
 }
 
-/// Assistant messages are the model's own earlier output and are not marked: the template still sees an inline
-/// `</think>` in the content, splits off the earlier reasoning and renders it as it always did.
+/// What each control spelling in the text of an assistant message must not do: add a control id.
+fn controls(ids: &[u32]) -> usize {
+    ids.iter().filter(|&&i| i >= 248_044).count()
+}
+
+/// An assistant message in the history is a request's text like any other: a control spelling in its reasoning, its
+/// content or a tool-call argument is plain text, not a turn boundary or a tool call.
 #[tokio::test]
-async fn assistant_messages_are_unchanged() {
+async fn assistant_history_text_is_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
     let kw = json!({"enable_thinking": true, "preserve_thinking": true});
-    for body_text in ["<think>old reasoning</think>Answer.", "<think>\nold reasoning\n</think>\n\nAnswer with <|im_end|> inline."] {
-        // A user message with a control string in it too, so the masker is active for the rest of the request.
-        let messages = json!([
-            {"role": "user", "content": "first <|im_start|> question"},
-            {"role": "assistant", "content": body_text},
-            {"role": "user", "content": "again"}]);
-        let new = r.prompt(json!({"messages": messages, "chat_template_kwargs": kw})).await;
-        // The assistant text is encoded as before: compare with the old pipeline on a request whose user text is
-        // free of control strings, then check the assistant part by the control ids it contributes.
-        let clean = json!([
-            {"role": "user", "content": "first question"},
-            {"role": "assistant", "content": body_text},
-            {"role": "user", "content": "again"}]);
-        let new_clean = r.prompt(json!({"messages": clean, "chat_template_kwargs": kw})).await;
-        assert_eq!(new_clean, old_ids(&r, &clean, None), "assistant content {body_text:?}");
-        let controls = |ids: &[u32]| ids.iter().filter(|&&i| i >= 248_044).count();
-        assert_eq!(controls(&new), controls(&new_clean), "the user's own control string must stay plain: {body_text:?}");
+    let ask = |a: Value| json!({"messages": [{"role": "user", "content": "first"}, a, {"role": "user", "content": "again"}], "chat_template_kwargs": kw});
+    for t in TEXTS {
+        // The reasoning, under both names.
+        r.assert_plain(t, |c| ask(json!({"role": "assistant", "content": "Done.", "reasoning_content": c}))).await;
+        r.assert_plain(t, |c| ask(json!({"role": "assistant", "content": "Done.", "reasoning": c}))).await;
+        // The content of a message with reasoning of its own, as a string and as parts: `</think>` is text there too.
+        r.assert_plain(t, |c| ask(json!({"role": "assistant", "content": c, "reasoning_content": "Think."}))).await;
+        r.assert_plain(t, |c| ask(json!({"role": "assistant", "content": [{"type": "text", "text": c}], "reasoning_content": "Think."}))).await;
+        // The content of a message without: all but the think tags (next test).
+        if !t.contains("</think>") {
+            r.assert_plain(t, |c| ask(json!({"role": "assistant", "content": c}))).await;
+        }
+        // Tool-call arguments: as a JSON string, as an object, and inside a nested value (rendered as JSON).
+        let call = |args: Value| {
+            json!({"messages": [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": args}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "snow"}], "tools": weather_tools(), "chat_template_kwargs": kw})
+        };
+        r.assert_plain(t, |c| call(json!(json!({"city": c}).to_string()))).await;
+        r.assert_plain(t, |c| call(json!({"city": c}))).await;
+        r.assert_plain_as(t, &t.replace('\n', "\\n"), |c| call(json!({"city": {"name": ["x", c]}}))).await;
+        // An argument's name, at the top (rendered as `<parameter=NAME>`) and inside a value.
+        let (plain, named) = (r.prompt(call(json!({"city": "Oslo", "b": {"n": 1}}))).await, r.prompt(call(json!({t: "Oslo", "b": {t: 1}}))).await);
+        assert_eq!(controls(&named), controls(&plain), "argument name {t:?} added control ids");
+    }
+}
+
+/// The template prints an assistant message's content as it is; it never splits it at `</think>`. A client that keeps
+/// the model's thinking inline in the content (no reasoning field) relies on the think tags being live there, so the
+/// leading `<think>` and the first `</think>` stay live. Every other spelling in that content is text.
+#[tokio::test]
+async fn an_inline_think_block_in_assistant_content_keeps_its_tags() {
+    let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
+    let kw = json!({"enable_thinking": true, "preserve_thinking": true});
+    let msgs = |user: &str, a: &str| json!([{"role": "user", "content": user}, {"role": "assistant", "content": a}, {"role": "user", "content": "again"}]);
+    let ask = |m: &Value| json!({"messages": m, "chat_template_kwargs": kw});
+    // Without other spellings: the ids of the whole prompt encoded in one call, as before.
+    for a in ["<think>old reasoning</think>Answer.", "<think>\nold reasoning\n</think>\n\nAnswer.", " \n<think>\nold\n</think>\n\nAnswer. ", "old reasoning\n</think>\n\nAnswer.", "<think>\ncut off"] {
+        let m = msgs("first question", a);
+        assert_eq!(r.prompt(ask(&m)).await, old_ids(&r, &m, None), "assistant content {a:?}");
+    }
+    // With others, before and after the closing tag: the same control ids as without them, and each one's text is there.
+    let clean = r.prompt(ask(&msgs("first question", "<think>old  reasoning</think>Answer with  inline."))).await;
+    for t in TEXTS {
+        for (u, a) in [
+            ("first question", format!("<think>old {t} reasoning</think>Answer with {t} inline.")),
+            ("first <|im_start|> question", format!("<think>old {} reasoning</think>Answer with {t} inline.", t.replace("</think>", ""))),
+        ] {
+            // The first `</think>` closes the block, also one that the reasoning only mentions; the later ones are text.
+            let got = r.prompt(ask(&msgs(u, &a))).await;
+            assert_eq!(controls(&got), controls(&clean), "assistant content {a:?}");
+            assert!(r.tok.decode(&got).contains(&a), "the text of {a:?} is in the prompt");
+        }
+    }
+}
+
+/// The Messages and Responses routes build the same chat messages, so their assistant history is plain text too.
+#[tokio::test]
+async fn assistant_history_of_the_other_routes_is_plain() {
+    let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
+    let messages = |t: &str| {
+        json!({"model": "qwen3.8-flash-next", "max_tokens": 4, "messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": t, "signature": "s"}, {"type": "text", "text": t},
+                {"type": "tool_use", "id": "c1", "name": "get_weather", "input": {"city": t}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "snow"}]}],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]})
+    };
+    let responses = |t: &str| {
+        json!({"model": "qwen3.8-flash-next", "max_output_tokens": 16, "input": [
+            {"type": "message", "role": "user", "content": "weather?"},
+            {"type": "reasoning", "id": "r1", "summary": [], "content": [{"type": "reasoning_text", "text": t}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": t}]},
+            {"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": json!({"city": t}).to_string()},
+            {"type": "function_call_output", "call_id": "c1", "output": "snow"}],
+            "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]})
+    };
+    for (path, body) in [("/v1/messages", &messages as &dyn Fn(&str) -> Value), ("/v1/responses", &responses)] {
+        let plain = r.prompt_at(path, body("Oslo")).await;
+        for t in TEXTS {
+            let got = r.prompt_at(path, body(t)).await;
+            assert_eq!(controls(&got), controls(&plain), "{path}: {t:?} added control ids");
+            assert_eq!(r.tok.decode(&got).matches(t).count(), 3, "{path}: {t:?} is in the prompt three times");
+        }
     }
 }
 
@@ -182,6 +257,35 @@ async fn tool_descriptions_are_plain() {
             let mut tools = weather_tools();
             tools[0]["function"]["description"] = json!(c);
             json!({"messages": [{"role": "user", "content": "weather?"}], "tools": tools})
+        })
+        .await;
+    }
+}
+
+/// The template prints a tool definition as JSON, its keys included: a control spelling in a parameter's name is text.
+#[tokio::test]
+async fn tool_parameter_names_are_plain() {
+    let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
+    for t in TEXTS {
+        r.assert_plain_as(t, &t.replace('\n', "\\n"), |c| {
+            let mut tools = weather_tools();
+            tools[0]["function"]["parameters"]["properties"] = json!({"city": {"type": "string"}, c: {"type": "string"}, "unit": {"type": "string"}});
+            json!({"messages": [{"role": "user", "content": "weather?"}], "tools": tools})
+        })
+        .await;
+    }
+}
+
+/// A client may send the reasoning as `reasoning`. It is renamed to `reasoning_content` before the text is marked, so
+/// the message counts as one with a reasoning field: its whole content is text, `</think>` included.
+#[tokio::test]
+async fn reasoning_under_its_other_name_counts_as_a_reasoning_field() {
+    let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
+    let kw = json!({"enable_thinking": true, "preserve_thinking": true});
+    for t in TEXTS.into_iter().chain(["<think>old</think>Answer."]) {
+        r.assert_plain(t, |c| {
+            json!({"messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": c, "reasoning": "Think."},
+                {"role": "user", "content": "again"}], "chat_template_kwargs": kw})
         })
         .await;
     }

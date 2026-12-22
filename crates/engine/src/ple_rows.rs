@@ -85,7 +85,7 @@ impl PleRows {
     }
 
     /// The global scale the key/value kernels take: the FP8 table's scale, or
-    /// the NVFP4 table's weight_scale_2. A BF16 table (Qwen4) has no scale; the Qwen4 kernels ignore their
+    /// the NVFP4 table's weight_scale_2 (at Qwen4 the gather takes it). A BF16 table (Qwen4) has no scale; the Qwen4 kernels ignore their
     /// scale argument, and 1.0 stands in.
     pub fn kv_scale(&self) -> f32 {
         match self.format {
@@ -95,9 +95,16 @@ impl PleRows {
         }
     }
 
-    /// Whether rows are NVFP4 (the `*_nvfp4` gather and key/value kernels).
+    /// Whether rows are NVFP4 in a Qwen3.8 build: the `*_nvfp4` gather and key/value kernels, which keep the rows
+    /// packed up to the multiplication.
     pub fn nvfp4(&self) -> bool {
-        matches!(self.format, RowFormat::Nvfp4 { .. })
+        !dgx_shapes::IS_QWEN4 && matches!(self.format, RowFormat::Nvfp4 { .. })
+    }
+
+    /// Whether rows are NVFP4 in a Qwen4 build: `ple_gather_nvfp4_bf16` expands them to BF16 tokens, which the plain
+    /// key/value kernels read.
+    pub fn nvfp4_at_qwen4(&self) -> bool {
+        dgx_shapes::IS_QWEN4 && matches!(self.format, RowFormat::Nvfp4 { .. })
     }
 
     /// Whether rows are FP8 in a Qwen4 build: the `*_f8` gather and key/value kernels (128-byte rows, 2048-byte

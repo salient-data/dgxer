@@ -385,6 +385,10 @@ pub mod names {
     /// `ple_kv_nvfp4`: as `ple_kv` on `ple_gather_nvfp4` output, `scale` = weight_scale_2;
     /// dynamic shared memory ceil(R/8) * 8 * 1552 bytes. Qwen3.8 build only.
     pub const PLE_KV_NVFP4: &CStr = c"ple_kv_nvfp4";
+    /// `ple_gather_nvfp4_bf16(const u8* cache, const u32* slots /*[R][16]*/, uint4* e8 /*[R][4096] BF16*/, float scale2)`;
+    /// grid R x 256 threads, 80-byte cache slots. NVFP4 PLE rows in a Qwen4 build (FP4-Local), expanded to the BF16
+    /// tokens of [`PLE_GATHER`], which `ple_kv` and `ple_pf_kv` read. Qwen4 build only.
+    pub const PLE_GATHER_NVFP4_BF16: &CStr = c"ple_gather_nvfp4_bf16";
     /// `ple_gather_f8(cache, slots, uint4* e8 /*[R][2048] FP8*/)`; grid R x 128 threads, 128-byte cache slots.
     /// FP8 E4M3 PLE rows in a Qwen4 build (NVIDIA checkpoint). Qwen4 build only (not compiled at Qwen3.8).
     pub const PLE_GATHER_F8: &CStr = c"ple_gather_f8";

@@ -656,7 +656,7 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             content.push(json!({"type": "text", "text": t}));
         }
         let calls: Vec<Value> = if emits_calls(&prep) { parsed.tool_calls.unwrap_or_default().iter().map(tool_use_block).collect() } else { Vec::new() };
-        let (reason, seq) = stop_reason(&out, !calls.is_empty());
+        let (reason, seq) = stop_reason(&out, !calls.is_empty() && !out.stop_string_cut_a_call(&sp));
         content.extend(calls);
         let resp = json!({"id": id, "type": "message", "role": "assistant", "model": model, "content": content,
                           "stop_reason": reason, "stop_sequence": seq, "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
@@ -719,7 +719,7 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             return;
         }
         w.close();
-        let (reason, seq) = stop_reason(&out, w.calls_sent > 0);
+        let (reason, seq) = stop_reason(&out, w.calls_sent > 0 && !out.stop_string_cut_a_call(&sp));
         let md = json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": seq},
                         "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
         w.tx.send_event("message_delta", md.to_string());

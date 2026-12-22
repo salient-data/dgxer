@@ -36,8 +36,13 @@ fn open(dir: &Path) -> Option<(CheckpointIndex, ModelConfig)> {
     Some((CheckpointIndex::open(dir).unwrap(), ModelConfig::from_file(&dir.join("config.json")).unwrap()))
 }
 
-/// The engine's default checkpoint, nvidia/Qwen3.8-Flash-Next-NVFP4 (BF16 dense weights).
+/// The engine's default checkpoint, nvidia/Qwen3.8-Flash-Next-NVFP4 (BF16 dense weights). The numbers below are its
+/// layer count and sizes, so a build of another model skips.
 fn nvfp4() -> Option<(CheckpointIndex, ModelConfig)> {
+    if dgx_shapes::MODEL != "qwen38" {
+        eprintln!("skipped: a test of Qwen3.8's plan, and this build serves {}", dgx_shapes::MODEL);
+        return None;
+    }
     match dgx_model::default_checkpoint_dir() {
         Some(dir) => open(&dir),
         None => {

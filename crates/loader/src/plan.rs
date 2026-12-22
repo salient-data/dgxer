@@ -252,6 +252,9 @@ pub enum Work {
     MtpExpert { entry: usize, slot: usize },
     /// lm_head rows for the draft head, copied to byte `at` of the staging buffer.
     DraftRows { at: u64 },
+    /// As `DraftRows` for `rows` rows of an MXFP8 lm_head (nvidia/Qwen4-35B-A3B-FP4-Local): sources are the E4M3 rows
+    /// and their UE8M0 scales, expanded exactly to BF16 (`mxfp8_to_bf16`) at byte `at` of the staging buffer.
+    DraftRowsMx { at: u64, rows: usize },
 }
 
 /// The draft head's entries, built after the jobs from the staged rows.
@@ -749,7 +752,24 @@ impl Builder<'_> {
         let tiles = self.m.add("mtp.draft_head", Region::Dense, DRAFT_HEAD_BYTES);
         let gscale = self.m.add("mtp.draft_head_gscale", Region::Dense, 4);
         let row = dgx_shapes::HIDDEN * 2;
+        let src = self.dense_src("lm_head.weight")?;
+        if src == DenseSrc::Fp8Channel {
+            return Err(Error::Tensor("lm_head.weight".into(), "per-channel FP8 lm_head: the draft head has no pack path for it".into()));
+        }
         for (first, n, at0) in [(0, DRAFT_BASE, 0u64), (SPECIAL0, N_SPECIAL, (DRAFT_BASE * row) as u64)] {
+            if src == DenseSrc::Mxfp8 {
+                let k = dgx_shapes::HIDDEN;
+                for r0 in (0..n).step_by(FP8_PIECE_ROWS) {
+                    let rows = FP8_PIECE_ROWS.min(n - r0);
+                    let f = first + r0;
+                    let srcs = vec![
+                        Src { tensor: "lm_head.weight".into(), start: (f * k) as u64, len: (rows * k) as u64 },
+                        Src { tensor: "lm_head.weight_scale".into(), start: (f * k / 32) as u64, len: (rows * k / 32) as u64 },
+                    ];
+                    self.jobs.push(Job { srcs, work: Work::DraftRowsMx { at: at0 + (r0 * row) as u64, rows } });
+                }
+                continue;
+            }
             let (start, len) = ((first * row) as u64, (n * row) as u64);
             for s in (0..len).step_by(COPY_PIECE as usize) {
                 let piece = COPY_PIECE.min(len - s);

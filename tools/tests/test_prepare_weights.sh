@@ -301,5 +301,65 @@ nopyc="$(grep -nE 'run env CUDA_VISIBLE_DEVICES= python3 ' "$PREP" | grep -vE 'p
 if [[ -z "$nopyc" ]]; then pass T12c "the native python3 steps write no __pycache__"
 else fail T12c "a native python3 step has no -B: $nopyc"; fi
 
+# --- T13: which revision a run uses ----------------------------------------------------------------------------------
+# Scratch Hub caches with empty snapshot directories: each run stops at the size check (exit 4) after its first line,
+# which names the revision and the reason. No real snapshot is needed.
+NEW4=00b1f612ea8c24739c2fc38d010d92ce54349e22 FP4=fffdb878884da620f04712f9f7c787ef8c5cd546
+H13="$TMP/hub13"; OLD4_DIR="$H13/models--nvidia--Qwen4-35B-NVFP4/snapshots/$REV" NEW4_DIR="$H13/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/$NEW4"
+prep13() { PATH="$TMP/bin:$PATH" HF_HUB_CACHE="$H13" bash "$PREP" --image dgxer-prep:test --dry-run "$@" 2>&1; }
+ok13=1
+want13() { # name, want rc, want text, arguments
+  local out rc n="$1" w="$2" t="$3"; shift 3
+  out="$(prep13 "$@")"; rc=$?
+  if (( rc != w )) || ! grep -qF -- "$t" <<<"$out"; then fail T13 "$n: rc $rc (want $w), no '$t': $(head -2 <<<"$out" | tr '\n' '|')"; ok13=0; fi
+}
+want13 "no snapshot names the newest" 3 "(hf download nvidia/Qwen4-35B-A3B-NVFP4 --revision $NEW4)" --checkpoint qwen4 --out "$TMP/o13"
+mkdir -p "$OLD4_DIR"
+want13 "only the older snapshot" 4 "nvidia/Qwen4-35B-NVFP4 @ $REV (the newest one in the Hub cache)" --checkpoint qwen4 --out "$TMP/o13"
+mkdir -p "$NEW4_DIR"
+want13 "both snapshots" 4 "nvidia/Qwen4-35B-A3B-NVFP4 @ $NEW4 (the newest one in the Hub cache)" --checkpoint qwen4 --out "$TMP/o13"
+want13 "--hub names the older" 4 "@ $REV (--hub names it)" --checkpoint qwen4 --out "$TMP/o13" --hub "$OLD4_DIR"
+want13 "--revision names the older" 4 "@ $REV (--revision names it)" --checkpoint qwen4 --out "$TMP/o13" --revision "$REV"
+want13 "--revision of another checkpoint" 64 "is not an accepted revision of qwen4" --checkpoint qwen4 --out "$TMP/o13" --revision "$FP4"
+mkdir -p "$TMP/p13"; printf 'MODEL_HOST=/x\nMODEL_REV=%s\n' "$REV" > "$TMP/p13/weights.env"
+want13 "a prepared directory keeps its revision" 4 "@ $REV ($TMP/p13 was prepared from it)" --checkpoint qwen4 --out "$TMP/p13"
+want13 "--revision against a prepared directory" 64 "use another --out" --checkpoint qwen4 --out "$TMP/p13" --revision "$NEW4"
+want13 "--hub against a prepared directory" 3 "use another --out for another revision" --checkpoint qwen4 --out "$TMP/p13" --hub "$NEW4_DIR"
+want13 "fp4-local at Qwen4" 3 "(hf download nvidia/Qwen4-35B-A3B-FP4-Local --revision $FP4)" --checkpoint qwen4-fp4local --out "$TMP/o13"
+want13 "bf16 of fp4-local" 64 "--dense bf16 is for --checkpoint qwen4 only" --checkpoint qwen4-fp4local --dense bf16 --out "$TMP/o13"
+(( ok13 )) && pass T13 "a prepared directory keeps its revision; else --revision, --hub, or the newest snapshot present decides"
+
+# --- T14: --checkpoint qwen4-fp4local's plan ---------------------------------------------------------------------------
+# Needs the snapshot (Q4F_SNAP). The steps are hub-verify, ple, tokenizer, pack, the row table and the pack read the Hub
+# snapshot, and weights.env names the row table, the tokenizer and the template.
+Q4F_SNAP=${Q4F_SNAP:-$HOME/.cache/huggingface/hub/models--nvidia--Qwen4-35B-A3B-FP4-Local/snapshots/$FP4}
+if [[ ! -d "$Q4F_SNAP" ]]; then skip T14 "no snapshot"
+else
+  F_OUT="$(PATH="$TMP/bin:$PATH" bash "$PREP" --checkpoint qwen4-fp4local --out "$TMP/out14" --hub "$Q4F_SNAP" \
+    --image dgxer-prep:test --skip-hub-verify --dry-run 2>&1)"; F_RC=$?
+  steps="$(sed -n 's/^== step \([a-z-]*\):.*/\1/p' <<<"$F_OUT" | grep -xE 'hub-verify|tokenizer|ple|pack' | uniq | tr '\n' ' ')"
+  bad=""
+  (( F_RC == 0 )) || bad="$bad exit=$F_RC($(tail -1 <<<"$F_OUT"))"
+  [[ "$steps" == "hub-verify ple tokenizer pack " ]] || bad="$bad steps='${steps% }'"
+  for l in "ple_repack_nvfp4.py /hub/snapshots/$FP4 /out/packed/ple-fffdb878-nvfp4.rows" \
+           "DGX_CHECKPOINT=/hub/snapshots/$FP4 --entrypoint /opt/dgxer/qwen4/dgx-weights" \
+           "weights.env: PACKED=$TMP/out14/packed/qwen4-35b-fp4local-fffdb878.dgxw" "weights.env: MODEL_REV=$FP4" \
+           "weights.env: DGX_PLE_ROWS=/packed/ple-fffdb878-nvfp4.rows" "weights.env: TOKENIZER=$TMP/out14/tokenizer/tokenizer.json" \
+           "weights.env: CHAT_TEMPLATE=$Q4F_SNAP/tokenizer-compat/chat_template.jinja"; do
+    grep -qF -- "$l" <<<"$F_OUT" || bad="$bad no'$l'"
+  done
+  if [[ -z "$bad" ]]; then pass T14 "qwen4-fp4local repacks the PLE rows from the Hub snapshot and packs for Qwen4"; else fail T14 "$bad"; fi
+fi
+
+# --- T15: serve-engine.sh serves every Qwen4 revision with the Qwen4 server --------------------------------------------
+bad=""
+for r in "$NEW4" "$REV" "$FP4"; do
+  mkdir -p "$FX/hub/snapshots/$r"; : > "$FX/hub/snapshots/$r/config.json"
+  S15="$(serve_dry env MODEL_REV="$r" | tail -1)"
+  [[ "$S15" == *" --entrypoint /opt/dgxer/qwen4/dgx-serve-cuda "* && "$S15" == *" --model qwen4-35b-nvidia "* ]] || bad="$bad ${r:0:8}"
+done
+serve_dry env MODEL_REV="$FP4" DENSE_PRECISION=bf16 >/dev/null; (( $? == 3 )) || bad="$bad bf16-of-fp4-local-accepted"
+if [[ -z "$bad" ]]; then pass T15 "all three Qwen4 revisions start the Qwen4 server"; else fail T15 "wrong server or model name:$bad"; fi
+
 (( SKIPPED == 0 )) || echo "$SKIPPED tests skipped: they need the Qwen4 snapshot (Q4_SNAP)"
 exit "$FAILED"

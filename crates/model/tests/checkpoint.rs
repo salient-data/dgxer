@@ -1,36 +1,59 @@
-//! Tests against the real checkpoint. They read headers and three small I64
-//! buffers only. Skipped (with a message) when the checkpoint is absent.
+//! Tests against a real checkpoint of the model this build serves. They read headers and three small I64
+//! buffers only. Skipped (with a message) when the checkpoint is absent or is another model's: the default one is
+//! Qwen3.8's, so a Qwen4 build needs `DGX_CHECKPOINT`. The tests of one revision's exact numbers run on that one only.
 
 use std::collections::HashMap;
 
-use dgx_model::{CheckpointIndex, Component, ModelConfig, default_checkpoint_dir};
+use dgx_model::{CHECKPOINT_REPO, CHECKPOINT_REVISION_PREFIX, CheckpointIndex, Component, ModelConfig, default_checkpoint_dir};
 use safetensors::Dtype;
 
+/// The checkpoint directory, or None (with the reason) when there is none for this build's model.
 fn checkpoint() -> Option<std::path::PathBuf> {
-    let d = default_checkpoint_dir();
-    if d.is_none() {
-        eprintln!("checkpoint not found; set DGX_CHECKPOINT");
+    let Some(d) = default_checkpoint_dir() else {
+        eprintln!("skipped: checkpoint not found; set DGX_CHECKPOINT");
+        return None;
+    };
+    // Read as plain JSON: the tests check the typed reader.
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("config.json")).unwrap()).unwrap();
+    let hidden = v["text_config"]["hidden_size"].as_u64().unwrap() as usize;
+    if hidden != dgx_shapes::HIDDEN {
+        let (m, want) = (dgx_shapes::MODEL, dgx_shapes::HIDDEN);
+        eprintln!("skipped: {} has hidden_size {hidden}, this build serves {m} ({want}); set DGX_CHECKPOINT to a checkpoint of {m}", d.display());
+        return None;
     }
-    d
+    Some(d)
+}
+
+/// [`checkpoint`] when it is the revision whose exact numbers the tests hold.
+fn reference_checkpoint() -> Option<std::path::PathBuf> {
+    let d = checkpoint()?;
+    if !d.file_name()?.to_string_lossy().starts_with(CHECKPOINT_REVISION_PREFIX) {
+        eprintln!("skipped: the numbers are those of {CHECKPOINT_REPO} {CHECKPOINT_REVISION_PREFIX}, not of {}", d.display());
+        return None;
+    }
+    Some(d)
 }
 
 #[test]
 fn config_parses_and_matches_engine_shapes() {
     let Some(dir) = checkpoint() else { return };
     let cfg = ModelConfig::from_file(&dir.join("config.json")).unwrap();
-    assert_eq!(cfg.model_type, "qwen4_exp");
     let t = &cfg.text_config;
     t.check_engine_shapes().unwrap();
+    assert_eq!(t.split_ngram_parts, 128);
+    if reference_checkpoint().is_none() {
+        return;
+    }
+    assert_eq!(cfg.model_type, "qwen4_exp");
     assert_eq!(t.eos_token_id, 248_044);
     assert_eq!((t.ngram_size, t.heads_per_ngram, t.ple_embed_dim), (3, 8, 2560));
     assert_eq!(t.ngram_vocab_size_base, 20_000_000);
-    assert_eq!(t.split_ngram_parts, 128);
     assert_eq!(cfg.vision_config.depth, 27);
 }
 
 #[test]
 fn index_matches_headers_and_component_budgets() {
-    let Some(dir) = checkpoint() else { return };
+    let Some(dir) = reference_checkpoint() else { return };
     let idx = CheckpointIndex::open(&dir).unwrap();
     assert_eq!(idx.shards.len(), 11);
     assert_eq!(idx.tensors.len(), 299_545);
@@ -108,7 +131,9 @@ fn ple_hash_buffers_are_readable() {
         assert_eq!(offsets[h], offsets[h - 1] + sizes[h - 1]);
     }
     let rows: i64 = sizes.iter().sum();
-    assert!(rows <= 128 * 2_500_012 && 128 * 2_500_012 - rows < 128, "{rows} rows");
+    // The table is the rows, padded to a multiple of 512, in 128 equal shards.
+    let shard = idx.get(&format!("{p}ngram_embedding.shard_0.weight")).unwrap().shape[0] as i64;
+    assert_eq!((rows as u64).next_multiple_of(512) as i64, 128 * shard, "{rows} rows");
     // Refuses to read weights.
     assert!(idx.read_small("lm_head.weight").is_err());
 }
@@ -144,10 +169,12 @@ fn mis_shaped_tensor_fixture_is_refused() {
     let idx = CheckpointIndex::open(&dir).unwrap();
     let real = |n: &str| idx.get(n).map(|t| (format!("{:?}", t.dtype), t.shape.clone()));
     // Tiny fixture: the real headers, with one tensor altered or removed.
-    let bad = "model.language_model.layers.7.mlp.experts.300.down_proj.weight"; // a middle expert: every header is checked
-    let resized = |n: &str| if n == bad { Some(("U8".to_string(), vec![2560, 384])) } else { real(n) };
+    // A middle expert: every header is checked. NVFP4 packs two values per byte.
+    let bad = &format!("model.language_model.layers.7.mlp.experts.{}.down_proj.weight", dgx_shapes::NEXP / 2 + 44);
+    let (h, k) = (dgx_shapes::HIDDEN, dgx_shapes::INTER / 2);
+    let resized = |n: &str| if n == bad { Some(("U8".to_string(), vec![h, k + 64])) } else { real(n) };
     let err = cfg.text_config.check_tensor_shapes(resized).unwrap_err().to_string();
-    assert!(err.contains(bad) && err.contains("[2560, 384]") && err.contains("[2560, 320]"), "{err}");
+    assert!(err.contains(bad) && err.contains(&format!("[{h}, {}]", k + 64)) && err.contains(&format!("[{h}, {k}]")), "{err}");
     let gone = "model.language_model.layers.3.self_attn.q_proj.weight";
     let missing = |n: &str| if n == gone { None } else { real(n) };
     let err = cfg.text_config.check_tensor_shapes(missing).unwrap_err().to_string();

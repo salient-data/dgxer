@@ -442,8 +442,49 @@ pub fn start_lock(dir: &Path, recipe: &str) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("opening {}", p.display()))?;
     match f.try_lock() {
         Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => bail!("another dgxer start of recipe {recipe} is under way: wait for it, then dgxer status"),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("another dgxer start of recipe {recipe} is under way, or a dgxer stop: wait for it, then dgxer status"),
         Err(std::fs::TryLockError::Error(e)) => Err(anyhow!(e).context(format!("locking {}", p.display()))),
+    }
+}
+
+/// The start locks of `recipe`, or of every recipe that has a lock or a record in `dir`, for `dgxer stop`: it reads the
+/// records under them. A start that has written its record but not yet run its server looks like a stale record (its pid
+/// runs `dgxer`); a stop in that window would drop the record and leave the server running. Waits up to `timeout` for a
+/// start under way. No lock file is made for a recipe that has neither.
+pub fn hold_starts(dir: &Path, recipe: Option<&str>, timeout: Duration) -> Result<Vec<(String, std::fs::File)>> {
+    let of = |e: std::fs::DirEntry| {
+        let n = e.file_name().into_string().ok()?;
+        n.strip_suffix(".start-lock").or_else(|| n.strip_suffix(".json")).map(str::to_string)
+    };
+    let mut names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(of).filter(|n| recipe.is_none_or(|r| r == n)).collect();
+    names.sort();
+    names.dedup();
+    let t0 = Instant::now();
+    let mut held = Vec::new();
+    for n in names {
+        let f = loop {
+            match start_lock(dir, &n) {
+                Ok(f) => break f,
+                Err(e) if t0.elapsed() >= timeout => return Err(e.context(format!("waited {} s, nothing was stopped", timeout.as_secs()))),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        held.push((n, f));
+    }
+    Ok(held)
+}
+
+/// Sets this process's soft limit of locked memory to its hard limit, for the server or packer that it starts: they
+/// register the row reader's io_uring buffers, which count against the limit. The container backend passes
+/// `--ulimit memlock=-1:-1`. A failure changes nothing.
+pub fn raise_memlock() {
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls get a valid pointer to a local rlimit.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+            l.rlim_cur = l.rlim_max;
+            libc::setrlimit(libc::RLIMIT_MEMLOCK, &l);
+        }
     }
 }
 
@@ -861,7 +902,10 @@ mod tests {
     fn a_name_with_several_addresses_is_reached_on_the_one_that_answers() {
         // As localhost: ::1 first, where nothing listens, then 127.0.0.1, where the server does.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // A port that this test holds without listening on it: the near end of a connection. A port that was only freed
+        // can be another test's listener a moment later.
+        let near = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let closed = near.local_addr().unwrap();
         let addrs = [closed, l.local_addr().unwrap()];
         assert!(connect_any(addrs, Duration::from_millis(500)).is_some());
         assert!(connect_any([closed], Duration::from_millis(500)).is_none());
@@ -877,11 +921,26 @@ mod tests {
         // The server that `dgxer start` execs into does not inherit the lock: exec closes the file.
         let mut server = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         drop(first);
-        let again = start_lock(&d, "r");
+        // Another test's child holds a copy of the lock file between its fork and its exec, so the lock can be free a
+        // moment later. The server above runs for 30 s: a lock that is free within 10 s is not the server's.
+        let again = hold_starts(&d, Some("r"), Duration::from_secs(10));
+        let running = server.try_wait().unwrap().is_none();
         let _ = server.kill();
         let _ = server.wait();
-        again.expect("free while the server runs");
+        assert_eq!(again.expect("free while the server runs").len(), 1);
+        assert!(running);
+        assert!(hold_starts(&d, Some("never-started"), Duration::ZERO).unwrap().is_empty());
+        assert!(!d.join("never-started.start-lock").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_locked_memory_limit_is_raised_to_the_hard_limit() {
+        // A child started after raise_memlock has the hard limit as its soft limit.
+        raise_memlock();
+        let out = output_of(&["cat", "/proc/self/limits"]).unwrap();
+        let l: Vec<&str> = out.lines().find_map(|l| l.strip_prefix("Max locked memory")).unwrap().split_whitespace().collect();
+        assert_eq!(l[0], l[1], "{out}");
     }
 
     #[test]

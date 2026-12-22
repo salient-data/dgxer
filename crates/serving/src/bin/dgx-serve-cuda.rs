@@ -193,17 +193,23 @@ fn main() -> anyhow::Result<()> {
             ),
         }
     }
-    // The real vocabulary (dgx_server::real_vocab): the engine stores -inf in logit columns at or above it,
-    // the API refuses prompt ids at or above it, and the host sampler (--no-spec) never chooses or reports an id at or
-    // above it (a9). One value from the tokenizer.json the server loads; the server state reads it again and must agree
-    // (checked below). Zero or wider than the logits fails startup, so the exclusion is never silently off.
-    let rv = {
+    // Two limits from the tokenizer.json the server loads. The real vocabulary (dgx_server::real_vocab): the API refuses
+    // prompt ids at or above it; the server state reads it again and must agree (checked below). Zero or wider than the
+    // logits fails startup. The sampled vocabulary (dgx_server::sampled_vocab): the real one without the reserved ids at
+    // its end. The engine stores -inf in logit columns at or above it, and the host sampler (--no-spec) never chooses or
+    // reports an id at or above it.
+    let (rv, sampled) = {
         let p = files.tokenizer_path(&ckpt);
-        dgx_server::real_vocab(&dgx_server::tokenizer::Tokenizer::from_file(&p)?, &p)?
+        let tok = dgx_server::tokenizer::Tokenizer::from_file(&p)?;
+        (dgx_server::real_vocab(&tok, &p)?, dgx_server::sampled_vocab(&tok))
     };
-    wc.real_vocab = rv;
+    anyhow::ensure!(sampled > 0, "the tokenizer defines reserved ids only");
+    wc.real_vocab = sampled;
     eprintln!("dgx-serve-cuda: real vocab {rv} of {} padded", dgx_engine::VOCAB);
-    let opts = Options { max_ctx, lanes, snapshots, kv_pages, max_rows, seq_rows: dgx_serving::seq_rows(wc.spec.as_ref()), kv_fp8, real_vocab: rv, ..Options::default() };
+    if sampled < rv {
+        eprintln!("dgx-serve-cuda: sampled vocab {sampled}: the {} reserved ids above it are never sampled", rv - sampled);
+    }
+    let opts = Options { max_ctx, lanes, snapshots, kv_pages, max_rows, seq_rows: dgx_serving::seq_rows(wc.spec.as_ref()), kv_fp8, real_vocab: sampled, ..Options::default() };
     // The usable context: the server's max_model_len, from the same function as the worker's checks.
     let seq_rows = opts.seq_rows;
     // The pages a lane holds past its length must cover its rounds in flight (one line on failure).
