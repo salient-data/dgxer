@@ -254,15 +254,62 @@ impl RunRecord {
     }
 }
 
-/// What `/proc/<pid>/exe` says about a recorded server.
+/// What `/proc/<pid>` says about a recorded server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Liveness {
     /// The pid runs the recorded executable.
     Running,
-    /// No process has that pid.
+    /// The recorded server is on its way out and has not exited: its executable can no longer be read, but a thread is
+    /// still there. It can still hold its memory: the kernel drops the link to the executable before the driver has
+    /// given back the GPU's memory.
+    Exiting,
+    /// No process has that pid, or every thread of it has exited.
     Gone,
     /// The pid runs another executable (the server exited and the pid was reused), or its exe cannot be read.
     Other(String),
+}
+
+/// One /proc stat file: the command name (the kernel keeps 15 bytes), the state, and the start time in clock ticks.
+fn proc_stat(path: &Path) -> std::io::Result<(String, char, u64)> {
+    let b = std::fs::read(path)?;
+    let s = String::from_utf8_lossy(&b);
+    let parse = || {
+        let (head, rest) = s.rsplit_once(") ")?;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        Some((head.split_once('(')?.1.to_string(), f.first()?.chars().next()?, f.get(19)?.parse().ok()?))
+    };
+    parse().ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
+/// The error of a /proc read whose process or thread has ended: no such file, or no such process (ESRCH).
+fn ended(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3)
+}
+
+/// The start time of the process that has this pid: another value means that the pid was reused.
+fn start_ticks(pid: u32) -> Option<u64> {
+    proc_stat(Path::new(&format!("/proc/{pid}/stat"))).ok().map(|s| s.2)
+}
+
+/// No thread of the process is left: the pid is free, or only a zombie that its parent has not collected yet. The
+/// state of the main thread alone does not show this: it can be a zombie while other threads still exit. A thread that
+/// ends during the look counts as gone; a read that fails for another reason does not.
+fn all_threads_exited(pid: u32) -> bool {
+    let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(t) => t,
+        Err(e) => return ended(&e),
+    };
+    tasks.all(|t| match t.and_then(|t| proc_stat(&t.path().join("stat"))) {
+        Ok(s) => matches!(s.1, 'Z' | 'X'),
+        Err(e) => ended(&e),
+    })
+}
+
+/// Whether the process, whose exe cannot be read, was started from `exe`: the kernel keeps the command name until the end.
+fn command_is(pid: u32, exe: &str) -> bool {
+    let name = Path::new(exe).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let kept = String::from_utf8_lossy(&name.as_bytes()[..name.len().min(15)]).to_string();
+    !kept.is_empty() && proc_stat(Path::new(&format!("/proc/{pid}/stat"))).is_ok_and(|s| s.0 == kept)
 }
 
 /// The executable a pid runs, as the kernel reports it, without the " (deleted)" suffix it adds once the file was
@@ -277,12 +324,16 @@ pub fn liveness(rec: &RunRecord) -> Liveness {
     if rec.container.is_some() {
         return container_state(rec).unwrap_or_else(|e| Liveness::Other(format!("unknown: docker did not answer ({e:#})")));
     }
-    if !Path::new(&format!("/proc/{}", rec.pid)).exists() {
+    let exe = pid_exe(rec.pid);
+    // After the exe, not before: a process that exits between the two reads is Gone, not Other.
+    if all_threads_exited(rec.pid) {
         return Liveness::Gone;
     }
-    match pid_exe(rec.pid) {
+    match exe {
         Ok(e) if e == rec.exe => Liveness::Running,
         Ok(e) => Liveness::Other(e),
+        // NotFound: the process has let go of its memory map. PermissionDenied: another user's process.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && command_is(rec.pid, &rec.exe) => Liveness::Exiting,
         Err(e) => Liveness::Other(format!("(unreadable: {e})")),
     }
 }
@@ -347,7 +398,7 @@ pub fn stop_container(rec: &RunRecord, record_path: &Path, timeout: Duration) ->
             let _ = std::fs::remove_file(record_path);
             bail!("container {short}: {e}, not the recorded server from {}: nothing was stopped, the stale record is removed", rec.exe);
         }
-        Liveness::Running => {}
+        Liveness::Running | Liveness::Exiting => {}
     }
     let t0 = Instant::now();
     let ok = std::process::Command::new("docker")
@@ -430,7 +481,8 @@ pub enum Stopped {
 }
 
 /// Stops a recorded server: SIGTERM, wait up to `timeout` for it to exit, then SIGKILL when `force`. Refuses a pid
-/// that runs another executable. Removes the record once the server is gone.
+/// that runs another executable. Removes the record once the server is gone, which means that its last thread has
+/// exited and its memory is free: the next server can start at once.
 pub fn stop(rec: &RunRecord, record_path: &Path, timeout: Duration, force: bool) -> Result<Stopped> {
     if rec.container.is_some() {
         return stop_container(rec, record_path, timeout);
@@ -448,41 +500,61 @@ pub fn stop(rec: &RunRecord, record_path: &Path, timeout: Duration, force: bool)
                 rec.exe
             );
         }
-        Liveness::Running => {}
+        Liveness::Running | Liveness::Exiting => {}
     }
-    signal(rec.pid, "TERM")?;
-    let t0 = Instant::now();
-    while t0.elapsed() < timeout {
-        if liveness(rec) != Liveness::Running {
-            let _ = std::fs::remove_file(record_path);
-            return Ok(Stopped::Exited);
+    let start = start_ticks(rec.pid);
+    let exited = || all_threads_exited(rec.pid) || start_ticks(rec.pid).is_some_and(|t| Some(t) != start);
+    let wait = |limit: Duration| {
+        let t0 = Instant::now();
+        while !exited() {
+            if t0.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        true
+    };
+    // One that already exits needs no signal, only the wait.
+    if liveness(rec) == Liveness::Running {
+        signal(rec.pid, "TERM")?;
+    }
+    if wait(timeout) {
+        let _ = std::fs::remove_file(record_path);
+        return Ok(Stopped::Exited);
     }
     if !force {
+        if liveness(rec) == Liveness::Exiting {
+            bail!("pid {} ({}) is still exiting after {} s and can hold its memory until it is gone; run dgxer stop again to wait longer", rec.pid, rec.exe, timeout.as_secs());
+        }
         bail!("pid {} ({}) still runs {} s after SIGTERM; run dgxer stop --force to kill it", rec.pid, rec.exe, timeout.as_secs());
     }
     if liveness(rec) == Liveness::Running {
         signal(rec.pid, "KILL")?;
     }
-    let t1 = Instant::now();
-    while liveness(rec) == Liveness::Running && t1.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if liveness(rec) == Liveness::Running {
-        bail!("pid {} survived SIGKILL", rec.pid);
+    if !wait(Duration::from_secs(10)) {
+        bail!("pid {} has not exited 10 s after SIGKILL", rec.pid);
     }
     let _ = std::fs::remove_file(record_path);
     Ok(Stopped::Killed)
 }
 
 /// Native dgxer servers running now, from /proc: (pid, executable) for every process whose executable is a
-/// dgx-serve-cuda binary (installed as dgx-serve-cuda-<model>), recorded or not.
+/// dgx-serve-cuda binary (installed as dgx-serve-cuda-<model>), recorded or not. One that is exiting counts, because it
+/// can still hold its memory; its executable reads "dgx-serve-cuda (exiting)".
 pub fn running_servers() -> Vec<(u32, String)> {
     let mut v = Vec::new();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let Ok(exe) = pid_exe(pid) else { continue };
+        let exe = match pid_exe(pid) {
+            Ok(exe) => exe,
+            Err(e) => {
+                let ours = || command_is(pid, "dgx-serve-cuda") || command_is(pid, "dgx-serve-cuda-");
+                if e.kind() == std::io::ErrorKind::NotFound && ours() && !all_threads_exited(pid) {
+                    v.push((pid, "dgx-serve-cuda (exiting)".to_string()));
+                }
+                continue;
+            }
+        };
         let name = Path::new(&exe).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
         if name == "dgx-serve-cuda" || name.starts_with("dgx-serve-cuda-") {
             v.push((pid, exe));
@@ -606,17 +678,75 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     out.lines().nth(1)?.trim().parse().ok()
 }
 
-/// Waits until `/health` answers 200, the child exits, or `timeout` passes.
+/// The Hugging Face Hub cache, in the order `hf download` and `tools/prepare-weights.sh` use: `HF_HUB_CACHE`,
+/// `HF_HOME/hub`, `XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`. An empty variable counts as unset.
+pub fn hub_cache(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("HF_HUB_CACHE")
+        .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
+        .or_else(|| var("XDG_CACHE_HOME").map(|c| c.join("huggingface/hub")))
+        .unwrap_or_else(|| var("HOME").unwrap_or_default().join(".cache/huggingface/hub"))
+}
+
+/// doctor's disk line. `need` is the recipe's `requires.prepare_disk_gib`: the free space a whole preparation asks for.
+pub fn disk_check(free: Option<u64>, need: Option<i64>, prepared: bool, out: &Path) -> Check {
+    let Some(free) = free else {
+        return Check::new(Level::Warn, "disk", format!("cannot read the free space for {}", out.display()));
+    };
+    let gib = free as f64 / f64::from(1u32 << 30);
+    let have = format!("{gib:.0} GiB free for {}", out.display());
+    match need {
+        _ if prepared => Check::new(Level::Ok, "disk", have),
+        Some(n) if gib < n as f64 => {
+            Check::new(Level::Warn, "disk", format!("{have}; a whole preparation needs {n} GiB (less if part of it is done): free some, or set prepare.out to another disk"))
+        }
+        Some(n) => Check::new(Level::Ok, "disk", format!("{have} (a whole preparation needs {n})")),
+        None => Check::new(Level::Ok, "disk", format!("{have} (the recipe does not say what a preparation needs: requires.prepare_disk_gib)")),
+    }
+}
+
+/// Whether process `pid` holds a listening TCP socket on `port`: a LISTEN row of `/proc/<pid>/net/tcp{,6}` whose
+/// inode is one of the process's open descriptors. None when the descriptors cannot be read.
+fn listens_on(pid: u32, port: u16) -> Option<bool> {
+    let mut rows = Vec::new();
+    for f in ["tcp", "tcp6"] {
+        let t = std::fs::read_to_string(format!("/proc/{pid}/net/{f}")).unwrap_or_default();
+        for l in t.lines().skip(1) {
+            // sl local_address rem_address st tx:rx tr:tm retrnsmt uid timeout inode ...
+            let c: Vec<&str> = l.split_whitespace().collect();
+            let on_port = c.get(1).and_then(|a| a.rsplit_once(':')).and_then(|(_, p)| u16::from_str_radix(p, 16).ok()) == Some(port);
+            if on_port && c.get(3) == Some(&"0A") && c.len() > 9 {
+                rows.push(format!("socket:[{}]", c[9]));
+            }
+        }
+    }
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).any(|t| rows.iter().any(|r| t.as_os_str() == r.as_str())))
+}
+
+/// Waits until the child's own `/health` answers 200, the child exits, or `timeout` passes. The server binds its port
+/// only after the weights are loaded, so another service can take the port during the boot; its 200 does not count.
 pub fn wait_ready(child: &mut std::process::Child, host: &str, port: u16, timeout: Duration) -> Result<Duration> {
     let t0 = Instant::now();
+    let mut other = false;
     loop {
         if let Some(st) = child.try_wait()? {
             bail!("the server exited during boot ({st})");
         }
         if health(host, port, Duration::from_secs(1)) == Some(200) {
-            return Ok(t0.elapsed());
+            // Unreadable descriptors (None): the child is alive and something answers, which is all that can be known.
+            if listens_on(child.id(), port).unwrap_or(true) {
+                return Ok(t0.elapsed());
+            }
+            if !other {
+                eprintln!("dgxer: another process answers /health on {}:{port}, not the server (pid {}); still waiting", probe_host(host), child.id());
+            }
+            other = true;
         }
         if t0.elapsed() >= timeout {
+            if other {
+                bail!("another process answers /health on {}:{port}; the server (pid {}) does not listen there after {} s (it keeps running)", probe_host(host), child.id(), timeout.as_secs());
+            }
             bail!("no 200 from /health on {}:{port} within {} s (the server is still booting or stuck; it keeps running)", probe_host(host), timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -784,6 +914,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A process that takes `linger` seconds to exit after SIGTERM, like a server that gives back 100 GiB: its main
+    /// thread ends at once, which makes /proc/PID/exe unreadable, and another thread lives on. Returns once it is ready.
+    fn slow_to_exit(linger: f32) -> (std::process::Child, RunRecord) {
+        let script = format!(
+            "import ctypes, os, platform, signal, threading, time\n\
+             go = threading.Event()\n\
+             def rest():\n    go.wait(); time.sleep({linger}); os._exit(0)\n\
+             threading.Thread(target=rest).start()\n\
+             def term(*a):\n    go.set(); ctypes.CDLL(None).syscall({{'aarch64': 93, 'x86_64': 60}}[platform.machine()], 0)\n\
+             signal.signal(signal.SIGTERM, term)\n\
+             print('ready', flush=True)\n\
+             while True: time.sleep(0.02)\n"
+        );
+        let py = std::fs::canonicalize("/usr/bin/python3").unwrap();
+        let mut child = std::process::Command::new(&py).args(["-I", "-c", &script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        let rec = record_for(child.id(), py.to_str().unwrap());
+        assert_eq!(liveness(&rec), Liveness::Running);
+        (child, rec)
+    }
+
+    /// The states of a process's threads, from /proc: "Z" for a zombie, and so on. Empty when it is gone.
+    fn thread_states(pid: u32) -> String {
+        let dir = std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten();
+        dir.filter_map(|t| std::fs::read_to_string(t.path().join("stat")).ok()).filter_map(|s| s.rsplit(") ").next()?.chars().next()).collect()
+    }
+
+    #[test]
+    fn stop_waits_until_every_thread_of_the_server_has_exited() {
+        let d = tmp("slow-exit");
+        let (mut child, rec) = slow_to_exit(1.5);
+        let p = rec.write(&d).unwrap();
+        let t0 = Instant::now();
+        let r = stop(&rec, &p, Duration::from_secs(20), false).unwrap();
+        let (took, states) = (t0.elapsed(), thread_states(rec.pid));
+        assert!(states.chars().all(|c| c == 'Z'), "stop returned {r:?} after {took:?} while the server still exits: thread states {states}");
+        assert_eq!(r, Stopped::Exited);
+        assert!(took >= Duration::from_millis(1400), "{took:?}");
+        assert!(!p.exists());
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stop_that_runs_out_of_time_keeps_the_record_and_the_next_one_waits() {
+        let d = tmp("slow-exit2");
+        let (mut child, rec) = slow_to_exit(2.0);
+        let p = rec.write(&d).unwrap();
+        let e = stop(&rec, &p, Duration::from_millis(300), false).unwrap_err().to_string();
+        assert!(e.contains("still exiting"), "{e}");
+        assert!(p.exists());
+        assert_eq!(liveness(&rec), Liveness::Exiting);
+        // Its executable cannot be read, but its command name can: a pid that runs something else is not "exiting".
+        assert!(matches!(liveness(&record_for(rec.pid, "/usr/bin/not-the-server")), Liveness::Other(_)));
+        // The second stop sends no signal and waits for the rest of the exit.
+        assert_eq!(stop(&rec, &p, Duration::from_secs(20), false).unwrap(), Stopped::Exited);
+        assert!(thread_states(rec.pid).chars().all(|c| c == 'Z'));
+        assert_eq!(liveness(&rec), Liveness::Gone);
+        assert!(!p.exists());
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn stop_kills_with_force_after_the_timeout() {
         let d = tmp("force");
@@ -827,6 +1022,52 @@ mod tests {
         assert_eq!(health("127.0.0.1", port, Duration::from_millis(300)), None);
     }
 
+    /// Answers every connection on `l` with an empty 200, as `/health` does.
+    fn answer_200(l: TcpListener) {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut b = [0u8; 256];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    }
+
+    /// Not a test of its own: the child of `wait_ready_wants_the_childs_own_socket`, a server on the port it is given.
+    #[test]
+    #[ignore = "helper process of wait_ready_wants_the_childs_own_socket"]
+    fn health_helper() {
+        if let Ok(port) = std::env::var("DGXER_TEST_HEALTH_PORT") {
+            answer_200(TcpListener::bind(("127.0.0.1", port.parse().unwrap())).unwrap());
+        }
+    }
+
+    #[test]
+    fn wait_ready_wants_the_childs_own_socket() {
+        // Another service took the port while the server was loading its weights, and its /health answers 200.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || answer_200(l));
+        let mut loading = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let r = wait_ready(&mut loading, "127.0.0.1", port, Duration::from_millis(1200));
+        let _ = loading.kill();
+        let _ = loading.wait();
+        let e = r.expect_err("another process's 200 must not count as ready").to_string();
+        assert!(e.contains("another process answers"), "{e}");
+
+        // The child's own 200 does count.
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native::tests::health_helper", "--ignored"])
+            .env("DGXER_TEST_HEALTH_PORT", free.to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let r = wait_ready(&mut server, "127.0.0.1", free, Duration::from_secs(20));
+        let _ = server.kill();
+        let _ = server.wait();
+        r.expect("the child's own server is ready");
+    }
+
     #[test]
     fn doctor_reads_the_gpu_and_memory() {
         let ok = gpu_checks(Some("NVIDIA GB10, 12.1, 580.95.05, [N/A]\n"));
@@ -839,6 +1080,18 @@ mod tests {
         let gib = mem_available_gib("MemTotal: 1 kB\nMemAvailable:   104857600 kB\n").unwrap();
         assert!((gib - 100.0).abs() < 1e-9);
         assert_eq!(Check::new(Level::Warn, "memory", "low").line(), "WARN  memory: low");
+    }
+
+    /// The disk a preparation needs is the recipe's: 50 GiB is enough for one model and not for the other.
+    #[test]
+    fn doctor_judges_the_disk_by_the_recipes_need() {
+        let level = |free_gib: u64, need, prepared| disk_check(Some(free_gib << 30), need, prepared, Path::new("/w")).level;
+        assert_eq!(level(50, Some(26), false), Level::Ok);
+        assert_eq!(level(50, Some(206), false), Level::Warn);
+        assert_eq!(level(206, Some(206), false), Level::Ok);
+        assert_eq!(level(1, Some(206), true), Level::Ok);
+        assert_eq!(level(1, None, false), Level::Ok);
+        assert_eq!(disk_check(None, Some(26), false, Path::new("/w")).level, Level::Warn);
     }
 
     /// A container record is live only while its container runs the recorded image under a dgxer run label.

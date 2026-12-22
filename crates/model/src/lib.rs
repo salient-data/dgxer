@@ -49,16 +49,24 @@ pub fn parse_flag(v: &str) -> Option<bool> {
     }
 }
 
+/// The Hugging Face Hub cache, in the order `hf download` uses: `HF_HUB_CACHE`, `HF_HOME/hub`,
+/// `XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`. An empty variable counts as unset.
+/// `tools/prepare-weights.sh` and `dgxer doctor` use the same order.
+pub fn hub_cache() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("HF_HUB_CACHE")
+        .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
+        .or_else(|| var("XDG_CACHE_HOME").map(|c| c.join("huggingface/hub")))
+        .or_else(|| var("HOME").map(|h| h.join(".cache/huggingface/hub")))
+}
+
 /// The checkpoint directory: `$DGX_CHECKPOINT` if set, else the Hugging Face
 /// cache snapshot whose revision starts with [`CHECKPOINT_REVISION_PREFIX`].
 pub fn default_checkpoint_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("DGX_CHECKPOINT") {
         return Some(PathBuf::from(p));
     }
-    let hub = std::env::var_os("HF_HUB_CACHE").map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
-    })?;
-    let snapshots = hub.join(format!("models--{}/snapshots", CHECKPOINT_REPO.replace('/', "--")));
+    let snapshots = hub_cache()?.join(format!("models--{}/snapshots", CHECKPOINT_REPO.replace('/', "--")));
     std::fs::read_dir(snapshots)
         .ok()?
         .filter_map(|e| e.ok())

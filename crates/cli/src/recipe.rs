@@ -8,7 +8,7 @@
 //! - `[prepare]`: `checkpoint` (the `prepare-weights.sh --checkpoint` value), `dense` (`fp8` or `bf16`), `out` (the
 //!   prepared-weights directory);
 //! - `[serve]`: settings of the serve binary, named as in its settings table (`dgx-serve-cuda --print-config`);
-//! - `[requires]`: `gpu_arch`, `mem_available_gib`.
+//! - `[requires]`: `gpu_arch`, `mem_available_gib`, `prepare_disk_gib` (free space for a whole preparation).
 //!
 //! Merging: a recipe that names a parent in `extends` starts from the parent's resolved tables, and each of its own
 //! keys replaces the parent's. The string `"unset"` removes an inherited key. `name` and `extends` are never
@@ -45,6 +45,7 @@ const KEYS: &[(&str, &str, Allowed)] = &[
     ("prepare", "out", Allowed::Str),
     ("requires", "gpu_arch", Allowed::Str),
     ("requires", "mem_available_gib", Allowed::Int),
+    ("requires", "prepare_disk_gib", Allowed::Int),
     ("container", "image", Allowed::Str),
 ];
 

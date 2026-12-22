@@ -258,6 +258,74 @@ fn relative_paths_resolve_from_the_callers_directory() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// doctor and the preparation script look for the checkpoint in the same folder, in Hugging Face's order: HF_HUB_CACHE,
+/// then HF_HOME/hub, then XDG_CACHE_HOME/huggingface/hub, then ~/.cache/huggingface/hub. An empty variable is unset.
+#[test]
+fn doctor_and_prepare_use_one_hub_folder() {
+    let d = scratch("hub");
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/false", bin.join("nvidia-smi")).unwrap(); // no GPU query from a test
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let cases: &[(&[(&str, &str)], &str)] = &[
+        (&[("HF_HUB_CACHE", "/a/hub"), ("HF_HOME", "/b"), ("XDG_CACHE_HOME", "/c")], "/a/hub"),
+        (&[("HF_HOME", "/b"), ("XDG_CACHE_HOME", "/c")], "/b/hub"),
+        (&[("HF_HUB_CACHE", ""), ("HF_HOME", "/b")], "/b/hub"),
+        (&[("XDG_CACHE_HOME", "/c")], "/c/huggingface/hub"),
+        (&[("HF_HOME", ""), ("XDG_CACHE_HOME", "")], "/nohome/.cache/huggingface/hub"),
+        (&[], "/nohome/.cache/huggingface/hub"),
+    ];
+    for (vars, hub) in cases {
+        let want = format!("{hub}/models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e908c39c939720386f56dccabdcc4da79d1");
+        let run = |mut c: Command| {
+            for k in ["HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"] {
+                c.env_remove(k);
+            }
+            c.env("HOME", "/nohome").env("PATH", &path).envs(vars.iter().copied());
+            let (out, err) = text(&c.output().unwrap());
+            out + &err
+        };
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dgxer"));
+        c.args(["doctor", "--recipe", "qwen4"]).current_dir(&d).env("XDG_CONFIG_HOME", d.join("config")).env("XDG_STATE_HOME", d.join("state"));
+        let doctor = run(c);
+        assert!(doctor.contains(&format!("is not in the Hub cache ({want})")), "{vars:?}: doctor: {doctor}");
+        let mut c = Command::new("bash");
+        c.arg(repo().join("tools/prepare-weights.sh")).args(["--checkpoint", "qwen4", "--dry-run", "--image", "x", "--out"]).arg(d.join("w"));
+        let prepare = run(c);
+        assert!(prepare.contains(&format!("no Hub snapshot at {want} ")), "{vars:?}: prepare: {prepare}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Each built-in recipe's `requires.prepare_disk_gib` is what the preparation script asks for with nothing written yet:
+/// its outputs, plus 2% and 4 GiB.
+#[test]
+fn the_recipes_disk_need_is_the_preparations() {
+    let read = |p: &str| std::fs::read_to_string(repo().join(p)).unwrap();
+    let rows = |manifest: &str, kinds: &[&str]| -> u64 {
+        let t = read(manifest);
+        let c = t.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|c| kinds.contains(&c[0]));
+        c.filter_map(|c| c[2].parse::<u64>().ok()).sum()
+    };
+    let q4 = "tools/weights/qwen4-nvfp4-8e5a3e90.manifest";
+    let script = read("tools/prepare-weights.sh");
+    let pack = |bytes: u64| {
+        assert!(script.contains(&format!("DGXW_EST={bytes}\n")), "prepare-weights.sh no longer estimates a pack at {bytes} bytes");
+        bytes
+    };
+    let need = [
+        ("qwen38", rows("tools/weights/fp4local-b9ce18a6.manifest", &["decoded", "packed"])),
+        ("qwen4", rows(q4, &["tokenizer"]) + pack(22_582_132_736)),
+        ("qwen4-bf16", rows(q4, &["tokenizer"]) + pack(25_786_580_992)),
+    ];
+    let st = dgx_cli::store::Store::load(None).unwrap();
+    for (name, bytes) in need {
+        let want = (bytes + bytes / 50 + (4 << 30)).div_ceil(1 << 30) as i64;
+        let got = st.resolve(name).unwrap().get("requires", "prepare_disk_gib").and_then(|v| v.as_integer());
+        assert_eq!(got, Some(want), "{name}");
+    }
+}
+
 #[test]
 fn start_needs_prepared_weights() {
     let d = scratch("start");

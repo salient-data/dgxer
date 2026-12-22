@@ -6,7 +6,7 @@
 # answers 200; follow the boot with `docker logs -f $NAME`.
 #
 #   set -a; . "$W/weights.env"; set +a        # written by tools/prepare-weights.sh
-#   IMAGE=dgxer:v1.5 ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
+#   IMAGE=dgxer:v1.6 ENGINE=cuda MAXLEN=262144 BIND_HOST=0.0.0.0 EXTRA_ARGS=--pack-admission \
 #     DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
 #     API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 #

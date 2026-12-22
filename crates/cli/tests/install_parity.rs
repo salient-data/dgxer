@@ -140,6 +140,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("v1.2", "aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608"),
     ("v1.3", "8cadef71872322302236dd9384dade296c2fd7d6"),
     ("v1.4", "d8b9849974ac3b765f54d24f7421db54b3e03b9a"),
+    ("v1.5", "1c56acf3e7306bd2e6d2d492a0b13730a98c26c2"),
 ];
 
 #[test]

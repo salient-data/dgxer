@@ -3,7 +3,7 @@
 //! in `serve_parity.rs`; this file needs no binary.
 
 use dgx_cli::plan::{self, Context};
-use dgx_cli::readme::quickstart;
+use dgx_cli::readme::{quickstart, recipe_quickstart};
 use dgx_cli::store::Store;
 use std::path::PathBuf;
 
@@ -42,6 +42,20 @@ fn checkpoint_and_prepare_match_the_readme() {
     }
 }
 
+/// The Quickstart runs doctor, prepare and start for each recipe, on the revision that the recipe pins, and the
+/// README defines wait_dgxer once.
+#[test]
+fn the_recipe_quickstart_matches_the_recipes() {
+    let text = readme();
+    let st = Store::load(None).unwrap();
+    for (name, repo) in CASES {
+        let (rev, cmds) = recipe_quickstart(&text, repo).unwrap();
+        assert_eq!(st.resolve(name).unwrap().str("model", "revision"), Some(rev.as_str()), "{name}: revision");
+        assert_eq!(cmds, [format!("dgxer doctor --recipe {name}"), format!("dgxer prepare --recipe {name}"), format!("dgxer start --recipe {name} --detach")]);
+    }
+    assert_eq!(text.matches("wait_dgxer() {").count(), 1, "one copy of wait_dgxer");
+}
+
 #[test]
 fn bf16_prepare_matches_the_readme() {
     let text = readme();
@@ -64,7 +78,7 @@ fn serve_choices_match_the_readme() {
         let family = r.family().unwrap();
         let get = |k: &str| q.serve_env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("NAME"), Some(plan::container_name(family).as_str()), "{name}: container name");
-        assert_eq!(get("IMAGE"), Some(plan::default_image("v1.5").as_str()), "{name}: image (the v1.5 release image)");
+        assert_eq!(get("IMAGE"), Some(plan::default_image("v1.6").as_str()), "{name}: image (the v1.6 release image)");
         assert_eq!(get("ENGINE"), Some("cuda"));
         assert_eq!(get("MAXLEN").map(|v| v.parse::<i64>().unwrap()), r.get("serve", "max_model_len").and_then(|v| v.as_integer()));
         assert_eq!(get("BIND_HOST"), r.str("serve", "host"), "{name}: host");

@@ -33,3 +33,4 @@ api_key_file = "~/.config/dgxer/api-key"
 [requires]
 gpu_arch = "sm_121a"
 mem_available_gib = 100
+prepare_disk_gib = 26

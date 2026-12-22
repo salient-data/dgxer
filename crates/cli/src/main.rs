@@ -632,8 +632,10 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let dir = native::state_dir(&env)?;
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
-        if native::liveness(&old) == Liveness::Running {
-            bail!("recipe {} already runs (pid {}, {}:{}): dgxer stop --recipe {} first", r.name, old.pid, old.host, old.port, r.name);
+        match native::liveness(&old) {
+            Liveness::Running => bail!("recipe {} already runs (pid {}, {}:{}): dgxer stop --recipe {} first", r.name, old.pid, old.host, old.port, r.name),
+            Liveness::Exiting => bail!("recipe {}'s server (pid {}) is still exiting and can hold its memory: dgxer stop --recipe {} waits for it", r.name, old.pid, r.name),
+            _ => {}
         }
     }
     let _ = std::fs::remove_file(&rp);
@@ -749,7 +751,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     let dir = native::state_dir(&env)?;
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
-        if native::liveness(&old) == Liveness::Running {
+        if matches!(native::liveness(&old), Liveness::Running | Liveness::Exiting) {
             bail!("recipe {} already runs ({}:{}): dgxer stop --recipe {} first", r.name, old.host, old.port, r.name);
         }
     }
@@ -853,7 +855,7 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
     let pick: Vec<&(PathBuf, RunRecord)> = match recipe {
         Some(n) => recs.iter().filter(|(_, r)| r.recipe == n).collect(),
         None => {
-            let live: Vec<_> = recs.iter().filter(|(_, r)| native::liveness(r) == Liveness::Running).collect();
+            let live: Vec<_> = recs.iter().filter(|(_, r)| matches!(native::liveness(r), Liveness::Running | Liveness::Exiting)).collect();
             if all || live.len() <= 1 { if all { recs.iter().collect() } else { live } } else {
                 let names: Vec<&str> = live.iter().map(|(_, r)| r.recipe.as_str()).collect();
                 bail!("several servers run ({}): pass --recipe NAME or --all", names.join(", "));
@@ -898,6 +900,7 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
         };
         let state = match native::liveness(&r) {
             Liveness::Running => "running".to_string(),
+            Liveness::Exiting => "exiting".to_string(),
             Liveness::Gone => "exited".to_string(),
             Liveness::Other(e) if r.container.is_some() => e,
             Liveness::Other(e) => format!("exited (pid now runs {e})"),
@@ -1053,13 +1056,10 @@ fn doctor_cmd(recipe: &str, sets: &[String], repo: Option<&Path>, serve_bin: Opt
     if checkpoint == "fp4local" && native::output_of(&["python3", "-c", "import numpy"]).is_none() {
         checks.push(c(Level::Warn, "numpy", "not importable: the fp4local prepare's ple step needs NumPy".into()));
     }
-    let hub = env("HF_HUB_CACHE")
-        .or_else(|| env("HF_HOME").map(|h| format!("{h}/hub")))
-        .or_else(|| env("HOME").map(|h| format!("{h}/.cache/huggingface/hub")))
-        .unwrap_or_default();
+    let hub = native::hub_cache(&env);
     let repo_id = r.str("model", "repo").unwrap_or("");
     let rev = r.str("model", "revision").unwrap_or("");
-    let snap = PathBuf::from(&hub).join(format!("models--{}", repo_id.replace('/', "--"))).join("snapshots").join(rev);
+    let snap = hub.join(format!("models--{}", repo_id.replace('/', "--"))).join("snapshots").join(rev);
     checks.push(if snap.is_dir() {
         c(Level::Ok, "checkpoint", snap.display().to_string())
     } else {
@@ -1073,14 +1073,8 @@ fn doctor_cmd(recipe: &str, sets: &[String], repo: Option<&Path>, serve_bin: Opt
     } else {
         c(Level::Warn, "weights", format!("not prepared in {}: run dgxer prepare", out.display()))
     });
-    match native::free_bytes(&out) {
-        Some(b) => {
-            let gib = b as f64 / f64::from(1u32 << 30);
-            let need = if prepared { 0.0 } else { 40.0 };
-            checks.push(if gib >= need { c(Level::Ok, "disk", format!("{gib:.0} GiB free for {}", out.display())) } else { c(Level::Warn, "disk", format!("{gib:.0} GiB free for {}; a preparation writes about 25-40 GiB", out.display())) });
-        }
-        None => checks.push(c(Level::Warn, "disk", format!("cannot read the free space for {}", out.display()))),
-    }
+    let need = r.get("requires", "prepare_disk_gib").and_then(|v| v.as_integer());
+    checks.push(native::disk_check(native::free_bytes(&out), need, prepared, &out));
     match (r.str("serve", "api_key_file").filter(|k| !k.is_empty()), missing_api_key_file(&r)?) {
         (_, Some(p)) => checks.push(c(Level::Fail, "api key", api_key_help(&p).replace('\n', " "))),
         (Some(k), None) => checks.push(c(Level::Ok, "api key", plan::expand_path(k, &env)?)),
@@ -1181,6 +1175,8 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
     for (p, r) in RunRecord::all(&dir).into_iter().filter_map(|(p, r)| r.ok().map(|r| (p, r))) {
         match native::liveness(&r) {
             Liveness::Running => live.push((p, r)),
+            // Not one to start again: somebody stopped it, or it failed.
+            Liveness::Exiting if !a.dry_run => bail!("the {} server (pid {}) is still exiting: dgxer stop --recipe {} waits for it; then update", r.recipe, r.pid, r.recipe),
             Liveness::Other(e) if r.container.is_some() => bail!("cannot tell whether the {} container runs ({e}): fix docker, or dgxer stop --recipe {}, then update", r.recipe, r.recipe),
             _ => {}
         }

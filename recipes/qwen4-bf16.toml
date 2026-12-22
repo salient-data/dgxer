@@ -14,3 +14,6 @@ out = "/data/dgxer-weights-qwen4-bf16"
 
 [serve]
 qwen4_dense_precision = "bf16"
+
+[requires]
+prepare_disk_gib = 29

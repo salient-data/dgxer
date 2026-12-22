@@ -79,13 +79,34 @@ fn bash_blocks(text: &str) -> Vec<Vec<String>> {
     blocks
 }
 
-/// The quickstart block whose `hf download` names `repo`.
+/// The commands of the block that downloads `repo` and runs `dgxer`: `(revision, dgxer commands)`.
+pub fn recipe_quickstart(readme: &str, repo: &str) -> Result<(String, Vec<String>)> {
+    for block in bash_blocks(readme) {
+        let Some(dl) = block.iter().find(|l| l.starts_with("hf download ") && words(l).get(2).map(String::as_str) == Some(repo))
+        else {
+            continue;
+        };
+        let cmds: Vec<String> = block.iter().filter(|l| l.starts_with("dgxer ")).cloned().collect();
+        if cmds.is_empty() {
+            continue;
+        }
+        let w = words(dl);
+        let rev = w.iter().position(|x| x == "--revision").and_then(|i| w.get(i + 1)).cloned();
+        return Ok((rev.ok_or_else(|| anyhow!("README: hf download {repo} has no --revision"))?, cmds));
+    }
+    bail!("README: no bash block downloads {repo} and runs dgxer")
+}
+
+/// The manual steps' block that downloads `repo` and runs the scripts.
 pub fn quickstart(readme: &str, repo: &str) -> Result<Quickstart> {
     for block in bash_blocks(readme) {
         let Some(dl) = block.iter().find(|l| l.starts_with("hf download ") && words(l).get(2).map(String::as_str) == Some(repo))
         else {
             continue;
         };
+        if block.iter().any(|l| l.starts_with("dgxer ")) {
+            continue; // the recipe Quickstart: see recipe_quickstart
+        }
         let w = words(dl);
         let revision = w
             .iter()

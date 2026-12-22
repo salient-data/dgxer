@@ -311,6 +311,50 @@ fn a_server_that_does_not_stop_stops_the_update_and_the_others_start_again() {
     assert!(calls.contains("bin-dgxer start --recipe qwen4 --detach\n"), "{calls}");
 }
 
+/// A server that v1.5 started and recorded, and that takes 1.5 s to exit: its main thread ends at SIGTERM, which makes
+/// /proc/PID/exe unreadable, and its last thread logs "server-gone" as it ends.
+#[test]
+fn restart_waits_until_a_v1_5_server_that_is_slow_to_exit_has_gone() {
+    let f = Fake::new("slowexit");
+    let script = format!(
+        "import ctypes, os, platform, signal, threading, time\n\
+         go = threading.Event()\n\
+         def rest():\n    go.wait(); time.sleep(1.5); open('{}', 'a').write('server-gone\\n'); os._exit(0)\n\
+         threading.Thread(target=rest).start()\n\
+         def term(*a):\n    go.set(); ctypes.CDLL(None).syscall({{'aarch64': 93, 'x86_64': 60}}[platform.machine()], 0)\n\
+         signal.signal(signal.SIGTERM, term)\n\
+         print('ready', flush=True)\n\
+         while True: time.sleep(0.02)\n",
+        f.d.join("calls.log").display()
+    );
+    let py = std::fs::canonicalize("/usr/bin/python3").unwrap();
+    let mut s = Command::new(&py).args(["-I", "-c", &script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(s.stdout.take().unwrap()), &mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    // The fields and the layout that v1.5's `dgxer start --detach` writes.
+    let rec = format!(
+        "{{\n  \"recipe\": \"a\",\n  \"pid\": {},\n  \"exe\": \"{}\",\n  \"host\": \"127.0.0.1\",\n  \"port\": 1,\n  \"log\": \"/l\",\n  \"config\": \"/c.toml\",\n  \"started\": 1766374286,\n  \"args\": [\n    \"start\",\n    \"--recipe\",\n    \"qwen4\"\n  ],\n  \"cwd\": \"{}\"\n}}\n",
+        s.id(),
+        py.display(),
+        f.d.display()
+    );
+    let path = f.d.join("state/dgxer/run/a.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, rec).unwrap();
+    let (out, _) = text(&f.dgxer(&["status", "--json"]));
+    assert!(out.contains("\"state\": \"running\""), "{out}");
+    let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);
+    let (out, err) = text(&o);
+    let _ = s.wait();
+    assert!(o.status.success(), "{out}\n{err}");
+    assert!(!path.exists());
+    let calls = f.calls();
+    let at = |what: &str| calls.find(what).unwrap_or_else(|| panic!("no {what} in {calls}"));
+    assert!(at("server-gone") < at("published-installer"), "the installer ran while the server still exited: {calls}");
+    assert!(at("published-installer") < at("bin-dgxer start --recipe qwen4 --detach\n"), "{calls}");
+}
+
 #[test]
 fn container_servers_refuse_restart_and_an_unanswered_one_refuses_update() {
     let f = Fake::new("ctr");

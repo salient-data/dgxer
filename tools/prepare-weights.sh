@@ -57,7 +57,8 @@
 #   --checkpoint NAME  fp4local (the default), qwen4, or nvfp4 (not supported pending licence review); any other value is refused
 #   --dense fp8|bf16   qwen4 only: the dense weights' precision in the pack (default fp8; bf16 is experimental)
 #   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
-#                      ${HF_HUB_CACHE:-~/.cache/huggingface/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
+#                      which is $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub:
+#                      .../models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
 #                      .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...
 #                      or .../models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e90...)
 #   --image IMAGE      the release image, dgxer:<release> (default $PREP_IMAGE; required one way or the other, unless
@@ -210,7 +211,9 @@ esac
 (( NATIVE )) || [[ -z "$WEIGHTS_BIN" ]] || { echo "prepare-weights: --weights-bin is for --native only" >&2; exit 64; }
 [[ -z "$REDO" || " ${STEPS[*]} " == *" $REDO "* ]] || { echo "prepare-weights: --redo takes one of: ${STEPS[*]}" >&2; exit 64; }
 [[ -f "$MANIFEST" ]] || { echo "prepare-weights: no manifest at $MANIFEST" >&2; exit 3; }
-HUB="${HUB:-${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}/models--${REPO//\//--}/snapshots/$REV}"
+# The Hub cache in Hugging Face's order (`hf download` writes there): HF_HUB_CACHE, HF_HOME/hub, XDG_CACHE_HOME, ~/.cache.
+HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}"
+HUB="${HUB:-$HUB_CACHE/models--${REPO//\//--}/snapshots/$REV}"
 [[ -d "$HUB" ]] || { echo "prepare-weights: no Hub snapshot at $HUB (hf download $REPO --revision $REV)" >&2; exit 3; }
 HUB="$(cd "$HUB" && pwd)"
 [[ "$(basename "$HUB")" == "$REV" ]] || { echo "prepare-weights: $HUB is not a snapshot of revision $REV" >&2; exit 3; }

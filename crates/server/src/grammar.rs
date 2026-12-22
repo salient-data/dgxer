@@ -393,8 +393,10 @@ pub mod limits {
 
     use super::GrammarSpec;
 
-    /// The grammar compile thread's stack.
-    pub const COMPILE_STACK: usize = 64 << 20;
+    /// The grammar compile thread's stack. A debug build's frames are larger: about 15.1 KB for each rule of a chain,
+    /// against 3.1 to 3.4 KB in release (measured with `measure_unchecked`, kind `chain1`). 64 MiB then holds 4,412
+    /// rules, fewer than [`LARK_MAX_CHAIN`] allows, so a debug build takes 256 MiB. The system commits only what is used.
+    pub const COMPILE_STACK: usize = if cfg!(debug_assertions) { 256 << 20 } else { 64 << 20 };
     // Sized 12-17 on llguidance 1.9.1 (tests/grammar_limits.rs `measure`, CPU, the Qwen4 tokenizer): on a 64 MiB
     // stack a 20,000-rule chain compiled in 936 ms and 25,000 aborted; 5,000 compiled in 137 ms. 20,000 flat rules
     // compiled in 407 ms (80,000 hit llguidance's u16 symbol assert after 4.1 s); 1 MiB of Lark in 21 ms; a 256 KiB
@@ -418,7 +420,7 @@ pub mod limits {
     /// levels) and aborted at 16,000. The limit is a quarter of the lowest count that compiled (16,000). The other hop
     /// forms compiled at four times the limit's hops on 64 MiB (items 8,000, an object property 5,400, allOf 5,400,
     /// anyOf 5,400) and at the limit on 16 MiB (`measure_unchecked` with DGX174_RAW_STACK_MIB, release profile).
-    /// The debug profile's frames are larger: debug builds abort well under these counts, as under LARK_MAX_CHAIN.
+    /// In a debug build on 64 MiB, bare, items and allOf hops abort at the limit; all five forms compile there on 256 MiB.
     pub const JSON_MAX_REF_DEPTH: usize = 4_000;
     /// A regex's size, and a choice list's (all strings together).
     pub const TEXT_MAX_BYTES: usize = 64 << 10;

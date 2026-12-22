@@ -201,6 +201,25 @@ async fn an_over_limit_grammar_is_a_400_that_says_how_to_fix_it() {
 }
 
 #[tokio::test]
+async fn a_grammar_that_fails_while_generating_is_an_error_not_a_short_reply() {
+    // It compiles, then has more than llguidance's 2,000 items in a parser row once a token is read: the engine must
+    // end the request with an error (HTTP 500, or the stream's error event), never with a cut reply that looks done.
+    let Some(f) = fixture_script("ok") else { return };
+    let n = 2_500;
+    let alts: Vec<String> = (0..n).map(|i| format!("q{i}")).collect();
+    let defs: Vec<String> = (0..n).map(|i| format!("q{i}: \"v{i}\"")).collect();
+    let lark = format!("start: {}\n{}\n", alts.join(" | "), defs.join("\n"));
+    let mut body = json!({"messages": user("x"), "max_tokens": 8, "structured_outputs": {"grammar": lark}});
+    let (s, r) = post(&f.app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("grammar")), "{r}");
+    body["stream"] = json!(true);
+    let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
+    let raw = r["raw"].as_str().map(str::to_string).unwrap_or_else(|| r.to_string());
+    assert!(raw.contains("\"error\"") && raw.contains("grammar") && !raw.contains("\"finish_reason\":\"stop\""), "{raw}");
+}
+
+#[tokio::test]
 async fn a_grammar_at_the_chain_limit_is_served() {
     // The deepest chain the limit allows (start plus LARK_MAX_CHAIN - 1 rules) compiles on the compile thread
     // and its masks run on the engine's side; before the limit a 1,000-rule chain aborted the process.

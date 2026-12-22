@@ -241,6 +241,13 @@ impl Engine for MockEngine {
                 }
                 pos += 1;
                 n += 1;
+                // As the GPU worker: a token the grammar cannot take ends the request with an error and is not sent.
+                let stop_tok = !params.ignore_eos && params.stop_token_ids.contains(&want);
+                if let Some(e) = grammar.as_mut().filter(|_| !stop_tok && want != im_end).and_then(|g| g.consume(want).err()) {
+                    let _ = tx.send(EngineEvent::Error(format!("grammar: {e:#}")));
+                    reason = FinishReason::Cancelled;
+                    break;
+                }
                 let logprobs = params.logprobs.map(|k| TokenLogprobs {
                     logprob: -0.0,
                     top: (0..k.max(1)).map(|i| (if i == 0 { want } else { (want + i) % 248_000 }, -(i as f32))).collect(),
@@ -249,17 +256,11 @@ impl Engine for MockEngine {
                     reason = FinishReason::Cancelled;
                     break;
                 }
-                if let Some(g) = grammar.as_mut() {
-                    if want != im_end && g.consume(want).is_err() {
-                        reason = FinishReason::GrammarDone;
-                        break;
-                    }
-                    if g.is_stopped() {
-                        reason = FinishReason::GrammarDone;
-                        break;
-                    }
+                if grammar.as_ref().is_some_and(|g| g.is_stopped()) {
+                    reason = FinishReason::GrammarDone;
+                    break;
                 }
-                if !params.ignore_eos && params.stop_token_ids.contains(&want) {
+                if stop_tok {
                     reason = FinishReason::Stop;
                     break;
                 }
