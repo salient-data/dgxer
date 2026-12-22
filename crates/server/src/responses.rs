@@ -753,7 +753,8 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             return;
         }
         if let Some(e) = &out.error {
-            let failed = response_obj(&base, "failed", w.output.clone(), Value::Null, Value::Null, json!({"code": "server_error", "message": e}));
+            let code = if out.bad_grammar { "invalid_prompt" } else { "server_error" };
+            let failed = response_obj(&base, "failed", w.output.clone(), Value::Null, Value::Null, json!({"code": code, "message": e}));
             w.send("response.failed", json!({"response": failed}));
             return;
         }

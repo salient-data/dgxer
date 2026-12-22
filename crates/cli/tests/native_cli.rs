@@ -421,10 +421,21 @@ fn status_and_stop_act_on_a_run_record() {
         "recipe": "u", "pid": other.id(), "exe": "/opt/not/dgx-serve-cuda", "host": "127.0.0.1", "port": 1,
         "log": null, "config": "/c.toml", "started": 0
     });
+    // The recorded server does not run, which is what stop is for: exit 0, also with --all (a script's cleanup).
+    for args in [&["stop", "--recipe", "u"][..], &["stop", "--all"]] {
+        std::fs::write(dir.join("u.json"), rec.to_string()).unwrap();
+        let o = dgxer(&d, args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o).1);
+        assert!(text(&o).0.contains("nothing was signalled"), "{args:?}: {}", text(&o).0);
+        assert!(!dir.join("u.json").exists());
+    }
+    // Without a name: no server runs, so the stale record goes. A file that is no record stays, and stop names it.
     std::fs::write(dir.join("u.json"), rec.to_string()).unwrap();
-    let o = dgxer(&d, &["stop", "--recipe", "u"]);
-    assert!(!o.status.success());
-    assert!(text(&o).1.contains("nothing was signalled"));
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    let o = dgxer(&d, &["stop"]);
+    let (out, err) = text(&o);
+    assert!(out.contains("u had exited; removed its record") && !dir.join("u.json").exists(), "{out}{err}");
+    assert!(err.contains("broken.json is not a readable run record") && dir.join("broken.json").exists(), "{out}{err}");
     assert!(other.try_wait().unwrap().is_none());
     let _ = other.kill();
     let _ = other.wait();

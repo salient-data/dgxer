@@ -57,7 +57,8 @@
 #   --checkpoint NAME  fp4local (the default), qwen4, or nvfp4 (not supported pending licence review); any other value is refused
 #   --dense fp8|bf16   qwen4 only: the dense weights' precision in the pack (default fp8; bf16 is experimental)
 #   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
-#                      which is $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub:
+#                      which is $HF_HUB_CACHE, else $HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub, else
+#                      ~/.cache/huggingface/hub:
 #                      .../models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/b9ce18a6...,
 #                      .../models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/fc694b54...
 #                      or .../models--nvidia--Qwen4-35B-NVFP4/snapshots/8e5a3e90...)
@@ -237,8 +238,9 @@ C_CKPT="$C_DEC"; [[ "$CHECKPOINT" != fp4local ]] && C_CKPT="$P_HUB"
 # One step at a time (the lock below), so one container name: `docker rm -f dgxer-prep` stops a step.
 RUN=(docker run --rm --name dgxer-prep --user "$(id -u):$(id -g)" -e HOME=/tmp "${HUB_MOUNT[@]}" -v "$OUT:/out")
 # step_py SCRIPT ARGS: a prep script, in the prep image or (--native) with the host's python3. No GPU either way.
+# -B: no __pycache__ in the installed tools directory. Not -I: the host's NumPy may be in the user's site-packages.
 step_py() {
-  if (( NATIVE )); then run env CUDA_VISIBLE_DEVICES= python3 "$P_TOOLS/$1" "${@:2}"
+  if (( NATIVE )); then run env CUDA_VISIBLE_DEVICES= python3 -B "$P_TOOLS/$1" "${@:2}"
   else run "${RUN[@]}" --entrypoint python3 "$IMAGE" "$P_TOOLS/$1" "${@:2}"; fi
 }
 

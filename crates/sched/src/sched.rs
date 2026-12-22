@@ -34,11 +34,13 @@ pub fn round_tokens() -> usize {
     *V.get_or_init(|| crate::env_usize("DGX_ROUND_TOKENS", ROUND_TOKENS))
 }
 
-/// Most new tokens [`Scheduler::admit_reserving`] reserves pages for: a request
-/// without max_tokens defaults to the rest of the context, and reserving that worst case would let only
-/// 2-3 such requests run in a 770K-token pool. Past this a lane grows from free and evictable pages; if
-/// the pool is empty then, the worker fails it with an error, never a short output. The default of
-/// [`reserve_max_new`].
+/// Most new tokens [`Scheduler::admit_reserving`] reserves pages for at a time: a request without max_tokens
+/// defaults to the rest of the context, and reserving that worst case would let only 2-3 such requests run in a
+/// 770K-token pool. When a lane has used its promise and still has tokens to go, [`grow`](Scheduler::grow) renews it
+/// with the next chunk of up to this many tokens, if the pool can cover it on top of every other promise (before
+/// v1.7, a lane past its promise grew from pages nobody counted, and a new admission could take them; a test lane
+/// failed at 17190 tokens that way). Only when a renewal does not fit and the pool runs dry does the worker fail the
+/// lane, with an error, never a short output. The default of [`reserve_max_new`].
 pub const RESERVE_MAX_NEW: usize = 16384;
 
 /// The reservation cap: `DGX_RESERVE_MAX_NEW`, else [`RESERVE_MAX_NEW`] (read once).
@@ -141,9 +143,12 @@ pub struct Scheduler {
     pub page_rows: Vec<Vec<u32>>,
     /// Per lane: pages promised to the lane's future growth by [`Scheduler::admit_reserving`], not yet
     /// allocated. Admission and growth count every other lane's promise as taken, so a lane admitted with
-    /// its worst case always grows (TQ64-K1B, 32K c64 at 64 lanes: decode ran the pool dry and lanes ended
+    /// its worst case always grows (seen with 32K prompts at 64 lanes: decode ran the pool dry and lanes ended
     /// short with finish_reason length).
     reserve: Vec<u32>,
+    /// Per lane: the length the request may reach (prompt + max_tokens) when admitted with
+    /// [`admit_reserving`](Scheduler::admit_reserving), else 0. Up to it, a used-up promise is renewed.
+    limit: Vec<usize>,
     /// Turn-keeping eviction policy, on with DGX_PROMPT_SNAP=1 (the worker sets it): admissions
     /// evict block snapshots, and cached completions (turns and prompt ends) only while
     /// more of them remain than there are lanes; a completion slot evicts a block snapshot
@@ -175,6 +180,7 @@ impl Scheduler {
             decode_floor: vec![usize::MAX; lanes],
             page_rows: vec![Vec::new(); lanes],
             reserve: vec![0; lanes],
+            limit: vec![0; lanes],
             keep_turns: false,
             retention: Retention::Lru,
         }
@@ -298,6 +304,7 @@ impl Scheduler {
         self.decode_floor[lane] = decode_floor;
         self.page_rows[lane] = pages.clone();
         self.reserve[lane] = future as u32;
+        self.limit[lane] = max_new.map_or(0, |m| prompt.len().saturating_add(m));
         Ok(Admission { lane, state_slot, ple_slot, pages, restored: hit.tokens, restore_from: hit.snapshot, snapshots, cow })
     }
 
@@ -389,14 +396,17 @@ impl Scheduler {
     /// Before a round: lane `lane` is at `len` tokens; returns the pages to
     /// append to its row (the engine writes them into the page table), or
     /// None if the pool is exhausted (the lane must be stopped). A lane admitted with
-    /// [`admit_reserving`](Self::admit_reserving) draws on its promise and never gets None.
+    /// [`admit_reserving`](Self::admit_reserving) draws on its promise and never gets None within it; once it has
+    /// used the promise up, [`renew`](Self::renew) promises the next chunk when the pool can cover it. A lane gets
+    /// None only when it is past its promise, the renewal did not fit, and the pool is dry (several
+    /// long lanes outgrowing the pool together).
     ///
     /// The margin (a round and a page ahead of `len`) stops at the lane's row end: near
     /// max_ctx the worker ends the lane with finish_reason length before any round writes
     /// past max_ctx (worker.rs: `len + ahead >= max_ctx`, with ahead <= ROUND_TOKENS), and
     /// the row (max_ctx.div_ceil(BLOCK) + 1 pages) already holds every position below
     /// max_ctx. Without the clamp a lane within ROUND_TOKENS of max_ctx got None and failed
-    /// with 'KV pages exhausted' (LX2, 2026-11-27: lane 0 at 40931 of max_ctx 40960) although
+    /// with 'KV pages exhausted' (seen on lane 0 at 40931 of max_ctx 40960) although
     /// the pool had room. None still means the pool is exhausted, or `len` itself (plus a
     /// page) does not fit the row.
     pub fn grow(&mut self, lane: usize, len: usize) -> Option<Vec<u32>> {
@@ -407,6 +417,7 @@ impl Scheduler {
         let need = ((len + round_tokens()).div_ceil(BLOCK) + 1).min(row);
         let have = self.page_rows[lane].len();
         if need <= have {
+            self.renew(lane, len);
             return Some(Vec::new());
         }
         let n = need - have;
@@ -418,7 +429,60 @@ impl Scheduler {
         if let Some(crate::lane::LaneState::Running { res, .. }) = self.lanes.lanes.get_mut(lane) {
             res.pages.extend(&new);
         }
+        self.renew(lane, len);
         Some(new)
+    }
+
+    /// A lane that has used its promise up and has tokens to go (below its limit, prompt + max_tokens) is
+    /// promised its next chunk: the pages to reach `len` + min(tokens to go, [`reserve_max_new`]) tokens plus a round,
+    /// within its row, if the free pages and the pages only the prefix cache holds ([`RefPool::evictable_count`]) cover
+    /// them on top of every other promise. Growth can evict those, so the promise can always be kept; and on a server
+    /// that has worked for a while nearly every page is cached, so free pages alone would almost never cover it. The
+    /// renewal itself never evicts: it can be tried at every growth of a long lane, and evicting on the way to a
+    /// failure would empty the prefix cache round after round. Admissions count the renewed promise as taken, so a new
+    /// request cannot take the pages this lane will grow into; it waits for them instead. A renewal that does not fit leaves the lane growing
+    /// from free and evictable pages as before the renewal, and is tried again at its next growth. A lane within its
+    /// first promise never gets here with tokens to go, so its pages are as before.
+    fn renew(&mut self, lane: usize, len: usize) {
+        if self.reserve[lane] != 0 || self.limit[lane] <= len {
+            return;
+        }
+        let row = self.cfg.pages_per_lane as usize;
+        let to = len + (self.limit[lane] - len).min(reserve_max_new());
+        let want = ((to + round_tokens()).div_ceil(BLOCK) + 1).min(row).saturating_sub(self.page_rows[lane].len());
+        let reachable = (self.pages.free_count() + self.pages.evictable_count()) as usize;
+        if want > 0 && reachable >= want + self.promised_except(None) {
+            self.reserve[lane] = want as u32;
+        }
+    }
+
+    /// Whether a request of `prompt_len` tokens with `max_new` new tokens would be admitted cold into the pages
+    /// that are free now, above every promise, without evicting anything: the backfill test for a request queued
+    /// behind one that waits for pages. It does not count evictable pages: the refused request at the front
+    /// has already evicted all of them ([`room_for`](Self::room_for) evicts until it has room or the cache is empty),
+    /// and a request that goes ahead must not cost other conversations their cached turns. A prefix hit never needs
+    /// more free pages than this counts: the pages it shares are not free ones.
+    pub fn fits_free(&self, prompt_len: usize, max_new: usize) -> bool {
+        let row = self.cfg.pages_per_lane as usize;
+        let need_total = (prompt_len + round_tokens()).div_ceil(BLOCK) + 1;
+        if need_total > row {
+            return false;
+        }
+        let future = ((prompt_len + max_new.min(reserve_max_new()) + round_tokens()).div_ceil(BLOCK) + 1).min(row).saturating_sub(need_total);
+        self.pages.free_count() as usize >= need_total + future + self.promised_except(None)
+    }
+
+    /// Pages free now and pages promised to running lanes (for the worker's deferral line and status).
+    pub fn pages_free_promised(&self) -> (usize, usize) {
+        (self.pages.free_count() as usize, self.promised_except(None))
+    }
+
+    /// The pages admitting `prompt_len` tokens with `max_new` new tokens needs (prompt and a round, plus its first
+    /// promise), as admission counts them cold.
+    pub fn admit_need(&self, prompt_len: usize, max_new: usize) -> usize {
+        let row = self.cfg.pages_per_lane as usize;
+        let need_total = (prompt_len + round_tokens()).div_ceil(BLOCK) + 1;
+        need_total + ((prompt_len + max_new.min(reserve_max_new()) + round_tokens()).div_ceil(BLOCK) + 1).min(row).saturating_sub(need_total)
     }
 
     /// The request in `lane` finished normally: caches its prompt (pages and
@@ -469,6 +533,7 @@ impl Scheduler {
     fn stop(&mut self, mb: &mut Mailbox, lane: usize) {
         // A stopped lane grows no more: its promise returns now.
         self.reserve[lane] = 0;
+        self.limit[lane] = 0;
         if let Some(res) = self.lanes.stop(mb, lane) {
             self.page_rows[lane].clear();
             release(res, &mut self.pages, &mut self.state_slots, &mut self.ple_slots);
@@ -990,7 +1055,7 @@ mod tests {
         assert_eq!(s.admit(11, &prompt(78, 16000)), Err(AdmitError::NoPages));
     }
 
-    // Fix d (TQ64-K1B): admission reserves each request's worst case. 600 pages; a 5,000-token
+    // Admission reserves each request's worst case. 600 pages; a 5,000-token
     // prompt takes (5000 + 32) / 64 + 1 = 80 pages now and 127 at 3,000 new tokens (47 promised).
     fn worst_case_four(s: &mut Scheduler) -> Vec<usize> {
         (0..4).map(|i| s.admit_reserving(i, &prompt(100 + i as u32, 5000), 3000).unwrap().lane).collect()
@@ -1077,8 +1142,335 @@ mod tests {
     }
 
     #[test]
+    fn a_lane_past_its_promise_is_promised_its_next_chunk_so_a_long_admission_waits() {
+        // A lane with max_tokens 40,000 grows past its first promise (16,384 tokens) while a
+        // long prompt arrives that needs nearly every free page. Before the renewal the long was admitted and the
+        // lane failed with 'KV pages exhausted' a few pages later; now the lane's next chunk counts as taken.
+        let mut s = Scheduler::with_lanes(Config { pages: 1000, pages_per_lane: 800, snapshots: 24 }, 8);
+        let mut mb = Box::<Mailbox>::default();
+        let a = s.admit_reserving(1, &prompt(1, 1000), 40_000).unwrap();
+        s.start(&mut mb, a.lane, LaneParams::default());
+        let mut len = 1000;
+        while len <= 1000 + RESERVE_MAX_NEW + 64 {
+            assert!(s.grow(a.lane, len).is_some(), "ran dry at {len}");
+            len += 32;
+        }
+        let renewed = s.reserve[a.lane] as usize;
+        assert!(renewed > 0, "the used-up promise was renewed");
+        let (free, promised) = s.pages_free_promised();
+        assert_eq!(promised, renewed);
+        // A prompt needing all but 2 of the free pages (max_tokens 1): it fits the free pages, not the free pages
+        // above the lane's promise. It waits (NoPages) instead of starting.
+        let long = (free - 2 - 1) * BLOCK - ROUND_TOKENS - BLOCK;
+        assert!(s.admit_need(long, 1) <= free);
+        assert!(!s.fits_free(long, 1));
+        assert_eq!(s.admit_reserving(2, &prompt(2, long), 1), Err(AdmitError::NoPages));
+        // The lane grows through its renewed chunk without running dry.
+        let end = len + RESERVE_MAX_NEW - 64;
+        while len < end {
+            assert!(s.grow(a.lane, len).is_some(), "ran dry inside the renewed promise at {len}");
+            len += 32;
+        }
+        // Once the lane is done, the long is admitted (the lane's cached pages evict).
+        s.finish(&mut mb, a.lane);
+        s.on_applied(mb.posted);
+        assert!(s.admit_reserving(2, &prompt(2, long), 1).is_ok());
+    }
+
+    #[test]
+    fn a_lane_within_its_promise_never_renews() {
+        // Every standard cell's max_tokens is within RESERVE_MAX_NEW: the renewal never adds a page, so admission
+        // and growth are as before: the renewal costs normal loads nothing.
+        for &max_new in &[1usize, 16, 1000, 3000, RESERVE_MAX_NEW - 1, RESERVE_MAX_NEW] {
+            let mut s = Scheduler::with_lanes(Config { pages: 4000, pages_per_lane: 800, snapshots: 24 }, 8);
+            let mut mb = Box::<Mailbox>::default();
+            let lanes: Vec<usize> = (0..4).map(|i| s.admit_reserving(i, &prompt(100 + i as u32, 5000 + 7 * i as usize), max_new).unwrap().lane).collect();
+            let first: Vec<u32> = lanes.iter().map(|&l| s.reserve[l]).collect();
+            for &l in &lanes {
+                s.start(&mut mb, l, LaneParams::default());
+            }
+            for len in (5000..=5000 + max_new + 7 * 3).step_by(8) {
+                for (i, &l) in lanes.iter().enumerate() {
+                    let before = s.reserve[l];
+                    let lane_len = len.min(5000 + 7 * i + max_new);
+                    assert!(s.grow(l, lane_len).is_some());
+                    assert!(s.reserve[l] <= before, "max_new {max_new}: lane {l} promise grew at {lane_len}");
+                }
+            }
+            for (i, &l) in lanes.iter().enumerate() {
+                let p = 5000 + 7 * i;
+                assert_eq!(s.page_rows[l].len(), (p + max_new + ROUND_TOKENS).div_ceil(BLOCK) + 1, "max_new {max_new}");
+                assert!(s.reserve[l] <= first[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_renewal_that_does_not_fit_leaves_the_loud_error_for_a_dry_pool() {
+        // A lane past its promise whose next chunk does not fit grows from free pages and, when the pool is dry,
+        // gets None (the worker's 'KV pages exhausted' error), as before the renewal.
+        let mut s = Scheduler::with_lanes(Config { pages: 400, pages_per_lane: 600, snapshots: 24 }, 8);
+        let mut mb = Box::<Mailbox>::default();
+        let a = s.admit_reserving(1, &prompt(1, 1000), 262_000).unwrap();
+        s.start(&mut mb, a.lane, LaneParams::default());
+        let mut len = 1000;
+        let mut dry = None;
+        while len < 600 * BLOCK {
+            if s.grow(a.lane, len).is_none() {
+                dry = Some(len);
+                break;
+            }
+            len += 32;
+        }
+        assert!(dry.is_some());
+        assert_eq!(s.pages.free_count(), 0);
+        assert_eq!(s.reserve[a.lane], 0);
+    }
+
+    #[test]
+    fn a_renewal_evicts_nothing() {
+        // A lane past its promise tries the renewal at every growth, so the renewal must leave the prefix cache as it
+        // is. The lane holds about 276 pages when its first promise is used up, and its next chunk is about 257. With
+        // 800 pages, 312 of them cached, the chunk fits when the cached pages count: it is promised. With 520, 218 of
+        // them cached, it does not fit even then: the lane has no promise and grows from free and evictable pages.
+        for (pool, fits) in [(800u32, true), (520, false)] {
+            let mut s = Scheduler::with_lanes(Config { pages: pool, pages_per_lane: 1200, snapshots: 24 }, 8);
+            let mut mb = Box::<Mailbox>::default();
+            let cached = warm_cache(&mut s, &mut mb, if fits { 20_000 } else { 14_000 });
+            let a = s.admit_reserving(1, &prompt(1, 1000), 60_000).unwrap();
+            s.start(&mut mb, a.lane, LaneParams::default());
+            let mut len = 1000;
+            while len <= 1000 + RESERVE_MAX_NEW + 64 {
+                assert!(s.grow(a.lane, len).is_some(), "ran dry at {len}");
+                assert_eq!(s.cache.len(), cached, "a growth at {len} evicted");
+                len += 32;
+            }
+            let (free, promised) = s.pages_free_promised();
+            assert!(free < 257, "free {free}: the chunk of about 257 pages does not fit in the free pages alone");
+            assert_eq!(free + cached >= 257, fits, "free {free}, cached {cached}");
+            assert_eq!(promised > 0, fits, "pool {pool}: promised {promised}, free {free}, cached {cached}");
+        }
+    }
+
+    /// Runs and finishes one request of `n` prompt tokens, so its blocks are cached and nobody else holds them.
+    fn warm_cache(s: &mut Scheduler, mb: &mut Mailbox, n: usize) -> usize {
+        let c = s.admit_reserving(9, &prompt(9, n), 1).unwrap();
+        s.start(mb, c.lane, LaneParams::default());
+        s.finish(mb, c.lane);
+        s.on_applied(mb.posted);
+        assert_eq!(s.cache.len(), n / BLOCK);
+        s.cache.len()
+    }
+
+    #[test]
+    fn with_a_warm_cache_a_long_admission_waits_for_a_lane_past_its_promise() {
+        // The state of a server that has worked for a while: the pool's pages are cached, few are free. A lane with
+        // max_tokens 40,000 passes its first promise; then a prompt arrives that fits the pool only without the lane's
+        // next chunk. It waits, and the lane grows to its limit. Before the renewal counted cached pages the prompt was
+        // admitted and the lane failed with 'KV pages exhausted'.
+        let mut s = Scheduler::with_lanes(Config { pages: 800, pages_per_lane: 1200, snapshots: 24 }, 8);
+        let mut mb = Box::<Mailbox>::default();
+        warm_cache(&mut s, &mut mb, 20_000);
+        let limit = 41_000;
+        let a = s.admit_reserving(1, &prompt(1, 1000), limit - 1000).unwrap();
+        s.start(&mut mb, a.lane, LaneParams::default());
+        let long = prompt(2, 24_000);
+        for (i, len) in (1000..=limit).step_by(32).enumerate() {
+            assert!(s.grow(a.lane, len).is_some(), "the lane ran dry at {len} of {limit}");
+            if len > 1000 + RESERVE_MAX_NEW + 64 && i % 16 == 0 {
+                assert_eq!(s.admit_reserving(2, &long, 1), Err(AdmitError::NoPages), "admitted at {len}");
+            }
+        }
+        s.finish(&mut mb, a.lane);
+        s.on_applied(mb.posted);
+        assert!(s.admit_reserving(2, &long, 1).is_ok());
+    }
+
+    /// Checks the pool against a count from scratch: the pages only the cache holds, and that every promise can be kept.
+    fn check_pages(s: &Scheduler, at: &str) {
+        let held = s.cache.page_refs();
+        let only_cache = held.iter().filter(|&(&p, &n)| s.pages.refs(p) == n).count();
+        assert_eq!(s.pages.evictable_count() as usize, only_cache, "{at}: the evictable count");
+        let (free, promised) = s.pages_free_promised();
+        assert!(promised <= free + only_cache, "{at}: {promised} promised, {free} free, {only_cache} evictable");
+    }
+
+    /// Random admissions (cold, prefix hits, completion hits), growth, finishes and cancels on a pool that stays full
+    /// of cached turns. After every step the promises fit in the free and evictable pages and the evictable count is
+    /// what a count from scratch gives; now and then a copy is evicted empty, and exactly that many pages come free.
+    /// No lane runs dry while it has a promise.
+    #[test]
+    fn random_run_with_a_warm_cache_keeps_every_promise() {
+        struct Run {
+            lane: usize,
+            tokens: Vec<u32>,
+            limit: usize,
+            restore: Option<u32>,
+            cow: Option<u32>,
+            started: bool,
+        }
+        let (mut warm_renewals, mut refused, mut hits, mut copies, mut dry) = (0, 0, 0, 0, 0);
+        for seed in 1..=8u64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |m: usize| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng % m as u64) as usize
+            };
+            let mut s = Scheduler::with_lanes(Config { pages: 1500, pages_per_lane: 900, snapshots: 12 }, 6);
+            s.retention = if seed % 2 == 0 { Retention::Recent2 } else { Retention::Lru };
+            let mut mb = Box::<Mailbox>::default();
+            let mut runs: Vec<Run> = Vec::new();
+            let mut turns: Vec<Vec<u32>> = Vec::new();
+            for step in 0..500 {
+                let at = format!("seed {seed} step {step}");
+                match next(10) {
+                    0..=2 if runs.len() < 2 || next(6) == 0 => {
+                        // A follow-up of a finished turn, or a new prompt.
+                        let mut p = if !turns.is_empty() && next(3) > 0 { turns[next(turns.len())].clone() } else { prompt(next(6) as u32, 64 + next(20_000)) };
+                        p.extend(prompt(next(1 << 20) as u32, 1 + next(300)));
+                        let max_new = [1, 600, 20_000, 40_000, 40_000][next(5)];
+                        let (n, id) = (p.len(), step as u64);
+                        let fits = s.fits_free(n, max_new);
+                        match s.admit_reserving(id, &p, max_new) {
+                            Ok(a) => {
+                                hits += (a.restored > 0) as usize;
+                                runs.push(Run { lane: a.lane, tokens: p, limit: n + max_new, restore: a.restore_from, cow: a.cow.map(|c| c.0), started: false });
+                            }
+                            Err(AdmitError::NoPages) => {
+                                assert!(!fits, "{at}: refused although it fits in the free pages");
+                                assert_eq!(s.cache.len(), 0, "{at}: a refusal evicts the whole cache");
+                                refused += 1;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    3 if !runs.is_empty() => {
+                        let r = runs.swap_remove(next(runs.len()));
+                        r.restore.into_iter().for_each(|x| s.restored(x));
+                        r.cow.into_iter().for_each(|x| s.cow_done(x));
+                        if !r.started || next(4) == 0 {
+                            s.cancel(&mut mb, r.lane);
+                        } else if let Some(snap) = s.alloc_snapshot_for(r.lane) {
+                            s.finish_completion(&mut mb, r.lane, &r.tokens, snap);
+                            turns.push(r.tokens);
+                            if turns.len() > 8 {
+                                turns.remove(0);
+                            }
+                        } else {
+                            s.finish(&mut mb, r.lane);
+                        }
+                    }
+                    4 => {
+                        s.on_applied(mb.posted);
+                    }
+                    _ if !runs.is_empty() => {
+                        let i = next(runs.len());
+                        let r = &mut runs[i];
+                        if !r.started {
+                            r.restore.take().into_iter().for_each(|x| s.restored(x));
+                            r.cow.take().into_iter().for_each(|x| s.cow_done(x));
+                            if next(2) == 0 && let Some(snap) = s.alloc_snapshot_for(r.lane) {
+                                s.cache_prompt_end(r.lane, snap);
+                            }
+                            s.start(&mut mb, r.lane, LaneParams::default());
+                            r.started = true;
+                        }
+                        for k in 0..next(600) {
+                            if r.tokens.len() >= r.limit {
+                                break;
+                            }
+                            let had = s.reserve[r.lane];
+                            let (cached, free) = (s.cache.len(), s.pages.free_count());
+                            let new = s.grow(r.lane, r.tokens.len());
+                            if k % 50 == 0 || s.reserve[r.lane] > had {
+                                check_pages(&s, &at);
+                            }
+                            let Some(new) = new else {
+                                assert_eq!(had, 0, "{at}: lane {} ran dry with {had} pages promised", r.lane);
+                                dry += 1;
+                                r.limit = r.tokens.len();
+                                break;
+                            };
+                            if had <= new.len() as u32 && s.reserve[r.lane] > 0 && s.pages_free_promised().1 > s.pages.free_count() as usize {
+                                warm_renewals += 1;
+                                assert!(s.cache.len() == cached || (free as usize) < new.len() + s.promised_except(Some(r.lane)), "{at}: a renewal evicted");
+                            }
+                            let n = (1 + next(32)).min(r.limit - r.tokens.len());
+                            let from = r.tokens.len() as u32;
+                            r.tokens.extend((0..n as u32).map(|k| (from + k).wrapping_mul(7919) % 50_000));
+                        }
+                    }
+                    _ => {}
+                }
+                check_pages(&s, &at);
+                if step % 3 == 0 {
+                    let reach = s.pages.free_count() + s.pages.evictable_count();
+                    let (mut c, mut p, mut n) = (s.cache.clone(), s.pages.clone(), s.snaps.clone());
+                    assert!(c.evict_for_pages(reach, &mut p, &mut n), "{at}: {reach} pages are within reach");
+                    assert!(!c.evict_for_pages(reach + 1, &mut p, &mut n), "{at}: one page more is not");
+                    assert_eq!((c.len(), p.free_count(), p.evictable_count()), (0, reach, 0), "{at}: the copy evicted empty");
+                    copies += 1;
+                }
+            }
+            for r in runs {
+                r.restore.into_iter().for_each(|x| s.restored(x));
+                r.cow.into_iter().for_each(|x| s.cow_done(x));
+                s.cancel(&mut mb, r.lane);
+            }
+            s.on_applied(mb.posted);
+            s.cache.clear(&mut s.pages, &mut s.snaps);
+            assert_eq!((s.pages.free_count(), s.snaps.free_count(), s.pages.evictable_count()), (1500, 12, 0), "seed {seed}: all returned");
+        }
+        println!("{warm_renewals} renewals over cached pages, {refused} refusals, {hits} hits, {copies} copies evicted, {dry} lanes dry past their promise");
+        assert!(warm_renewals > 20 && refused > 20 && hits > 100 && copies > 1000, "the run no longer covers its cases");
+    }
+
+    #[test]
+    fn what_fits_the_free_pages_is_admitted_also_as_a_completion_hit() {
+        // Backfill admits a request that `fits_free` accepts. A completion hit copies a partial page and so needs one
+        // page more in all than a cold admission, but no more free pages: at the exact edge it is still admitted.
+        let mut s = Scheduler::with_lanes(Config { pages: 400, pages_per_lane: 400, snapshots: 8 }, 8);
+        let mut mb = Box::<Mailbox>::default();
+        let a = s.admit_reserving(1, &prompt(1, 5000), 100).unwrap();
+        s.start(&mut mb, a.lane, LaneParams::default());
+        assert!(s.grow(a.lane, 5030).is_some());
+        let turn: Vec<u32> = prompt(1, 5000).into_iter().chain(prompt(2, 30)).collect();
+        let snap = s.alloc_snapshot().unwrap();
+        s.finish_completion(&mut mb, a.lane, &turn, snap);
+        s.on_applied(mb.posted);
+        let next: Vec<u32> = turn.iter().copied().chain(prompt(3, 40)).collect();
+        // Another lane takes free pages until the follow-up's cold need is exactly what is left.
+        let spare = s.pages.free_count() as usize - s.admit_need(next.len(), 1);
+        let held = s.pages.alloc_n(spare).unwrap();
+        assert!(s.fits_free(next.len(), 1));
+        let cached = s.cache.len();
+        let b = s.admit_reserving(2, &next, 1).expect("fits_free said yes");
+        assert_eq!((b.restored, b.cow.is_some(), s.cache.len()), (turn.len(), true, cached), "a completion hit, nothing evicted");
+        s.pages.release_all(&held);
+    }
+
+    #[test]
+    fn fits_free_counts_promises_and_never_evicts() {
+        let mut s = Scheduler::with_lanes(Config { pages: 600, pages_per_lane: 600, snapshots: 24 }, 8);
+        assert!(s.fits_free(5000, 3000));
+        let _ = worst_case_four(&mut s);
+        // 600 - 4 x 80 taken = 280 free, 4 x 47 promised: 92 above the promises.
+        let (free, promised) = s.pages_free_promised();
+        assert_eq!((free, promised), (280, 188));
+        assert_eq!(s.admit_need(64 * 80, 1), 82);
+        assert!(s.fits_free(64 * 80, 1));
+        // The edge: 64 x 90 tokens need exactly the 92 pages above the promises; one block more does not fit.
+        assert_eq!(s.admit_need(64 * 90, 1), 92);
+        assert!(s.fits_free(64 * 90, 1));
+        assert!(!s.fits_free(64 * 91, 1));
+        assert!(!s.fits_free(600 * BLOCK, 1));
+    }
+
+    #[test]
     fn growth_reaches_the_row_end_at_max_ctx() {
-        // LX2 (2026-11-27): max_ctx 40960, row 641 pages, a lone lane failed 'KV pages exhausted at 40931' with the
+        // Seen on a server: max_ctx 40960, row 641 pages, a lone lane failed 'KV pages exhausted at 40931' with the
         // pool's pages free: grow's margin (a round and a page ahead) ran past the row. Here max_ctx 1024: the row is
         // max_ctx.div_ceil(BLOCK) + 1 = 17 pages (engine lib.rs), the pool far larger.
         for &max_ctx in &[1024usize, 40_960] {

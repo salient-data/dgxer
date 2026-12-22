@@ -383,6 +383,35 @@ fn size_and_depth_limits_refuse_one_over() {
     assert!(err(&GrammarSpec::AnyTools(tools)).contains("the 2 tools' parameter schemas are"));
 }
 
+/// A grammar over the parser's run-time limit is the client's fault; a token the grammar does not allow is ours.
+#[test]
+fn a_matcher_failure_says_whose_fault_it_is() {
+    use dgx_server::engine::EngineEvent;
+    use dgx_server::grammar::failure_event;
+    let Some(path) = tokenizer() else { return eprintln!("no tokenizer; skipped") };
+    let tok = Tokenizer::from_file(&path).unwrap();
+    let gc = GrammarCompiler::new(&tok).unwrap();
+    let event = |e: anyhow::Error| failure_event(format!("grammar: {e:#}"));
+
+    // llguidance allows 2,000 items in a parser row; this grammar has one per rule once "w" is read
+    let mut m = gc.compile(&GrammarSpec::Lark(flat(2_500))).unwrap();
+    let e = (|| {
+        for _ in 0..4 {
+            let next = m.mask()?.iter().find(|&t| t != tok.im_end).expect("a token is allowed");
+            m.consume(next)?;
+        }
+        anyhow::Ok(())
+    })()
+    .expect_err("the grammar passes the row limit");
+    assert!(matches!(event(e), EngineEvent::Grammar(_)));
+
+    let mut m = gc.compile(&GrammarSpec::Choice(vec!["ready".into()])).unwrap();
+    let wrong = tok.encode("other")[0];
+    assert!(!m.mask().unwrap().is_allowed(wrong));
+    let got = event(m.consume(wrong).expect_err("the grammar does not allow this token"));
+    assert!(matches!(&got, EngineEvent::Error(s) if s.contains("doesn't satisfy the grammar")), "{got:?}");
+}
+
 #[test]
 #[ignore = "sizing sweep: set DGX174_MEASURE"]
 fn measure() {

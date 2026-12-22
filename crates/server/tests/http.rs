@@ -130,6 +130,77 @@ async fn auto_tool_call_is_parsed_and_typed() {
     assert_eq!(r["choices"][0]["message"]["content"], "I'll read it.\n\n");
 }
 
+/// The calls' names, the visible text and the finish reason of a chat reply, streamed or not.
+async fn chat_calls(app: &axum::Router, mut body: Value, stream: bool) -> (Vec<String>, String, String) {
+    body["stream"] = json!(stream);
+    let (s, r) = post(app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let parts: Vec<Value> = if stream {
+        let raw = r["raw"].as_str().unwrap();
+        raw.split("\n\n").filter_map(|e| e.trim().strip_prefix("data: ").filter(|j| *j != "[DONE]")).map(|j| serde_json::from_str(j).unwrap()).collect()
+    } else {
+        vec![r]
+    };
+    let (mut names, mut text, mut finish) = (Vec::new(), String::new(), String::new());
+    for c in parts.iter().filter_map(|p| p["choices"].get(0)) {
+        let m = if stream { &c["delta"] } else { &c["message"] };
+        names.extend(m["tool_calls"].as_array().into_iter().flatten().map(|t| t["function"]["name"].as_str().unwrap().to_string()));
+        text.push_str(m["content"].as_str().unwrap_or(""));
+        finish = c["finish_reason"].as_str().unwrap_or(&finish).to_string();
+    }
+    (names, text, finish)
+}
+
+/// A reply that ends inside a tool's name, at every token limit, by the end token or by a stop string, gives no call
+/// with the shortened name on any route, and "tool_calls" is never the finish reason of a reply without a call.
+#[tokio::test]
+async fn a_shortened_tool_name_is_never_a_call() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let whole = tok.encode(READ_CALL).len();
+    assert!(tok.encode("read_file").len() > 1, "no token limit can cut the name");
+    let f = fixture_script(READ_CALL).unwrap();
+    let ask = json!({"messages": user("x"), "tools": weather_tools()});
+    let read = &weather_tools()[1]["function"];
+    for n in 1..=whole {
+        for stream in [false, true] {
+            let mut body = ask.clone();
+            body["max_tokens"] = json!(n);
+            let (names, text, finish) = chat_calls(&f.app, body, stream).await;
+            assert!(names.iter().all(|c| c == "read_file") && names.len() <= 1, "limit {n}, stream {stream}: {names:?}");
+            assert_eq!(finish, "length", "limit {n}, stream {stream}");
+            assert!("I'll read it.\n\n".starts_with(&text), "limit {n}, stream {stream}: {text:?}");
+        }
+        let body = json!({"model": "m", "max_tokens": n, "messages": user("x"),
+                          "tools": [{"name": "read_file", "input_schema": read["parameters"]}]});
+        let (s, r) = post(&f.app, "/v1/messages", body).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert!(r["content"].as_array().unwrap().iter().all(|b| b["type"] != "tool_use" || b["name"] == "read_file"), "limit {n}: {r}");
+        assert_eq!(r["stop_reason"], "max_tokens", "limit {n}: {r}");
+        let body = json!({"input": "x", "max_output_tokens": n,
+                          "tools": [{"type": "function", "name": "read_file", "parameters": read["parameters"]}]});
+        let (s, r) = post(&f.app, "/v1/responses", body).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert!(r["output"].as_array().unwrap().iter().all(|b| b["type"] != "function_call" || b["name"] == "read_file"), "limit {n}: {r}");
+        assert_eq!(r["status"], "incomplete", "limit {n}: {r}");
+    }
+    let cut = fixture_script("I'll read it.\n\n<tool_call>\n<function=read").unwrap();
+    let mut stopped = ask.clone();
+    stopped["stop"] = json!(["_file"]);
+    for (what, app, body) in [("end token", &cut.app, ask), ("stop string", &f.app, stopped)] {
+        for stream in [false, true] {
+            let got = chat_calls(app, body.clone(), stream).await;
+            assert_eq!(got, (vec![], "I'll read it.\n\n".to_string(), "stop".to_string()), "{what}, stream {stream}");
+        }
+    }
+    // Nothing before the call: an empty reply, not an error.
+    let bare = fixture_script("<tool_call>\n<function=read").unwrap();
+    for stream in [false, true] {
+        let got = chat_calls(&bare.app, json!({"messages": user("x"), "tools": weather_tools()}), stream).await;
+        assert_eq!(got, (vec![], String::new(), "stop".to_string()), "stream {stream}");
+    }
+}
+
 #[tokio::test]
 async fn named_tool_choice_is_forced_by_the_grammar() {
     // The script says something else entirely; the grammar overrides every
@@ -203,7 +274,8 @@ async fn an_over_limit_grammar_is_a_400_that_says_how_to_fix_it() {
 #[tokio::test]
 async fn a_grammar_that_fails_while_generating_is_an_error_not_a_short_reply() {
     // It compiles, then has more than llguidance's 2,000 items in a parser row once a token is read: the engine must
-    // end the request with an error (HTTP 500, or the stream's error event), never with a cut reply that looks done.
+    // end the request with an error, never with a cut reply that looks done. The grammar is the client's, so the status
+    // is 400, as for one that does not compile: a client that retries on a 5xx would send the same grammar again.
     let Some(f) = fixture_script("ok") else { return };
     let n = 2_500;
     let alts: Vec<String> = (0..n).map(|i| format!("q{i}")).collect();
@@ -211,12 +283,43 @@ async fn a_grammar_that_fails_while_generating_is_an_error_not_a_short_reply() {
     let lark = format!("start: {}\n{}\n", alts.join(" | "), defs.join("\n"));
     let mut body = json!({"messages": user("x"), "max_tokens": 8, "structured_outputs": {"grammar": lark}});
     let (s, r) = post(&f.app, "/v1/chat/completions", body.clone()).await;
-    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{r}");
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert_eq!((&r["error"]["type"], &r["error"]["code"]), (&json!("BadRequestError"), &json!(400)), "{r}");
     assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("grammar")), "{r}");
     body["stream"] = json!(true);
     let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
     let raw = r["raw"].as_str().map(str::to_string).unwrap_or_else(|| r.to_string());
     assert!(raw.contains("\"error\"") && raw.contains("grammar") && !raw.contains("\"finish_reason\":\"stop\""), "{raw}");
+    assert!(raw.contains("\"code\":400"), "{raw}");
+}
+
+/// A body that is not valid JSON, or not sent as JSON, gets the JSON error envelope on every POST route.
+#[tokio::test]
+async fn a_body_that_is_not_json_gets_the_error_envelope_on_every_route() {
+    let Some(f) = fixture_script("ok") else { return };
+    let mut faults = Vec::new();
+    for path in ["/v1/chat/completions", "/v1/completions", "/tokenize", "/detokenize", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"] {
+        for (body, says) in [("{\"messages\": [{\"role\": \"user\", \"content\": \"cut", "EOF while parsing a string"), ("", "EOF while parsing a value")] {
+            let req = axum::http::Request::post(path).header("content-type", "application/json").body(axum::body::Body::from(body)).unwrap();
+            let res = tower::ServiceExt::oneshot(f.app.clone(), req).await.unwrap();
+            let status = res.status();
+            let text = String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+            let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            if status != StatusCode::BAD_REQUEST || !message.is_some_and(|m| m.contains(says)) {
+                faults.push(format!("{path} {body:?}: {status} {text}"));
+            }
+        }
+    }
+    // The OpenAI routes ask for the JSON content type; the refusal is JSON too.
+    let req = axum::http::Request::post("/v1/completions").header("content-type", "text/plain").body(axum::body::Body::from("{}")).unwrap();
+    let res = tower::ServiceExt::oneshot(f.app.clone(), req).await.unwrap();
+    let status = res.status();
+    let text = String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    let code = serde_json::from_str::<Value>(&text).ok().map(|v| v["error"]["code"].clone());
+    if status != StatusCode::UNSUPPORTED_MEDIA_TYPE || code != Some(json!(415)) {
+        faults.push(format!("text/plain: {status} {text}"));
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
 #[tokio::test]

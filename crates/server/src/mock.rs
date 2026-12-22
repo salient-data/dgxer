@@ -233,7 +233,7 @@ impl Engine for MockEngine {
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(EngineEvent::Error(format!("grammar: {e}")));
+                            let _ = tx.send(crate::grammar::failure_event(format!("grammar: {e}")));
                             reason = FinishReason::Cancelled;
                             break;
                         }
@@ -244,7 +244,7 @@ impl Engine for MockEngine {
                 // As the GPU worker: a token the grammar cannot take ends the request with an error and is not sent.
                 let stop_tok = !params.ignore_eos && params.stop_token_ids.contains(&want);
                 if let Some(e) = grammar.as_mut().filter(|_| !stop_tok && want != im_end).and_then(|g| g.consume(want).err()) {
-                    let _ = tx.send(EngineEvent::Error(format!("grammar: {e:#}")));
+                    let _ = tx.send(crate::grammar::failure_event(format!("grammar: {e:#}")));
                     reason = FinishReason::Cancelled;
                     break;
                 }

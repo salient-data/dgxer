@@ -422,6 +422,10 @@ link() {
 next_steps() {
 	vdir=$SHARE/versions/$1
 	say ""
+	if [ "$DRY_RUN" = 1 ]; then
+		say "Dry run finished; nothing was changed. Without --dry-run this installs dgxer $1 in $vdir, linked from $BIN."
+		return 0
+	fi
 	say "dgxer $1 is installed in $vdir, linked from $BIN."
 	case ":$PATH:" in
 	*":$BIN:"*) ;;
@@ -477,6 +481,10 @@ do_uninstall() {
 		esac
 	done
 	run rm -rf "$SHARE"
+	if [ "$DRY_RUN" = 1 ]; then
+		say "Dry run finished; nothing was removed."
+		return 0
+	fi
 	say "Uninstalled. Rust (rustup self uninstall) and downloaded models (the Hugging Face cache) are left as they were."
 }
 
@@ -491,6 +499,10 @@ do_rollback() {
 		run mv -Tf "$SHARE/.previous.tmp" "$SHARE/previous"
 	fi
 	link_bins "${prev#versions/}"
+	if [ "$DRY_RUN" = 1 ]; then
+		say "Dry run finished; nothing was changed. Without --dry-run this switches to ${prev#versions/}${cur:+ (from ${cur#versions/})}."
+		return 0
+	fi
 	say "Rolled back to ${prev#versions/}${cur:+ (from ${cur#versions/})}."
 }
 

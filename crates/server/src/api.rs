@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -71,7 +71,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, Overloaded, RequestHandle, SamplingParams, TokenLogprobs};
+use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, Overloaded, RequestHandle, RequestId, SamplingParams, TokenLogprobs};
 use crate::grammar::{GrammarCompiler, GrammarMatcher, GrammarSpec};
 use crate::parser::{Delta, ParseOptions, Parsed, Qwen3Grammar, StreamParser};
 use crate::stop::{Piece, StopFilter};
@@ -367,6 +367,7 @@ impl IntoResponse for ApiError {
             StatusCode::TOO_MANY_REQUESTS => "RateLimitError",
             StatusCode::SERVICE_UNAVAILABLE => "ServiceUnavailableError",
             StatusCode::NOT_IMPLEMENTED => "NotImplementedError",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => "UnsupportedMediaTypeError",
             _ => "InternalServerError",
         };
         let body = json!({"error": {"message": self.message, "type": ty, "param": self.param, "code": self.status.as_u16()}});
@@ -394,9 +395,28 @@ pub fn random_hex() -> String {
 }
 
 /// 200 while the engine can serve, 503 otherwise (loading, or its worker stopped). A 200 has an
-/// empty body, or after a worker reset the engine's `degraded: ...` line.
-async fn health(State(st): State<Arc<AppState>>) -> (StatusCode, String) {
-    health_answer(st.engine.healthy(), st.engine.degraded())
+/// empty body, or after a worker reset the engine's `degraded: ...` line, and while a request waits for KV pages
+/// a `waiting for KV pages: ...` line (`dgxer status` shows it). The `x-dgxer-kernels` header names the
+/// kernels the engine loaded; the body stays empty, as clients expect.
+async fn health(State(st): State<Arc<AppState>>) -> Response {
+    let mut r = health_answer(st.engine.healthy(), status_lines(st.engine.degraded(), st.engine.kv_wait())).into_response();
+    if let Some(v) = st.engine.kernels().and_then(|k| HeaderValue::from_str(&k).ok()) {
+        r.headers_mut().insert(KERNELS_HEADER, v);
+    }
+    r
+}
+
+/// `/health`'s header with the engine's kernels ([`Engine::kernels`](crate::engine::Engine::kernels)); `dgxer status`
+/// reads it.
+pub const KERNELS_HEADER: &str = "x-dgxer-kernels";
+
+/// /health's body lines: the degraded line, then the KV wait line. None: neither.
+pub fn status_lines(degraded: Option<String>, kv_wait: Option<(RequestId, u64)>) -> Option<String> {
+    let wait = kv_wait.map(|(id, s)| format!("waiting for KV pages: req {id}, {s} s"));
+    match (degraded, wait) {
+        (Some(d), Some(w)) => Some(format!("{d}\n{w}")),
+        (d, w) => d.or(w),
+    }
 }
 
 /// /health's answer for the engine's state (see [`health`]).
@@ -406,6 +426,15 @@ pub fn health_answer(healthy: bool, degraded: Option<String>) -> (StatusCode, St
     } else {
         (StatusCode::OK, degraded.unwrap_or_default())
     }
+}
+
+/// The `/metrics` line of the KV wait: seconds the front request has waited for KV pages, 0 when none waits.
+pub fn kv_wait_metrics(w: Option<(RequestId, u64)>) -> String {
+    format!(
+        "# HELP dgx_kv_wait_seconds Seconds the request at the queue's front has waited for KV pages (0: none waits).\n# TYPE dgx_kv_wait_seconds gauge\n\
+         dgx_kv_wait_seconds {}\n",
+        w.map_or(0, |(_, s)| s)
+    )
 }
 
 /// The `/metrics` lines of the errors the engine contained.
@@ -466,7 +495,8 @@ async fn metrics(State(st): State<Arc<AppState>>) -> String {
         st.generation_tokens_total.load(Ordering::Relaxed),
         st.requests_total.load(Ordering::Relaxed),
         LOGPROB_NONFINITE_TOTAL.load(Ordering::Relaxed),
-    ) + &robust_metrics(&st.engine.robust_counters())
+    ) + &kv_wait_metrics(st.engine.kv_wait())
+        + &robust_metrics(&st.engine.robust_counters())
         + &crate::stream_budget::metrics_text()
 }
 
@@ -1335,14 +1365,20 @@ pub(crate) struct Outcome {
     /// The error is [`EngineEvent::Unavailable`] (the request timed out waiting
     /// for admission): 503 rather than 500.
     pub(crate) unavailable: bool,
+    /// The error is [`EngineEvent::Grammar`] (the client's grammar failed while generating): 400 rather than 500.
+    pub(crate) bad_grammar: bool,
     /// Prompt tokens the engine's prefix cache served ([`RequestHandle::cached_tokens`]).
     pub(crate) cached_tokens: usize,
 }
 
 impl Outcome {
-    /// The error's HTTP status: 503 for a queue timeout, else 500.
+    /// The error's HTTP status: 503 for a queue timeout, 400 for a grammar that failed while generating, else 500.
     pub(crate) fn error_status(&self) -> StatusCode {
-        if self.unavailable { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR }
+        match (self.unavailable, self.bad_grammar) {
+            (true, _) => StatusCode::SERVICE_UNAVAILABLE,
+            (_, true) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
     }
 
     /// The error response of a non-streaming request whose generation failed.
@@ -1475,7 +1511,7 @@ async fn drive_inner(
 ) -> Outcome {
     let mut det = Detokenizer::new();
     let mut filter = StopFilter::new(stops);
-    let mut out = Outcome { completion_tokens: 0, token_ids: Vec::new(), logprobs: Vec::new(), finish: FinishReason::Length, stop_reason: None, error: None, unavailable: false, cached_tokens: 0 };
+    let mut out = Outcome { completion_tokens: 0, token_ids: Vec::new(), logprobs: Vec::new(), finish: FinishReason::Length, stop_reason: None, error: None, unavailable: false, bad_grammar: false, cached_tokens: 0 };
     // For each token not yet released, in order, its id and logprobs (None for a token without): a released
     // piece is the next such token, whole or cut by a stop string. Only the tokens the stop filter holds back
     // are here, so it stays short; `out.logprobs` (with `keep_logprobs`) keeps them all.
@@ -1527,6 +1563,11 @@ async fn drive_inner(
             }
             EngineEvent::Error(e) => {
                 out.error = Some(e);
+                break;
+            }
+            EngineEvent::Grammar(e) => {
+                out.error = Some(e);
+                out.bad_grammar = true;
                 break;
             }
             EngineEvent::Unavailable(e) => {
@@ -1692,11 +1733,24 @@ pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max
 }
 
 /// `Json<Value>` that also keeps the body's bytes. The bytes are read first, then the same `Json` extractor runs on
-/// them, so content-type checks and rejections are axum's own.
+/// them, so content-type checks are axum's own. A rejection keeps axum's status and text in the JSON error envelope
+/// (axum alone answers with plain text); [`json_413`] still rewrites a body over the limit.
 pub(crate) struct JsonRaw(pub(crate) Value, pub(crate) axum::body::Bytes);
 
+impl From<axum::extract::rejection::JsonRejection> for ApiError {
+    fn from(r: axum::extract::rejection::JsonRejection) -> Self {
+        ApiError { status: r.status(), message: r.body_text(), param: None }
+    }
+}
+
+impl From<axum::extract::rejection::BytesRejection> for ApiError {
+    fn from(r: axum::extract::rejection::BytesRejection) -> Self {
+        ApiError { status: r.status(), message: r.body_text(), param: None }
+    }
+}
+
 impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonRaw {
-    type Rejection = axum::extract::rejection::JsonRejection;
+    type Rejection = ApiError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
         let (parts, body) = req.into_parts();
@@ -1942,7 +1996,7 @@ fn chat_message(prep: &ChatPrep, p: Parsed) -> Value {
 
 // ── /v1/completions ──────────────────────────────────────────────────────────
 
-async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw) -> ApiResult {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let prompt: Vec<u32> = match body.get("prompt") {
         Some(Value::String(s)) => encode_blocking(&st, s.clone()).await?,
@@ -2081,7 +2135,7 @@ async fn tokenize(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) 
     Ok(Json(json!({"count": tokens.len(), "max_model_len": st.cfg.max_model_len, "tokens": tokens, "token_strs": null})).into_response())
 }
 
-async fn detokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> ApiResult {
+async fn detokenize(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw) -> ApiResult {
     let raw: Vec<u64> = body
         .get("tokens")
         .and_then(Value::as_array)
@@ -2108,7 +2162,7 @@ async fn detokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) ->
 
 #[cfg(test)]
 mod robust_tests {
-    use super::{StatusCode, health_answer, robust_metrics};
+    use super::{StatusCode, health_answer, kv_wait_metrics, robust_metrics, status_lines};
     use crate::engine::RobustCounters;
 
     #[test]
@@ -2118,6 +2172,19 @@ mod robust_tests {
         let d = "degraded: worker reset at 2026-12-16T00:24:05Z, device error 0x1".to_string();
         assert_eq!(health_answer(true, Some(d.clone())), (StatusCode::OK, d));
         assert_eq!(health_answer(false, Some("degraded: x".into())).0, StatusCode::SERVICE_UNAVAILABLE, "a stopped worker wins");
+    }
+
+    #[test]
+    fn health_says_a_request_waits_for_kv_pages_and_metrics_count_the_wait() {
+        // A deferred front request shows in /health's 200 body (dgxer status prints it) and as a gauge.
+        assert_eq!(status_lines(None, None), None);
+        assert_eq!(status_lines(None, Some((7, 12))).as_deref(), Some("waiting for KV pages: req 7, 12 s"));
+        let d = "degraded: worker reset at t, x".to_string();
+        assert_eq!(status_lines(Some(d.clone()), None), Some(d.clone()));
+        assert_eq!(status_lines(Some(d.clone()), Some((7, 0))), Some(format!("{d}\nwaiting for KV pages: req 7, 0 s")));
+        assert_eq!(health_answer(true, status_lines(None, Some((7, 12)))).0, StatusCode::OK, "a wait is no failure");
+        assert!(kv_wait_metrics(None).ends_with("dgx_kv_wait_seconds 0\n"));
+        assert!(kv_wait_metrics(Some((7, 12))).ends_with("dgx_kv_wait_seconds 12\n"));
     }
 
     #[test]

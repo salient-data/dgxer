@@ -26,7 +26,7 @@ DGX_SHAPE(INTER,        640,      512)      // moe_intermediate_size
 DGX_SHAPE(SHARED_INTER, 640,      512)      // shared_expert_intermediate_size
 DGX_SHAPE(PLE_DIM,      2560,     2048)     // ple_embed_dim
 DGX_SHAPE(NGRAM_HEADS,  16,       16)       // (ngram_size - 1) * heads_per_ngram: PLE rows one token reads
-DGX_SHAPE(MAX_CTX,      262144,   262144)   // engine ceiling (QSA u16 block ids); Qwen4's own limit is 1048576
+DGX_SHAPE(MAX_CTX,      262144,  1048576)   // engine ceiling; Qwen4's own limit is 1048576 (QSA attend: 32-bit block ids, union to 1M)
 
 // ---- Tuning: kernel launch and split choices, not model sizes ---------------------------------
 // Same row format and the same two columns, prefixed T_. A model's value is derived from the

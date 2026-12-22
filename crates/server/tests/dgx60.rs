@@ -48,6 +48,9 @@ impl Engine for Capture {
     fn healthy(&self) -> bool {
         self.inner.healthy()
     }
+    fn kernels(&self) -> Option<String> {
+        Some("qwen4 up to 262144 tokens".into())
+    }
 }
 
 struct Fixture {
@@ -373,6 +376,10 @@ async fn health_follows_the_engine() {
     assert_eq!(get(&f.app, "/health", &[]).await, StatusCode::SERVICE_UNAVAILABLE);
     f.engine.inner.set_healthy(true);
     assert_eq!(get(&f.app, "/health", &[]).await, StatusCode::OK);
+    // The loaded kernels are a header; the body of a healthy answer stays empty.
+    let r = f.app.clone().oneshot(Request::get("/health").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(r.headers()[dgx_server::api::KERNELS_HEADER], "qwen4 up to 262144 tokens");
+    assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
 }
 
 // ── 8. streaming logprobs per chunk ──────────────────────────────────────────

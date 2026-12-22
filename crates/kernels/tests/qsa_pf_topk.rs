@@ -108,7 +108,7 @@ impl Chunk {
 fn select(e: &Env, c: &Chunk, sb: bool, reps: usize) -> (Vec<u32>, f64) {
     let sc = upload(&e.ctx, &c.scores);
     let mask = upload(&e.ctx, &vec![SENTINEL; c.t * c.mask_words]);
-    let (name, smem) = if sb { (names::QSA_PF_TOPK_SB, dgx_kernels::QSA_PF_TOPK_SB_SMEM) } else { (names::QSA_PF_TOPK, 0) };
+    let (name, smem) = if sb { (names::QSA_PF_TOPK_SB, dgx_kernels::CEILING.pf_topk_sb_smem) } else { (names::QSA_PF_TOPK, 0) };
     let f = e.module.function(name).unwrap();
     if smem > 48 * 1024 {
         f.set_max_dynamic_shared_mem(smem).unwrap();

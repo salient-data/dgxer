@@ -26,7 +26,8 @@
 #               (default 1000000, about 12.2 GiB plus 2 GiB for the MTP layer)
 #   LANES, SNAPSHOTS  ENGINE=cuda only: concurrent sequences (default 8) and
 #               prefix-cache snapshots (default 16, about 59 MB each)
-#   MODEL_HOST  HF repo dir of the checkpoint       (default ~/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local;
+#   MODEL_HOST  HF repo dir of the checkpoint       (default models--nvidia--Qwen3.8-Flash-Next-FP4-Local in the Hub cache:
+#               $HF_HUB_CACHE, else $HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub, else ~/.cache/huggingface/hub;
 #               ENGINE=cuda requires it set explicitly, normally by sourcing the weights.env that
 #               tools/prepare-weights.sh writes, which points at the decoded copy)
 #   MODEL_REV   snapshot revision                   (default b9ce18a6887e18c089fdea8509a33e63429a3300)
@@ -67,7 +68,7 @@ LANES="${LANES:-8}"
 SNAPSHOTS="${SNAPSHOTS:-16}"
 # Defaults follow the README: FP4-Local at b9ce18a6, never the NVFP4 test checkpoint.
 MODEL_HOST_SET="${MODEL_HOST:+1}"
-MODEL_HOST="${MODEL_HOST:-$HOME/.cache/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local}"
+MODEL_HOST="${MODEL_HOST:-${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}/models--nvidia--Qwen3.8-Flash-Next-FP4-Local}"
 MODEL_REV="${MODEL_REV:-b9ce18a6887e18c089fdea8509a33e63429a3300}"
 if [[ "$ENGINE" == cuda && -z "$MODEL_HOST_SET" ]]; then
   echo "ERROR: ENGINE=cuda needs MODEL_HOST: source the weights.env that tools/prepare-weights.sh wrote (see README)" >&2; exit 3

@@ -106,6 +106,8 @@ struct Kernels {
     qsa_attend: Function,
     qsa_attend_p2: Function,
     qsa_attend_p4: Function,
+    /// Dynamic shared memory of the three attend kernels, from the loaded module's record.
+    attend_smem: u32,
     qsa_pieces: Function,
     qsa_merge: Function,
     fwd_combine: Function,
@@ -264,12 +266,15 @@ impl DraftHead {
         qsa_score.set_max_dynamic_shared_mem(dgx_kernels::QSA_SELECT_SCORE_IX16_SMEM)?;
         // The MTP layer's KV cache is BF16: an FP8 MTP cache lowers draft
         // acceptance.
-        let qsa_attend = f(names::QSA_ATTEND_KV16)?;
-        qsa_attend.set_max_dynamic_shared_mem(dgx_kernels::QSA_ATTEND_KV16_SMEM)?;
-        let qsa_attend_p2 = f(names::QSA_ATTEND_KV16_P2)?;
-        qsa_attend_p2.set_max_dynamic_shared_mem(dgx_kernels::QSA_ATTEND_KV16_SMEM)?;
-        let qsa_attend_p4 = f(names::QSA_ATTEND_KV16_P4)?;
-        qsa_attend_p4.set_max_dynamic_shared_mem(dgx_kernels::QSA_ATTEND_KV16_SMEM)?;
+        let attend_smem = dgx_kernels::loaded(module.image(), module.function(names::QSA_UNION_TEST).is_ok(), max_ctx).map_err(Error::Other)?.attend_kv16_smem;
+        let attend = |n: &std::ffi::CStr| -> Result<Function> {
+            let a = f(n)?;
+            a.set_max_dynamic_shared_mem(attend_smem)?;
+            Ok(a)
+        };
+        let qsa_attend = attend(names::QSA_ATTEND_KV16)?;
+        let qsa_attend_p2 = attend(names::QSA_ATTEND_KV16_P2)?;
+        let qsa_attend_p4 = attend(names::QSA_ATTEND_KV16_P4)?;
         let k = Kernels {
             pre_fc: f(names::MTP_PRE_FC)?,
             combine_mtp: f(names::MTP_COMBINE)?,
@@ -282,6 +287,7 @@ impl DraftHead {
             qsa_attend,
             qsa_attend_p2,
             qsa_attend_p4,
+            attend_smem,
             qsa_pieces: f(names::FWD_QSA_PIECES)?,
             qsa_merge: f(names::QSA_ATTEND_MERGE)?,
             fwd_combine: f(names::FWD_COMBINE)?,
@@ -597,10 +603,10 @@ impl DraftHead {
                 let (pieces, npi, z) = (self.qsa_pieces.device_ptr(), np as i32, np as u32 * nsq);
                 let attend = if np == 4 { &self.k.qsa_attend_p4 } else { &self.k.qsa_attend_p2 };
                 s.launch(&self.k.qsa_pieces, &Self::cfg((1, 1, 1), 32, 0), &mut args![seqs, ns, npi, pieces])?;
-                s.launch(attend, &Self::cfg((24, NKV_GRID, z), 256, dgx_kernels::QSA_ATTEND_KV16_SMEM), &mut args![qo, proj, stride, pieces, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
+                s.launch(attend, &Self::cfg((24, NKV_GRID, z), 256, self.k.attend_smem), &mut args![qo, proj, stride, pieces, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
                 s.launch(&self.k.qsa_merge, &Self::cfg((QSA_MERGE_GRID_X, NKV_GRID, z), 256, 0), &mut args![partp, proj, stride, pieces, vs, core])?;
             } else {
-                s.launch(&self.k.qsa_attend, &Self::cfg((24, NKV_GRID, nsq), 256, dgx_kernels::QSA_ATTEND_KV16_SMEM), &mut args![qo, proj, stride, seqs, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
+                s.launch(&self.k.qsa_attend, &Self::cfg((24, NKV_GRID, nsq), 256, self.k.attend_smem), &mut args![qo, proj, stride, seqs, tbl, tw, kv, selp, nsp, ks, vs, partp, core])?;
                 s.launch(&self.k.qsa_merge, &Self::cfg((QSA_MERGE_GRID_X, NKV_GRID, nsq), 256, 0), &mut args![partp, proj, stride, seqs, vs, core])?;
             }
             let (wp, sp) = (self.w("mtp.L0.qsa.out"), self.w("mtp.L0.qsa.out_scales"));

@@ -423,11 +423,67 @@ pub fn probe_host(host: &str) -> &str {
     }
 }
 
+/// Connects to `host`:`port` on the first of its addresses that accepts (a name can have several: `localhost` is ::1 and
+/// 127.0.0.1, and a server listens on one of them). `timeout` holds for each address.
+fn connect(host: &str, port: u16, timeout: Duration) -> Option<TcpStream> {
+    connect_any((probe_host(host), port).to_socket_addrs().ok()?, timeout)
+}
+
+fn connect_any(addrs: impl IntoIterator<Item = std::net::SocketAddr>, timeout: Duration) -> Option<TcpStream> {
+    addrs.into_iter().find_map(|a| TcpStream::connect_timeout(&a, timeout).ok())
+}
+
+/// The lock a `dgxer start` of `recipe` holds from its look at the run record until its server's executable runs (exec
+/// closes the file) or the start returns. Without it, a second start in that window finds a record whose pid still runs
+/// `dgxer`, not the server, and starts another server. An error: another start holds it.
+pub fn start_lock(dir: &Path, recipe: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let p = dir.join(format!("{recipe}.start-lock"));
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("opening {}", p.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("another dgxer start of recipe {recipe} is under way: wait for it, then dgxer status"),
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!(e).context(format!("locking {}", p.display()))),
+    }
+}
+
+/// One `/health` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Health {
+    /// The HTTP status.
+    pub code: u16,
+    /// The body: the server's `degraded: ...` and `waiting for KV pages: ...` lines, empty when neither applies.
+    pub text: String,
+    /// The GPU kernels the server loaded (its `x-dgxer-kernels` header; none before v1.7).
+    pub kernels: Option<String>,
+}
+
+/// `GET /health` once, or None when nothing answers within `timeout`. The body is read to the end of the response, at
+/// most 4 KiB.
+pub fn health_text(host: &str, port: u16, timeout: Duration) -> Option<Health> {
+    let h = probe_host(host);
+    let mut s = connect(host, port, timeout)?;
+    s.set_read_timeout(Some(timeout)).ok()?;
+    s.set_write_timeout(Some(timeout)).ok()?;
+    s.write_all(format!("GET /health HTTP/1.0\r\nHost: {h}:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = s.take(4096).read_to_end(&mut buf);
+    parse_health(&String::from_utf8_lossy(&buf))
+}
+
+fn parse_health(resp: &str) -> Option<Health> {
+    let mut w = resp.split_whitespace();
+    w.next().filter(|v| v.starts_with("HTTP/"))?;
+    let code = w.next()?.parse().ok()?;
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((resp, ""));
+    let kernels = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("x-dgxer-kernels")).map(|(_, v)| v.trim().to_string());
+    Some(Health { code, text: body.trim().to_string(), kernels })
+}
+
 /// `GET /health` once: the HTTP status, or None when nothing answers within `timeout`.
 pub fn health(host: &str, port: u16, timeout: Duration) -> Option<u16> {
     let h = probe_host(host);
-    let addr = (h, port).to_socket_addrs().ok()?.next()?;
-    let mut s = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let mut s = connect(host, port, timeout)?;
     s.set_read_timeout(Some(timeout)).ok()?;
     s.set_write_timeout(Some(timeout)).ok()?;
     s.write_all(format!("GET /health HTTP/1.0\r\nHost: {h}:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
@@ -451,13 +507,9 @@ pub fn health(host: &str, port: u16, timeout: Duration) -> Option<u16> {
     w.next()?.parse().ok()
 }
 
-/// Something already accepts connections on the address a server would bind.
+/// Something already accepts connections on an address a server would bind.
 pub fn port_in_use(host: &str, port: u16) -> bool {
-    let h = probe_host(host);
-    match (h, port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
-        Some(addr) => TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok(),
-        None => false,
-    }
+    connect(host, port, Duration::from_millis(500)).is_some()
 }
 
 /// Sends `signal` (TERM, KILL) to `pid` with kill(1).
@@ -478,10 +530,12 @@ pub enum Stopped {
     Killed,
     /// Nothing ran (the record was stale).
     NotRunning,
+    /// The server exited earlier and its pid now runs this other executable, which got no signal.
+    PidReused(String),
 }
 
-/// Stops a recorded server: SIGTERM, wait up to `timeout` for it to exit, then SIGKILL when `force`. Refuses a pid
-/// that runs another executable. Removes the record once the server is gone, which means that its last thread has
+/// Stops a recorded server: SIGTERM, wait up to `timeout` for it to exit, then SIGKILL when `force`. Never signals a
+/// pid that runs another executable. Removes the record once the server is gone, which means that its last thread has
 /// exited and its memory is free: the next server can start at once.
 pub fn stop(rec: &RunRecord, record_path: &Path, timeout: Duration, force: bool) -> Result<Stopped> {
     if rec.container.is_some() {
@@ -492,13 +546,10 @@ pub fn stop(rec: &RunRecord, record_path: &Path, timeout: Duration, force: bool)
             let _ = std::fs::remove_file(record_path);
             return Ok(Stopped::NotRunning);
         }
+        // The server exited earlier and the pid was reused: nothing is signalled.
         Liveness::Other(e) => {
             let _ = std::fs::remove_file(record_path);
-            bail!(
-                "pid {} now runs {e}, not the recorded {}: the server exited earlier and the pid was reused; nothing was signalled, the stale record is removed",
-                rec.pid,
-                rec.exe
-            );
+            return Ok(Stopped::PidReused(e));
         }
         Liveness::Running | Liveness::Exiting => {}
     }
@@ -706,7 +757,8 @@ pub fn disk_check(free: Option<u64>, need: Option<i64>, prepared: bool, out: &Pa
 }
 
 /// Whether process `pid` holds a listening TCP socket on `port`: a LISTEN row of `/proc/<pid>/net/tcp{,6}` whose
-/// inode is one of the process's open descriptors. None when the descriptors cannot be read.
+/// inode is one of the process's open descriptors. A process that has ended listens on nothing. None when the
+/// descriptors of a live process cannot be read.
 fn listens_on(pid: u32, port: u16) -> Option<bool> {
     let mut rows = Vec::new();
     for f in ["tcp", "tcp6"] {
@@ -720,8 +772,40 @@ fn listens_on(pid: u32, port: u16) -> Option<bool> {
             }
         }
     }
-    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(f) => f,
+        // The kernel refuses a zombie's descriptors like another user's, so the refusal alone does not say "alive".
+        Err(_) => return all_threads_exited(pid).then_some(false),
+    };
     Some(fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).any(|t| rows.iter().any(|r| t.as_os_str() == r.as_str())))
+}
+
+/// Who answers a starting container's `/health` with 200.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Nobody, or not with 200.
+    Nobody,
+    /// The container's own server.
+    Own,
+    /// Another process that took the port while the server loaded its weights.
+    Other,
+}
+
+/// One probe of a starting container's `/health`; `pid` is the container's host pid ([`container_pid`]), asked for only
+/// after a 200. That process is docker's init (`--init`) and the server is its child, so both are looked at. A pid that
+/// docker does not name does not count, nor does a process that has ended. Sockets of a live process that cannot be read
+/// count as the container's own, as in [`wait_ready`]: docker with remapped or rootless users runs the server under
+/// another uid, and there a strict answer would leave a working server "not ready" for the whole wait. The price is
+/// that on such a host a service that took the port during the boot reads as ready, until the server fails to bind it
+/// and exits, which `dgxer status` shows (README, The container backend).
+pub fn container_answer(pid: impl FnOnce() -> Option<u32>, host: &str, port: u16, timeout: Duration) -> Answer {
+    if health(host, port, timeout) != Some(200) {
+        return Answer::Nobody;
+    }
+    let Some(init) = pid() else { return Answer::Other };
+    let children = std::fs::read_to_string(format!("/proc/{init}/task/{init}/children")).unwrap_or_default();
+    let mut pids = std::iter::once(init).chain(children.split_whitespace().filter_map(|c| c.parse().ok()));
+    if pids.any(|p| listens_on(p, port).unwrap_or(true)) { Answer::Own } else { Answer::Other }
 }
 
 /// Waits until the child's own `/health` answers 200, the child exits, or `timeout` passes. The server binds its port
@@ -757,6 +841,64 @@ pub fn wait_ready(child: &mut std::process::Child, host: &str, port: u16, timeou
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn health_text_returns_the_code_and_the_servers_status_lines() {
+        // /health's 200 body carries 'waiting for KV pages: ...'; dgxer status prints it under the table.
+        let h = |code, text: &str, kernels: Option<&str>| Some(Health { code, text: text.into(), kernels: kernels.map(Into::into) });
+        assert_eq!(parse_health("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"), h(200, "", None));
+        let r = "HTTP/1.1 200 OK\r\ncontent-length: 34\r\n\r\nwaiting for KV pages: req 7, 12 s";
+        assert_eq!(parse_health(r), h(200, "waiting for KV pages: req 7, 12 s", None));
+        assert_eq!(parse_health("HTTP/1.1 503 Service Unavailable\r\n\r\n"), h(503, "", None));
+        assert_eq!(parse_health("garbage"), None);
+        // v1.7: the kernels' header, under any case; a body line that looks like it is not the header.
+        let r = "HTTP/1.1 200 OK\r\nX-Dgxer-Kernels: qwen4 up to 262144 tokens\r\n\r\ndegraded: x";
+        assert_eq!(parse_health(r), h(200, "degraded: x", Some("qwen4 up to 262144 tokens")));
+        assert_eq!(parse_health("HTTP/1.1 200 OK\r\n\r\nx-dgxer-kernels: no").unwrap().kernels, None);
+    }
+
+    #[test]
+    fn a_name_with_several_addresses_is_reached_on_the_one_that_answers() {
+        // As localhost: ::1 first, where nothing listens, then 127.0.0.1, where the server does.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let addrs = [closed, l.local_addr().unwrap()];
+        assert!(connect_any(addrs, Duration::from_millis(500)).is_some());
+        assert!(connect_any([closed], Duration::from_millis(500)).is_none());
+    }
+
+    #[test]
+    fn a_second_start_of_a_recipe_waits_for_the_first() {
+        let d = tmp("startlock");
+        let first = start_lock(&d, "r").unwrap();
+        assert!(start_lock(&d, "r").unwrap_err().to_string().contains("another dgxer start of recipe r is under way"));
+        start_lock(&d, "other").expect("another recipe has its own lock");
+        assert!(RunRecord::all(&d).is_empty(), "a lock file is no run record");
+        // The server that `dgxer start` execs into does not inherit the lock: exec closes the file.
+        let mut server = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        drop(first);
+        let again = start_lock(&d, "r");
+        let _ = server.kill();
+        let _ = server.wait();
+        again.expect("free while the server runs");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_process_that_has_ended_listens_on_nothing() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert_eq!(listens_on(std::process::id(), port), Some(true));
+        // A zombie (not yet collected), whose descriptors the kernel refuses to show, and then a free pid.
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let t0 = Instant::now();
+        while !all_threads_exited(ended.id()) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(listens_on(ended.id(), port), Some(false), "a zombie");
+        ended.wait().unwrap();
+        assert_eq!(listens_on(ended.id(), port), Some(false), "a free pid");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dgxer-native-test-{name}-{}", std::process::id()));
@@ -903,7 +1045,8 @@ mod tests {
         let other = record_for(child.id(), "/usr/bin/not-the-server");
         assert!(matches!(liveness(&other), Liveness::Other(_)));
         let p2 = other.write(&tmp("rec2")).unwrap();
-        assert!(stop(&other, &p2, Duration::from_secs(1), true).unwrap_err().to_string().contains("nothing was signalled"));
+        assert_eq!(stop(&other, &p2, Duration::from_secs(1), true).unwrap(), Stopped::PidReused(exe.clone()));
+        assert!(!p2.exists());
         assert!(child.try_wait().unwrap().is_none(), "the refused stop must not signal the process");
         // The real record: SIGTERM ends sleep.
         assert_eq!(stop(&rec, &p, Duration::from_secs(5), false).unwrap(), Stopped::Exited);
@@ -1066,6 +1209,41 @@ mod tests {
         let _ = server.kill();
         let _ = server.wait();
         r.expect("the child's own server is ready");
+    }
+
+    #[test]
+    fn a_container_is_ready_only_when_its_own_server_answers() {
+        let probe = |pid: Option<u32>, port| container_answer(|| pid, "127.0.0.1", port, Duration::from_secs(1));
+        // Another service took the port while the container was loading its weights, and its /health answers 200.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || answer_200(l));
+        let mut loading = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let other = probe(Some(loading.id()), port);
+        // docker did not say which process it is: not known to be ours, so not ready yet.
+        let unknown = probe(None, port);
+        let _ = loading.kill();
+        let _ = loading.wait();
+        assert_eq!((other, unknown), (Answer::Other, Answer::Other));
+
+        // The container's process is docker's init; the server is its child, and its 200 counts.
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut init = std::process::Command::new("sh")
+            .args(["-c", "\"$0\" --exact native::tests::health_helper --ignored & c=$!; trap 'kill $c' TERM; wait $c; wait $c"])
+            .arg(std::env::current_exe().unwrap())
+            .env("DGXER_TEST_HEALTH_PORT", free.to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let t0 = Instant::now();
+        let mut got = Answer::Nobody;
+        while got == Answer::Nobody && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+            got = probe(Some(init.id()), free);
+        }
+        let _ = signal(init.id(), "TERM");
+        let _ = init.wait();
+        assert_eq!(got, Answer::Own);
     }
 
     #[test]

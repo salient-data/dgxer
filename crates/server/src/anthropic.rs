@@ -710,7 +710,7 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             return;
         }
         if let Some(e) = &out.error {
-            let kind = if out.unavailable { "overloaded_error" } else { "api_error" };
+            let kind = if out.unavailable { "overloaded_error" } else if out.bad_grammar { "invalid_request_error" } else { "api_error" };
             w.tx.send_event("error", json!({"type": "error", "error": {"type": kind, "message": e}}).to_string());
             return;
         }

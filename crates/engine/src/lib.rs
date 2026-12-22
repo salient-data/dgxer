@@ -32,7 +32,7 @@
 pub mod copy_index;
 pub mod ple_rows;
 mod prefill;
-pub use prefill::{PfTopk, pf_topk_check_totals, pf_topk_choice};
+pub use prefill::{PREFILL_SELECT_ROWS, PfTopk, PrefillCursor, pf_topk_check_totals, pf_topk_choice};
 mod staging;
 pub mod rope;
 pub mod weight_names;
@@ -41,7 +41,7 @@ pub mod round_forward;
 use std::sync::Arc;
 
 use dgx_gpu::{CondKind, Context, DeviceBuffer, Event, Function, GraphExec, HostBuffer, LaunchConfig, Module, Stream, WaitCond, args, sys::CUdeviceptr};
-use dgx_kernels::{dense, names};
+use dgx_kernels::{KernelModule, dense, names};
 use dgx_loader::Weights;
 use dgx_model::{TextConfig, config::LayerType};
 use dgx_moe::{MoeKernels, MoeScratch};
@@ -277,7 +277,7 @@ impl DenseKernels {
 
 impl Kernels {
     /// `dk`: the format of the weights' target dense GEMV entries ([`DenseKernels::of`]).
-    fn load(m: &Arc<Module>, o: &Options, dk: DenseKernels) -> Result<Self> {
+    fn load(m: &Arc<Module>, km: &KernelModule, o: &Options, dk: DenseKernels) -> Result<Self> {
         let f = |n: &std::ffi::CStr| m.function(n);
         let three = |a: [&std::ffi::CStr; 3]| -> Result<[Function; 3]> { Ok([f(a[0])?, f(a[1])?, f(a[2])?]) };
         let (hc_names, hc_smem) = match dk {
@@ -328,7 +328,7 @@ impl Kernels {
                 if ix8 { names::QSA_SELECT_SCORE_IX8 } else { names::QSA_SELECT_SCORE_IX16 },
                 if ix8 { dgx_kernels::QSA_SELECT_SCORE_IX8_SMEM } else { dgx_kernels::QSA_SELECT_SCORE_IX16_SMEM },
                 if kv8 { names::QSA_ATTEND_KV8 } else { names::QSA_ATTEND_KV16 },
-                if kv8 { dgx_kernels::QSA_ATTEND_KV8_SMEM } else { dgx_kernels::QSA_ATTEND_KV16_SMEM },
+                if kv8 { km.attend_kv8_smem } else { km.attend_kv16_smem },
             ),
         };
         let pieces = dgx_kernels::qsa_pieces(o.seq_rows).max(2);
@@ -561,9 +561,18 @@ pub struct StepOut {
     pub lse: Vec<f32>,
 }
 
+/// The record of `module`, one of this build's kernel modules, for an engine with a context of `max_ctx` tokens. The
+/// record follows from the image the module was loaded from, so its sizes are those the kernels were compiled with;
+/// [`KernelModule::check`] confirms it on the module the driver holds.
+fn kernel_module(module: &Arc<Module>, max_ctx: usize) -> Result<&'static KernelModule> {
+    dgx_kernels::loaded(module.image(), module.function(names::QSA_UNION_TEST).is_ok(), max_ctx).map_err(Error::Other)
+}
+
 pub struct Engine {
     pub ctx: Arc<Context>,
     pub module: Arc<Module>,
+    /// The record of `module`: the context it serves and its kernels' sizes.
+    pub kernels: &'static KernelModule,
     pub stream: Stream,
     /// Captures the bodies of the QSA path SWITCH while `stream` captures a forward.
     qsa_branch: Stream,
@@ -639,7 +648,8 @@ impl Engine {
         let max_rows = opts.max_rows;
         let stream = Stream::new(&ctx)?;
         let dk = DenseKernels::of(&weights.manifest);
-        let k = Kernels::load(&module, &opts, dk)?;
+        let kernels = kernel_module(&module, opts.max_ctx)?;
+        let k = Kernels::load(&module, kernels, &opts, dk)?;
         let r = opts.max_rows;
         // Rows of one forward, over all its sequences, up to FWD_MAX_ROWS: the dense kernels take
         // up to 32 per launch and run larger forwards in `dense_piece`-row pieces. QSA attends at
@@ -768,6 +778,7 @@ impl Engine {
         Ok(Self {
             ctx,
             module,
+            kernels,
             stream,
             qsa_branch,
             weights,
@@ -2078,27 +2089,32 @@ mod kernel_load {
     #[ignore = "launches CUDA: run under the GPU lock"]
     fn kernels_load_for_both_kv_formats() {
         let ctx = Context::new(0).unwrap();
-        let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
-        let mut bad = Vec::new();
-        // The FP8 and x2 lines keep their existing text (gssmem/fx-check.py parses them); the bf16 lines follow.
-        for kv_fp8 in [true, false] {
-            for x2 in [false, true] {
-                let o = Options { kv_fp8, ..Options::default() };
-                let r = Kernels::load(&module, &o, if x2 { DenseKernels::X2 } else { DenseKernels::Fp8 });
-                println!("Kernels::load kv_fp8 {kv_fp8} x2 {x2}: {}", match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}") });
-                if r.is_err() {
-                    bad.push((kv_fp8, if x2 { "x2" } else { "fp8" }));
+        for m in dgx_kernels::MODULES {
+            println!("module: {}", m.describe());
+            let module = Module::load(&ctx, m.image()).unwrap();
+            let km = kernel_module(&module, m.max_ctx).unwrap();
+            assert!(std::ptr::eq(km, m));
+            let mut bad = Vec::new();
+            // The FP8 and x2 lines keep their existing text (gssmem/fx-check.py parses them); the bf16 lines follow.
+            for kv_fp8 in [true, false] {
+                for x2 in [false, true] {
+                    let o = Options { kv_fp8, ..Options::default() };
+                    let r = Kernels::load(&module, km, &o, if x2 { DenseKernels::X2 } else { DenseKernels::Fp8 });
+                    println!("Kernels::load kv_fp8 {kv_fp8} x2 {x2}: {}", match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}") });
+                    if r.is_err() {
+                        bad.push((kv_fp8, if x2 { "x2" } else { "fp8" }));
+                    }
                 }
             }
-        }
-        for kv_fp8 in [true, false] {
-            let o = Options { kv_fp8, ..Options::default() };
-            let r = Kernels::load(&module, &o, DenseKernels::Bf16);
-            println!("Kernels::load kv_fp8 {kv_fp8} bf16: {}", match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}") });
-            if r.is_err() {
-                bad.push((kv_fp8, "bf16"));
+            for kv_fp8 in [true, false] {
+                let o = Options { kv_fp8, ..Options::default() };
+                let r = Kernels::load(&module, km, &o, DenseKernels::Bf16);
+                println!("Kernels::load kv_fp8 {kv_fp8} bf16: {}", match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}") });
+                if r.is_err() {
+                    bad.push((kv_fp8, "bf16"));
+                }
             }
+            assert!(bad.is_empty(), "Kernels::load failed for (kv_fp8, dense) {bad:?}");
         }
-        assert!(bad.is_empty(), "Kernels::load failed for (kv_fp8, dense) {bad:?}");
     }
 }

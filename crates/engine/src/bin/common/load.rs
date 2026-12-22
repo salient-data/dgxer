@@ -5,7 +5,6 @@ use std::time::Instant;
 use anyhow::{Context as _, Result};
 use dgx_engine::{Engine, Options, PleRows};
 use dgx_gpu::{Context, Module, Stream};
-use dgx_kernels::FATBIN;
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 
 /// Loads the engine from a packed weight file, with the default checkpoint directory.
@@ -48,8 +47,12 @@ fn engine_from_dgxw_bounded(dir: &std::path::Path, path: &std::path::Path, opts:
         .collect::<dgx_moe::Result<Vec<_>>>()?;
     // DGX_MOE_W4A16, checked here so an invalid value fails before any CUDA call (Prefill::new checks it again).
     let w4a16_line = dgx_moe::prefill::w4a16_line()?;
+    // The kernels for the shortest context that holds this engine's (Qwen4 builds carry two modules).
+    let kernels = dgx_kernels::module_for(opts.max_ctx)
+        .with_context(|| format!("max_ctx {} is above this build's {} tokens", opts.max_ctx, dgx_kernels::CEILING.max_ctx))?;
+    eprintln!("kernels: {}", kernels.describe());
     let ctx = Context::new(0)?;
-    let module = Module::load(&ctx, FATBIN)?;
+    let module = Module::load(&ctx, kernels.image())?;
     let stream = Stream::new(&ctx)?;
     let t0 = Instant::now();
     let (weights, _) = dgx_loader::dgxw::read(&ctx, &stream, path, &rev, false)?;

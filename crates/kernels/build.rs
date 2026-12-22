@@ -1,6 +1,10 @@
 //! Compiles every `kernels/*.cu` file into one sm_121a fatbin and refuses to
 //! produce a crate whose fatbin lacks sm_121a SASS.
 //!
+//! Qwen4's kernels are compiled twice, for contexts up to 262144 tokens and up to 1048576 ([`SHORT_CTX`]): some hold
+//! buffers and loops of the longest context's size, so the kernels for a million tokens cost speed at every length. The
+//! server loads the one its max_model_len needs. `$OUT_DIR/modules.rs` lists the fatbins for `src/lib.rs`.
+//!
 //! Environment:
 //! - `CUDA_HOME` (default `/usr/local/cuda`): toolkit holding `bin/nvcc` and `bin/cuobjdump`.
 //! - `DGX_KERNELS_GENCODE` (default `arch=compute_121a,code=sm_121a`): the
@@ -22,6 +26,8 @@ use std::process::Command;
 
 const DEFAULT_GENCODE: &str = "arch=compute_121a,code=sm_121a";
 const REQUIRED_SASS: &str = "sm_121a";
+/// Models whose kernels are also compiled for a context shorter than their MAX_CTX, and that context in tokens.
+const SHORT_CTX: [(&str, usize); 1] = [("qwen4", 262_144)];
 
 /// The kernel build options `DGX_KERNELS_DEFINES` may set: (name, the file whose `#ifndef` reads it, its value
 /// there when unset).
@@ -61,7 +67,7 @@ fn main() {
         println!("cargo:warning=DGX_KERNELS_DEFINES: nvcc {}", defines.join(" "));
     }
 
-    let model = model_define();
+    let (model_name, model) = model_define();
     println!("cargo:rerun-if-env-changed=DGX_MODEL");
     println!("cargo:rerun-if-changed={}", kernel_dir.join("shapes.def").display());
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -85,23 +91,16 @@ fn main() {
     // Path-independent output: nvcc records the input file's name in the fatbin and, with
     // -lineinfo, each source directory in the line tables. Absolute paths there
     // would name the build machine's user and make the binary depend on where
-    // the tree and the target live. So nvcc runs in OUT_DIR on relative names
+    // the tree and the target live. So nvcc runs in OUT_DIR (the shorter
+    // context's in OUT_DIR/ctx<tokens>) on relative names
     // only: the unity file `dgx_kernels.cu`, and the sources through the
-    // symlink `OUT_DIR/kernels` (the preprocessor keeps the name it was given;
+    // symlink `kernels` beside it (the preprocessor keeps the name it was given;
     // it does not resolve symlinks).
-    let link = out_dir.join("kernels");
-    match fs::symlink_metadata(&link) {
-        Ok(m) if m.file_type().is_symlink() => fs::remove_file(&link).unwrap(),
-        Ok(_) => panic!("{} exists and is not a symlink", link.display()),
-        Err(_) => {}
-    }
-    std::os::unix::fs::symlink(&kernel_dir, &link).unwrap();
     let body: String = sources
         .iter()
         .filter(|p| p.extension().unwrap() == "cu")
         .map(|p| format!("#include \"kernels/{}\"\n", p.file_name().unwrap().to_str().unwrap()))
         .collect();
-    fs::write(out_dir.join("dgx_kernels.cu"), body).unwrap();
 
     // No line tables: -lineinfo puts nvcc's working directory, an absolute path, in
     // the line tables, and nvcc 13.0 has no prefix map for device code. So a
@@ -113,26 +112,61 @@ fn main() {
     if lineinfo {
         println!("cargo:warning=DGX_KERNELS_LINEINFO=1: the kernels carry line tables naming {}", out_dir.display());
     }
-    let fatbin = out_dir.join("dgx_kernels.fatbin");
     let nvcc = cuda_home.join("bin/nvcc");
-    run(Command::new(&nvcc)
-        .current_dir(&out_dir)
-        .arg("-fatbin")
-        .arg(format!("-gencode={gencode}"))
-        .args(["-O3", "-std=c++17", "-Xptxas=-warn-spills"])
-        .args(lineinfo.then_some("-lineinfo"))
-        .arg(&model)
-        .args(&defines)
-        .args(["-I", "kernels", "-o", "dgx_kernels.fatbin", "dgx_kernels.cu"]));
+    let cuobjdump = cuda_home.join("bin/cuobjdump");
+    // Compiles in `dir` (the names inside are the same for every module) and returns the fatbin's path.
+    let compile = |dir: PathBuf, ctx: Option<usize>| -> PathBuf {
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("kernels");
+        match fs::symlink_metadata(&link) {
+            Ok(m) if m.file_type().is_symlink() => fs::remove_file(&link).unwrap(),
+            Ok(_) => panic!("{} exists and is not a symlink", link.display()),
+            Err(_) => {}
+        }
+        std::os::unix::fs::symlink(&kernel_dir, &link).unwrap();
+        fs::write(dir.join("dgx_kernels.cu"), &body).unwrap();
+        run(Command::new(&nvcc)
+            .current_dir(&dir)
+            .arg("-fatbin")
+            .arg(format!("-gencode={gencode}"))
+            .args(["-O3", "-std=c++17", "-Xptxas=-warn-spills"])
+            .args(lineinfo.then_some("-lineinfo"))
+            .arg(&model)
+            .args(ctx.map(|c| format!("-DDGX_KERNELS_MAX_CTX={c}")))
+            .args(&defines)
+            .args(["-I", "kernels", "-o", "dgx_kernels.fatbin", "dgx_kernels.cu"]));
+        let fatbin = dir.join("dgx_kernels.fatbin");
+        check_sass(&cuobjdump, &fatbin);
+        fatbin
+    };
 
-    check_sass(&cuda_home.join("bin/cuobjdump"), &fatbin);
+    // Shortest context first; the last module is the one for the model's own MAX_CTX (kernels/shapes.def).
+    let short = SHORT_CTX.iter().find(|(m, _)| *m == model_name).map(|(_, ctx)| *ctx);
+    std::thread::scope(|s| {
+        let (compile, dir) = (&compile, out_dir.as_path());
+        let other = short.map(|c| s.spawn(move || compile(dir.join(format!("ctx{c}")), Some(c))));
+        compile(out_dir.clone(), None);
+        if let Some(h) = other {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+    });
+    let mut modules: Vec<(String, String)> = short.iter().map(|c| (c.to_string(), format!("ctx{c}/dgx_kernels.fatbin"))).collect();
+    modules.push(("dgx_shapes::MAX_CTX".into(), "dgx_kernels.fatbin".into()));
+    let (mut images, mut records) = (String::new(), String::new());
+    for (i, (ctx, file)) in modules.iter().enumerate() {
+        let len = fs::metadata(out_dir.join(file)).unwrap().len();
+        images += &format!("static IMAGE_{i}: Aligned<[u8; {len}]> = Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\")));\n");
+        records += &format!("    KernelModule::new({ctx}, &IMAGE_{i}),\n");
+    }
+    let doc = "/// This build's kernel modules, the shortest context first; the last holds the model's own MAX_CTX.\n";
+    fs::write(out_dir.join("modules.rs"), format!("{images}{doc}pub static MODULES: &[KernelModule] = &[\n{records}];\n")).unwrap();
 }
 
-/// The nvcc `-DDGX_MODEL=<n>` option for `DGX_MODEL`, numbered as in `kernels/shapes.cuh`.
+/// `DGX_MODEL`, and its nvcc option `-DDGX_MODEL=<n>`, numbered as in `kernels/shapes.cuh`.
 ///
 /// When `DGX_MODEL` is unset or names no known model, the build fails with one line on stderr (exit 1, no panic):
 /// a build never picks a model by default.
-fn model_define() -> String {
+fn model_define() -> (String, String) {
     let v = env::var("DGX_MODEL").unwrap_or_default();
     let n = match v.as_str() {
         "qwen38" => 1,
@@ -143,7 +177,7 @@ fn model_define() -> String {
             std::process::exit(1);
         }
     };
-    format!("-DDGX_MODEL={n}")
+    (v, format!("-DDGX_MODEL={n}"))
 }
 
 fn run(cmd: &mut Command) -> String {

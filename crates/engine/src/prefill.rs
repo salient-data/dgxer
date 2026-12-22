@@ -346,9 +346,32 @@ pub(crate) struct Pass {
     /// [`Engine::pos`] alone.
     packed: bool,
     next: usize,
+    /// Layer `next` is a QSA layer cut by [`prefill_layer_rows`](Engine::prefill_layer_rows): everything before
+    /// its selection and the selection's first rows (this many) are enqueued. None between layers.
+    sub: Option<usize>,
     prof: Option<Prof>,
     /// DGX_MEM_TRACE: MemAvailable samples at the pass's begin, after each layer is enqueued, and at its end.
     mem: Option<memtrace::AvailMin>,
+}
+
+/// Rows per indexer selection group of a prefill pass. A QSA layer scores and selects its rows this many at a
+/// time (the kernels are per row), and [`Engine::prefill_layer_rows`] cuts a layer only between groups, so a cut
+/// layer launches the same kernels over the same rows as an uncut one.
+pub const PREFILL_SELECT_ROWS: usize = SCORE_ROWS;
+
+/// Where the open prefill pass stands ([`Engine::prefill_cursor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillCursor {
+    /// Rows in the pass.
+    pub rows: usize,
+    /// Position of the first sequence's first row.
+    pub pos0: usize,
+    /// The next layer to run.
+    pub next_layer: usize,
+    /// Selection rows of `next_layer` already enqueued (zero unless that layer is cut).
+    pub next_row: usize,
+    /// One sequence: only such a pass's QSA layers can be cut.
+    pub solo: bool,
 }
 
 /// Per-phase timing of a pass (DGX_PREFILL_PROFILE=1): events between phases,
@@ -419,13 +442,15 @@ impl Engine {
         };
         let pf_attend = f(attend)?;
         pf_attend.set_max_dynamic_shared_mem(attend_smem)?;
-        let (pf_topk, pf_topk_smem) = match pf_topk_choice()? {
-            PfTopk::Rc | PfTopk::Check => (f(names::QSA_PF_TOPK)?, 0),
-            PfTopk::Sb => {
-                let k = f(names::QSA_PF_TOPK_SB)?;
-                k.set_max_dynamic_shared_mem(dgx_kernels::QSA_PF_TOPK_SB_SMEM)?;
-                (k, dgx_kernels::QSA_PF_TOPK_SB_SMEM)
-            }
+        let topk_sb = || -> Result<Function> {
+            let k = f(names::QSA_PF_TOPK_SB)?;
+            k.set_max_dynamic_shared_mem(self.kernels.pf_topk_sb_smem)?;
+            Ok(k)
+        };
+        let (pf_topk, pf_topk_smem, pf_topk_sb_check) = match pf_topk_choice()? {
+            PfTopk::Rc => (f(names::QSA_PF_TOPK)?, 0, None),
+            PfTopk::Check => (f(names::QSA_PF_TOPK)?, 0, Some(topk_sb()?)),
+            PfTopk::Sb => (topk_sb()?, self.kernels.pf_topk_sb_smem, None),
         };
         // A bf16 dense pack: its target strip entries are BF16 (the MTP head's stay FP8, dgx_loader::plan).
         let bf16 = self.dk == crate::DenseKernels::Bf16;
@@ -472,7 +497,7 @@ impl Engine {
             pf_score,
             pf_topk,
             pf_topk_smem,
-            pf_topk_sb_check: if pf_topk_choice()? == PfTopk::Check { Some(f(names::QSA_PF_TOPK_SB)?) } else { None },
+            pf_topk_sb_check,
             pf_attend,
             attend_rows,
             attend_smem,
@@ -695,7 +720,7 @@ impl Engine {
         let r = unsafe { self.prefill_start(&mut pf, &tokens, seqs, &list, &mut prof) };
         self.pf = Some(pf);
         r?;
-        self.pass = Some(Pass { n, seqs: list, packed, next: 0, prof, mem });
+        self.pass = Some(Pass { n, seqs: list, packed, next: 0, sub: None, prof, mem });
         Ok(())
     }
 
@@ -744,8 +769,106 @@ impl Engine {
         Ok(())
     }
 
-    /// Runs the open pass's next layer; returns whether layers remain.
+    /// Where the open pass stands; None when no pass is open.
+    pub fn prefill_cursor(&self) -> Option<PrefillCursor> {
+        self.pass.as_ref().map(|p| PrefillCursor {
+            rows: p.n,
+            pos0: p.seqs.first().map_or(0, |s| s.pos0),
+            next_layer: p.next,
+            next_row: p.sub.unwrap_or(0),
+            solo: p.seqs.len() == 1,
+        })
+    }
+
+    /// Whether layer `l` is a QSA (full-attention) layer.
+    pub fn layer_is_qsa(&self, l: usize) -> bool {
+        self.layer_types.get(l) == Some(&LayerType::FullAttention)
+    }
+
+    /// The layer of a prefill pass that waits for the pass's n-gram table rows (PLE); None: the model has no table.
+    pub fn table_layer(&self) -> Option<usize> {
+        self.ple_layer
+    }
+
+    /// Layers per prefill pass.
+    pub fn layer_count(&self) -> usize {
+        self.layer_types.len()
+    }
+
+    /// Records an event on the engine stream, for timing enqueued work without waiting for it.
+    pub fn stream_event(&self) -> Result<dgx_gpu::Event> {
+        let e = dgx_gpu::Event::new(&self.ctx)?;
+        e.record(&self.stream)?;
+        Ok(e)
+    }
+
+    /// Advances the open pass's next layer through row `row_end` of its indexer selection; returns whether layers
+    /// remain. Only a QSA layer of a one-sequence pass is cut: the first call enqueues everything before the
+    /// selection (the input mixer, the in-projection, the QSA prep) and the selection groups below `row_end`; a
+    /// later call the next groups; the call that reaches the pass's last row also enqueues attention and the rest
+    /// of the layer. `row_end` is a multiple of [`PREFILL_SELECT_ROWS`] or at least the pass's rows, and beyond the
+    /// rows already done. Any other layer, and a QSA layer asked for all of its rows at once, runs whole as
+    /// [`prefill_layer`](Self::prefill_layer) runs it.
+    pub fn prefill_layer_rows(&mut self, row_end: usize) -> Result<bool> {
+        let (n, l, solo, sub) = {
+            let p = self.pass.as_ref().ok_or_else(|| Error::Other("no prefill pass open".into()))?;
+            (p.n, p.next, p.seqs.len() == 1, p.sub)
+        };
+        if l >= self.layer_types.len() {
+            return Err(Error::Other(format!("prefill pass at layer {l} of {}", self.layer_types.len())));
+        }
+        if sub.is_none() && (row_end >= n || !solo || !self.layer_is_qsa(l)) {
+            return self.prefill_layer();
+        }
+        let end = row_end.min(n);
+        let start = sub.unwrap_or(0);
+        if end <= start || (end < n && !end.is_multiple_of(SCORE_ROWS)) {
+            return Err(Error::Other(format!("prefill layer {l}: selection rows {start}..{row_end} of {n} (groups of {SCORE_ROWS})")));
+        }
+        let mut pass = self.pass.take().unwrap();
+        let pf = self.pf.take().unwrap();
+        let r = unsafe { self.prefill_layer_part(&pf, &mut pass, l, start, end) };
+        self.pf = Some(pf);
+        if pass.sub.is_none() {
+            pass.next += 1;
+            if let Some(m) = pass.mem.as_mut() {
+                m.add(memtrace::mem_available_kib());
+            }
+        }
+        let more = pass.next < self.layer_types.len();
+        self.pass = Some(pass);
+        r?;
+        Ok(more)
+    }
+
+    /// [`prefill_layer_rows`](Self::prefill_layer_rows)'s cut QSA layer `l` of a one-sequence pass: selection rows
+    /// `start..end`, with the layer's front before the first rows and its back after the last.
+    unsafe fn prefill_layer_part(&mut self, pf: &Prefill, pass: &mut Pass, l: usize, start: usize, end: usize) -> Result<()> {
+        let (n, sq) = (pass.n, pass.seqs[0]);
+        // A failed launch leaves the layer where it stood.
+        unsafe {
+            if pass.sub.is_none() {
+                self.layer_front(pf, n, &pass.seqs, l, &mut pass.prof)?;
+                self.qsa_prep_seq(pf, &sq, pf.qsa_seqs.device_ptr(), l, &mut pass.prof)?;
+                pass.sub = Some(0);
+            }
+            self.qsa_select_seq(pf, &sq, l, start, end, &mut pass.prof)?;
+            pass.sub = Some(end);
+            if end >= n {
+                self.qsa_attend_seq(pf, &sq, l, &mut pass.prof)?;
+                self.layer_back(pf, n, l, &mut pass.prof)?;
+                pass.sub = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the open pass's next layer; returns whether layers remain. A layer that
+    /// [`prefill_layer_rows`](Self::prefill_layer_rows) has cut is finished from where it stands.
     pub fn prefill_layer(&mut self) -> Result<bool> {
+        if self.pass.as_ref().is_some_and(|p| p.sub.is_some()) {
+            return self.prefill_layer_rows(usize::MAX);
+        }
         let mut pass = self.pass.take().ok_or_else(|| Error::Other("no prefill pass open".into()))?;
         let pf = self.pf.take().unwrap();
         let r = unsafe { self.prefill_one_layer(&pf, pass.n, &pass.seqs, pass.next, &mut pass.prof) };
@@ -774,9 +897,17 @@ impl Engine {
 
     /// [`prefill_finish`](Self::prefill_finish) without waiting for the pass or
     /// reading its output: everything is enqueued in stream order, for a prompt
-    /// whose last token the speculative round verifies itself.
+    /// whose last token the speculative round verifies itself. With DGX_PREFILL_PROFILE set it does wait, and prints
+    /// the pass's milliseconds per phase: the server ends its passes here, and only the bench reads `prefill_profile`.
     pub fn prefill_finish_async(&mut self) -> Result<()> {
-        self.prefill_end_pass().map(|_| ())
+        if let Some(p) = self.prefill_end_pass()? {
+            self.sync()?;
+            self.prefill_profile = p.totals()?;
+            let rows = self.pf.as_ref().map_or(0, |p| p.rows);
+            let t: Vec<String> = self.prefill_profile.iter().map(|(k, ms)| format!("{k} {ms:.1}")).collect();
+            eprintln!("prefill profile: rows {rows} ms: {}", t.join(", "));
+        }
+        Ok(())
     }
 
     fn prefill_end_pass(&mut self) -> Result<Option<Prof>> {
@@ -881,59 +1012,78 @@ impl Engine {
         Ok(())
     }
 
-    /// Layer l of the pass.
+    /// Layer l of the pass: its front, its mixer (GDN or QSA) and its back.
     unsafe fn prefill_one_layer(&mut self, pf: &Prefill, n: usize, seqs: &[Seq], l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        unsafe {
+            self.layer_front(pf, n, seqs, l, prof)?;
+            match self.layer_types[l] {
+                LayerType::LinearAttention => {
+                    Prof::mark(prof, self, "gdn")?;
+                    self.prefill_gdn(pf, seqs, l)?
+                }
+                LayerType::FullAttention => self.prefill_qsa(pf, seqs, l, prof)?,
+            }
+            self.layer_back(pf, n, l, prof)
+        }
+    }
+
+    /// The block name of layer l's weights: "gdn" or "qsa".
+    fn layer_blk(&self, l: usize) -> &'static str {
+        match self.layer_types[l] {
+            LayerType::LinearAttention => "gdn",
+            LayerType::FullAttention => "qsa",
+        }
+    }
+
+    /// Layer l up to its mixer: the pending MoE combine and PLE (at the PLE layer), the input mixer (hc_attn) and
+    /// the mixer's in-projection into proj.
+    unsafe fn layer_front(&mut self, pf: &Prefill, n: usize, seqs: &[Seq], l: usize, prof: &mut Option<Prof>) -> Result<()> {
         // Layer l-1's y_moe is pending: X += y_moe 2 sigmoid(inj_mlp / 4). Fused,
         // layer l-1's MoE finalize already combined it and wrote this layer's hc_attn norm
         // outputs, so hc_attn starts at its down GEMM (unless the PLE layer changes X first).
         let fused = self.hc_fused(pf);
         let moe_pending = (l > 0 && !fused).then(|| (pf.y_moe.device_ptr(), pf.inj_mlp.device_ptr()));
-        {
-            if Some(l) == self.ple_layer {
-                Prof::mark(prof, self, "ple")?;
-                // PLE reads and adds into X, so X takes the pending combine first
-                // (the norm outputs are scratch, overwritten by hc_attn).
-                if let Some(p) = moe_pending {
-                    unsafe { self.pf_combine(pf, 0, n, p, &format!("L{l}.hc_attn.norm"))? };
-                }
-                unsafe { self.prefill_ple(pf, n, seqs, l)? };
+        if Some(l) == self.ple_layer {
+            Prof::mark(prof, self, "ple")?;
+            // PLE reads and adds into X, so X takes the pending combine first
+            // (the norm outputs are scratch, overwritten by hc_attn).
+            if let Some(p) = moe_pending {
+                unsafe { self.pf_combine(pf, 0, n, p, &format!("L{l}.hc_attn.norm"))? };
             }
+            unsafe { self.prefill_ple(pf, n, seqs, l)? };
+        }
+        Prof::mark(prof, self, "hc_pre")?;
+        let pending = if Some(l) == self.ple_layer { None } else { moe_pending };
+        let norm_done = fused && l > 0 && Some(l) != self.ple_layer;
+        unsafe { self.pf_hc(pf, n, &format!("L{l}.hc_attn"), pf.inj_attn.device_ptr(), pending, norm_done)? };
+        self.capture_block_in(pf, n, &format!("layers.{l}.attn_hc.block_input"))?;
+        let blk = self.layer_blk(l);
+        Prof::mark(prof, self, "dense in/out")?;
+        unsafe { self.pf_gemm(pf, n, &format!("L{l}.{blk}.in"), pf.block_in.device_ptr(), HID, pf.proj.device_ptr()) }
+    }
+
+    /// Layer l after its mixer: the out-projection of core, the MLP mixer (hc_mlp), the shared expert and the
+    /// routed experts (fused with the next mixer's norm).
+    unsafe fn layer_back(&mut self, pf: &Prefill, n: usize, l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        let fused = self.hc_fused(pf);
+        let blk = self.layer_blk(l);
+        unsafe {
+            // y = core W_out^T; the combine X += y 2 sigmoid(inj_attn / 4) runs in hc_mlp.
+            Prof::mark(prof, self, "dense in/out")?;
+            self.pf_gemm(pf, n, &format!("L{l}.{blk}.out"), pf.core.device_ptr(), CORE, pf.y.device_ptr())?;
             Prof::mark(prof, self, "hc_pre")?;
-            let pending = if Some(l) == self.ple_layer { None } else { moe_pending };
-            let norm_done = fused && l > 0 && Some(l) != self.ple_layer;
-            unsafe { self.pf_hc(pf, n, &format!("L{l}.hc_attn"), pf.inj_attn.device_ptr(), pending, norm_done)? };
-            self.capture_block_in(pf, n, &format!("layers.{l}.attn_hc.block_input"))?;
-            let blk = match self.layer_types[l] {
-                LayerType::LinearAttention => "gdn",
-                LayerType::FullAttention => "qsa",
-            };
-            unsafe {
-                Prof::mark(prof, self, "dense in/out")?;
-                self.pf_gemm(pf, n, &format!("L{l}.{blk}.in"), pf.block_in.device_ptr(), HID, pf.proj.device_ptr())?;
-                match self.layer_types[l] {
-                    LayerType::LinearAttention => {
-                        Prof::mark(prof, self, "gdn")?;
-                        self.prefill_gdn(pf, seqs, l)?
-                    }
-                    LayerType::FullAttention => self.prefill_qsa(pf, seqs, l, prof)?,
-                }
-                // y = core W_out^T; the combine X += y 2 sigmoid(inj_attn / 4) runs in hc_mlp.
-                Prof::mark(prof, self, "dense in/out")?;
-                self.pf_gemm(pf, n, &format!("L{l}.{blk}.out"), pf.core.device_ptr(), CORE, pf.y.device_ptr())?;
-                Prof::mark(prof, self, "hc_pre")?;
-                let attn = (pf.y.device_ptr(), pf.inj_attn.device_ptr());
-                self.pf_hc(pf, n, &format!("L{l}.hc_mlp"), pf.inj_mlp.device_ptr(), Some(attn), false)?;
-                self.capture_block_in(pf, n, &format!("layers.{l}.mlp_hc.block_input"))?;
-                if self.debug_prefill_moe_decode {
-                    self.pf_moe_by_decode(pf, n, l)?;
-                } else {
-                    Prof::mark(prof, self, "moe shared")?;
-                    self.pf_shared_expert(pf, n, l)?;
-                    Prof::mark(prof, self, "moe")?;
-                    // Fused: the next mixer's norm (layer l+1's hc_attn, or the final mixer).
-                    let next = if l + 1 < self.layer_types.len() { format!("L{}.hc_attn.norm", l + 1) } else { "final.hc.norm".to_string() };
-                    self.pf_moe(pf, n, l, fused.then_some(next.as_str()))?;
-                }
+            let attn = (pf.y.device_ptr(), pf.inj_attn.device_ptr());
+            self.pf_hc(pf, n, &format!("L{l}.hc_mlp"), pf.inj_mlp.device_ptr(), Some(attn), false)?;
+            self.capture_block_in(pf, n, &format!("layers.{l}.mlp_hc.block_input"))?;
+            if self.debug_prefill_moe_decode {
+                self.pf_moe_by_decode(pf, n, l)?;
+            } else {
+                Prof::mark(prof, self, "moe shared")?;
+                self.pf_shared_expert(pf, n, l)?;
+                Prof::mark(prof, self, "moe")?;
+                // Fused: the next mixer's norm (layer l+1's hc_attn, or the final mixer).
+                let next = if l + 1 < self.layer_types.len() { format!("L{}.hc_attn.norm", l + 1) } else { "final.hc.norm".to_string() };
+                self.pf_moe(pf, n, l, fused.then_some(next.as_str()))?;
             }
         }
         Ok(())
@@ -1309,6 +1459,15 @@ impl Engine {
 
     /// [`prefill_qsa`](Self::prefill_qsa) of one sequence, its QSA descriptor at `seqs`.
     unsafe fn prefill_qsa_seq(&self, pf: &Prefill, sq: &Seq, seqs: CUdeviceptr, l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        unsafe {
+            self.qsa_prep_seq(pf, sq, seqs, l, prof)?;
+            self.qsa_select_seq(pf, sq, l, 0, sq.n, prof)?;
+            self.qsa_attend_seq(pf, sq, l, prof)
+        }
+    }
+
+    /// The QSA prep of one sequence (q, indexer q, KV and compressed-key append) and its snapshot rings.
+    unsafe fn qsa_prep_seq(&self, pf: &Prefill, sq: &Seq, seqs: CUdeviceptr, l: usize, prof: &mut Option<Prof>) -> Result<()> {
         let qi = self.qsa_index[l].unwrap();
         let p = format!("L{l}.qsa");
         let (n, pos0, snaps) = (sq.n, sq.pos0, sq.snaps);
@@ -1319,10 +1478,6 @@ impl Engine {
         let (ks, vs) = (1f32, 1f32);
         let iq_row = (4 * 128 * if self.opts.ix_fp8 { 1 } else { 2 }) as u64;
         let (qo, iqo) = (ptr16(&pf.q, sq.row0 * dgx_shapes::NQ * dgx_shapes::HEAD_DIM), pf.iq.device_ptr() + sq.row0 as u64 * iq_row);
-        let (scp, sst, mw) = (pf.scores.device_ptr(), pf.score_stride as i32, pf.mask_words as i32);
-        let mp = pf.mask.device_ptr() + (sq.row0 * pf.mask_words * 4) as u64;
-        let (tt, p0) = (n as i32, pos0 as i32);
-        let core = ptr16(&pf.core, sq.row0 * CORE);
         unsafe {
             Prof::mark(prof, self, "qsa prep")?;
             self.stream.launch(&self.k.qsa_prep, &self.pf_cfg((1 + n as u32, 1, 1), 256, 0), &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring])?;
@@ -1332,11 +1487,26 @@ impl Engine {
                 let dst = ptr16(&self.st.snap_ring, qi * RING);
                 self.snap_rows(pf, snaps, pos0, sq.slots(pf), proj, QSA_PROJ, QSA_IK_OFF, 128, 16, 16, dst, nq * RING)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Indexer scores and top-512 selection of one sequence's rows `from..to` (`from` a multiple of SCORE_ROWS),
+    /// for the rows that see more than 512 blocks, SCORE_ROWS rows at a time from row 0 of the sequence (both
+    /// kernels are per row: row r is at pos0 + r).
+    unsafe fn qsa_select_seq(&self, pf: &Prefill, sq: &Seq, l: usize, from: usize, to: usize, prof: &mut Option<Prof>) -> Result<()> {
+        let qi = self.qsa_index[l].unwrap();
+        let (n, pos0) = (sq.n, sq.pos0);
+        let (_, ck, _, tbl, _) = self.qsa_ptrs_at(qi, sq.lane);
+        let iq_row = (4 * 128 * if self.opts.ix_fp8 { 1 } else { 2 }) as u64;
+        let iqo = pf.iq.device_ptr() + sq.row0 as u64 * iq_row;
+        let (scp, sst, mw) = (pf.scores.device_ptr(), pf.score_stride as i32, pf.mask_words as i32);
+        let mp = pf.mask.device_ptr() + (sq.row0 * pf.mask_words * 4) as u64;
+        let to = to.min(n);
+        unsafe {
             Prof::mark(prof, self, "qsa select")?;
-            // Scores and top-512 selection for the rows that see more than 512 blocks,
-            // SCORE_ROWS rows at a time (both kernels are per row: row r is at pos0 + r).
-            let mut r0 = 0;
-            while r0 < n {
+            let mut r0 = from;
+            while r0 < to {
                 let rows = SCORE_ROWS.min(n - r0);
                 let vis_blk = (pos0 + r0 + rows) / 4;
                 if vis_blk > crate::QSA_TOPK {
@@ -1349,7 +1519,7 @@ impl Engine {
                     self.stream.launch(&pf.k.pf_topk, &self.pf_cfg((rows as u32, 1, 1), 256, pf.k.pf_topk_smem), &mut args![scp, sst, tb, pb, mb, mw])?;
                     if let (Some(k), Some(chk)) = (&pf.k.pf_topk_sb_check, &pf.mask_check) {
                         let cp = chk.device_ptr();
-                        self.stream.launch(k, &self.pf_cfg((rows as u32, 1, 1), 256, dgx_kernels::QSA_PF_TOPK_SB_SMEM), &mut args![scp, sst, tb, pb, cp, mw])?;
+                        self.stream.launch(k, &self.pf_cfg((rows as u32, 1, 1), 256, self.kernels.pf_topk_sb_smem), &mut args![scp, sst, tb, pb, cp, mw])?;
                         self.pf_topk_compare(pf, pos0 + r0, rows, sq.row0 + r0, l)?;
                     }
                     if let Some(d) = score_dump() {
@@ -1358,6 +1528,23 @@ impl Engine {
                 }
                 r0 += rows;
             }
+        }
+        Ok(())
+    }
+
+    /// Attention of all of one sequence's rows into core, over the masks its selection wrote.
+    unsafe fn qsa_attend_seq(&self, pf: &Prefill, sq: &Seq, l: usize, prof: &mut Option<Prof>) -> Result<()> {
+        let qi = self.qsa_index[l].unwrap();
+        let (n, pos0) = (sq.n, sq.pos0);
+        let (kv, _, _, tbl, _) = self.qsa_ptrs_at(qi, sq.lane);
+        let (proj, stride) = (ptr16(&pf.proj, sq.row0 * QSA_PROJ), QSA_PROJ as i32);
+        let (ks, vs) = (1f32, 1f32);
+        let qo = ptr16(&pf.q, sq.row0 * dgx_shapes::NQ * dgx_shapes::HEAD_DIM);
+        let mw = pf.mask_words as i32;
+        let mp = pf.mask.device_ptr() + (sq.row0 * pf.mask_words * 4) as u64;
+        let (tt, p0) = (n as i32, pos0 as i32);
+        let core = ptr16(&pf.core, sq.row0 * CORE);
+        unsafe {
             Prof::mark(prof, self, "qsa attend")?;
             self.stream.launch(
                 &pf.k.pf_attend,

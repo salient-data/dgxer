@@ -204,6 +204,11 @@ V11=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973
 (SEED_VERSIONS="v1.1 v1.1.1" SEED_CURRENT=v1.1.1 SEED_PREVIOUS=v1.1 SEED_MODELS="qwen4 qwen38" check dry-uninstall 0 --dry-run --uninstall)
 check dry-uninstall-nothing 0 --dry-run --uninstall
 
+# A dry run has installed and fetched nothing, so it must not say that dgxer is installed, nor what the release holds.
+# (Each dry case's output equals its golden file, checked above.)
+claims=$(grep -lE 'dgxer v[0-9.]+ is installed|has no dgxer command|^Next: |^Uninstalled|^Rolled back' "$GOLDEN"/dry-*.out || true)
+if [ -z "$claims" ]; then pass dry-claims-nothing; else bad dry-claims-nothing "a dry run speaks as if it had installed: $(echo "$claims" | sed 's#.*/##' | tr '\n' ' ')"; fi
+
 # A binary from the install is running: install, rollback and uninstall all refuse (the dgxer update safety rule).
 (SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 SEED_RUNNING=1 check refuse-running-upgrade 1 --dry-run --version v1.1.1)
 (SEED_VERSIONS="v1.1 v1.1.1" SEED_CURRENT=v1.1.1 SEED_PREVIOUS=v1.1 SEED_RUNNING=1 check refuse-running-rollback 1 --dry-run --rollback)

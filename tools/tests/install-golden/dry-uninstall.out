@@ -10,5 +10,5 @@ would run: rm -f <W>/home/.local/bin/dgx-weights
 would run: rm -f <W>/home/.local/bin/dgx-weights-qwen38
 would run: rm -f <W>/home/.local/bin/dgx-weights-qwen4
 would run: rm -rf <W>/home/.local/share/dgxer
-Uninstalled. Rust (rustup self uninstall) and downloaded models (the Hugging Face cache) are left as they were.
+Dry run finished; nothing was removed.
 rc=0

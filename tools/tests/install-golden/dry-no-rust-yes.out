@@ -32,10 +32,5 @@ would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-serve-cuda 
 would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-weights <W>/home/.local/bin/dgx-weights-qwen4
 would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-weights <W>/home/.local/bin/dgx-weights
 
-dgxer v1.6 is installed in <W>/home/.local/share/dgxer/versions/v1.6, linked from <W>/home/.local/bin.
-Add <W>/home/.local/bin to PATH, for example: export PATH="<W>/home/.local/bin:$PATH"
-This release has no dgxer command. Its README (<W>/home/.local/share/dgxer/versions/v1.6/src/README.md) prepares the weights and
-serves them with Docker images built from that source tree; this script did not build the images.
-Give each request "max_tokens": 2048 or more: at the default reasoning effort, thinking counts toward max_tokens.
-This script downloaded no model.
+Dry run finished; nothing was changed. Without --dry-run this installs dgxer v1.6 in <W>/home/.local/share/dgxer/versions/v1.6, linked from <W>/home/.local/bin.
 rc=0

@@ -1,26 +1,105 @@
-//! The engine's CUDA kernels, compiled by `build.rs` into one sm_121a fatbin
-//! and embedded in the binary. Load [`FATBIN`] with `cuModuleLoadData` and
-//! resolve kernels by the `extern "C"` names in [`names`].
+//! The engine's CUDA kernels, compiled by `build.rs` into sm_121a fatbins
+//! and embedded in the binary: one for Qwen3.8, two for Qwen4 ([`MODULES`]). Load the one for the context
+//! ([`module_for`]) with `cuModuleLoadData` and resolve kernels by the `extern "C"` names in [`names`].
+
+pub mod qsa_union_ref;
 
 #[repr(C, align(64))]
 struct Aligned<T: ?Sized>(T);
 
-static FATBIN_ALIGNED: &Aligned<[u8]> =
-    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/dgx_kernels.fatbin")));
+/// The kernels compiled for contexts up to [`max_ctx`](Self::max_ctx) tokens, with every size of theirs that depends on
+/// that limit. Code that launches such a kernel takes the size from the record of the module it loaded ([`module_of`]):
+/// `dgx_shapes::MAX_CTX` is only the longest context the build serves.
+pub struct KernelModule {
+    /// The longest context these kernels serve (MAX_CTX in their build).
+    pub max_ctx: usize,
+    /// Dynamic shared memory of `qsa_attend_kv8*` and `qsa_attend_kv16*`; set like [`GDN_STEP_SMEM`].
+    pub attend_kv8_smem: u32,
+    pub attend_kv16_smem: u32,
+    /// Dynamic shared memory of `qsa_pf_topk_sb` (SB_SMEM in qsa_prefill.cu): SB_CAP 2816 u64 candidate slots, the
+    /// SB_WORDS = MAX_CTX / 4 / 32 mask words, 260 histogram ints, 8 warp ints and 64 bytes.
+    pub pf_topk_sb_smem: u32,
+    /// Whether the module holds the union's test kernels (`qsa_union_test`, `qsa_union_bitmap_test`,
+    /// `qsa_union_bitmap_1m_test`): only with the 32-bit attend (qsa.cu, DGX_QSA_U16_IDS).
+    pub union_tests: bool,
+    image: &'static Aligned<[u8]>,
+}
 
-/// The fatbin image, 64-byte aligned as `cuModuleLoadData` expects.
-pub static FATBIN: &[u8] = &FATBIN_ALIGNED.0;
+impl KernelModule {
+    const fn new(max_ctx: usize, image: &'static Aligned<[u8]>) -> Self {
+        let m = Self {
+            max_ctx,
+            attend_kv8_smem: qsa_attend_smem(1, max_ctx) as u32,
+            attend_kv16_smem: qsa_attend_smem(2, max_ctx) as u32,
+            pf_topk_sb_smem: (2816 * 8 + (max_ctx / 4 / 32) * 4 + 260 * 4 + 8 * 4 + 64) as u32,
+            union_tests: max_ctx > U16_IDS_CTX,
+            image,
+        };
+        assert!(
+            m.attend_kv8_smem <= SMEM_OPTIN && m.attend_kv16_smem <= SMEM_OPTIN && m.pf_topk_sb_smem <= SMEM_OPTIN,
+            "a dynamic shared memory size above the per-block opt-in limit"
+        );
+        m
+    }
+
+    /// The fatbin image, 64-byte aligned as `cuModuleLoadData` expects.
+    pub fn image(&self) -> &'static [u8] {
+        &self.image.0
+    }
+
+    /// What the server logs and `/health` names.
+    pub fn describe(&self) -> String {
+        format!("{} up to {} tokens", dgx_shapes::MODEL, self.max_ctx)
+    }
+
+    /// Whether an engine with a context of `max_ctx` tokens can run on this module, where `has_union_test` says whether
+    /// the module the driver loaded holds `qsa_union_test`. The kernels and their sizes come in pairs, and a kernel
+    /// launched with the other module's sizes would write past its shared memory: so an engine checks this at start.
+    pub fn check(&self, max_ctx: usize, has_union_test: bool) -> Result<(), String> {
+        if has_union_test != self.union_tests {
+            return Err(format!("the loaded kernels are not the ones for {} (their sizes would be wrong)", self.describe()));
+        }
+        if max_ctx > self.max_ctx {
+            return Err(format!("max_ctx {max_ctx} is above what the loaded kernels serve ({})", self.describe()));
+        }
+        Ok(())
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
+/// The module with the longest context: every kernel this build has, tests included.
+pub static CEILING: &KernelModule = MODULES.last().unwrap();
+/// [`CEILING`]'s image, for the tests, the packer and the benchmarks.
+pub static FATBIN: &[u8] = &CEILING.image.0;
+
+/// The module for a context of `max_ctx` tokens: the shortest that serves it. None above `dgx_shapes::MAX_CTX`.
+pub fn module_for(max_ctx: usize) -> Option<&'static KernelModule> {
+    MODULES.iter().find(|m| max_ctx <= m.max_ctx)
+}
+
+/// The record of the module loaded from the image at address `image` (`dgx_gpu::Module::image`). None: the image is none
+/// of this build's.
+pub fn module_of(image: usize) -> Option<&'static KernelModule> {
+    MODULES.iter().find(|m| m.image.0.as_ptr() as usize == image)
+}
+
+/// The record of a loaded module for an engine with a context of `max_ctx` tokens: [`module_of`] its image's address,
+/// then [`KernelModule::check`] against the module the driver holds (`has_union_test`).
+pub fn loaded(image: usize, has_union_test: bool, max_ctx: usize) -> Result<&'static KernelModule, String> {
+    let m = module_of(image).ok_or("the loaded kernels are not one of this build's modules")?;
+    m.check(max_ctx, has_union_test)?;
+    Ok(m)
+}
+
+/// The longest context the attend with 16-bit block ids serves: 65,536 blocks of 4 tokens (qsa.cu, DGX_QSA_U16_IDS).
+const U16_IDS_CTX: usize = 262_144;
 
 /// Dynamic shared memory of `gdn_step`, above the 48 KB default: set it with
 /// `Function::set_max_dynamic_shared_mem` once after loading.
 pub const GDN_STEP_SMEM: u32 = 74752;
 /// Dynamic shared memory of the QSA prefill kernels (qsa_prefill.cu: SC_SMEM, AttLayout<KV>::SMEM).
 pub const QSA_PF_SCORE_SMEM: u32 = 52224;
-/// Dynamic shared bytes of `qsa_pf_topk_sb` (SB_SMEM in qsa_prefill.cu): SB_CAP 2816 u64 candidate slots, the
-/// SB_WORDS = MAX_CTX / 4 / 32 mask words, 260 histogram ints, 8 warp ints and 64 bytes. It follows MAX_CTX, not the
-/// model: 22528 + 8192 + 1040 + 32 + 64 = 31856 for both models at MAX_CTX 262144.
-pub const QSA_PF_TOPK_SB_SMEM: u32 = (2816 * 8 + (dgx_shapes::MAX_CTX / 4 / 32) * 4 + 260 * 4 + 8 * 4 + 64) as u32;
-const _: () = assert!(dgx_shapes::MAX_CTX != 262144 || QSA_PF_TOPK_SB_SMEM == 31856, "qsa_pf_topk_sb shared memory mirror");
 
 /// `AttLayout<KV>::SMEM` of qsa_prefill.cu for `rows` query rows per CTA (AttCfg::ROWS) and `esz` bytes per KV
 /// element: Q_BYTES + K_BYTES + V_BYTES + 4096, with Q_BYTES = rows * GROUP * (HEAD_DIM + 8) * 2,
@@ -41,16 +120,23 @@ pub const PLE_PF_KV_SMEM: u32 = 67584;
 pub const GDN_CHUNK_SMEM: u32 = 89856;
 /// `AttendSmem<KV>::BYTES` of qsa.cu for `kv_bytes` bytes per KV element (1: FP8, BATCH 192, 3 stages; 2: BF16,
 /// BATCH 96, 2 stages), field by field: the staged K | V tokens, the P and ALPHA tables (LMT m-tiles of 16 rows,
-/// P_STRIDE 40), the ATT_ROWS x 512 u16 selections, the MAX_CTX / 4 / 32 word block bitmap, and the per-batch tables.
-const fn qsa_attend_smem(kv_bytes: usize) -> usize {
+/// P_STRIDE 40), the ATT_ROWS x 512 selected block ids, and the per-batch tables. The ids are u32 and the union's
+/// bitmap lives in the staging ring (see [`qsa_union_ref`]), except in kernels for `max_ctx` up to [`U16_IDS_CTX`]
+/// tokens, whose attend has u16 ids and a bitmap of max_ctx / 4 / 32 words after them (qsa_attend_u16.cuh).
+/// Bytes for FP8 and BF16: Qwen3.8 (LMT 7, u16 ids) 90140 and 99820; Qwen4 (LMT 5) 87452 and 97132 with u16 ids, 88476
+/// and 98156 with u32 ids.
+const fn qsa_attend_smem(kv_bytes: usize, max_ctx: usize) -> usize {
     let (batch, stages) = if kv_bytes == 1 { (192, 3) } else { (96, 2) };
     let rowb = 2 * dgx_shapes::HEAD_DIM * kv_bytes + 16;
     let lmt = QSA_QROWS.div_ceil(16);
     let p = stages * 32 * rowb;
     let alpha = p + lmt * 16 * 40 * 2;
     let sel = alpha + lmt * 16 * 4;
-    let map = sel + QSA_ATTEND_ROWS * 512 * 2;
-    let ublk = map + (dgx_shapes::MAX_CTX / 4 / 32) * 4;
+    let ublk = if max_ctx <= U16_IDS_CTX {
+        sel + QSA_ATTEND_ROWS * 512 * 2 + max_ctx / 4 / 32 * 4
+    } else {
+        sel + QSA_ATTEND_ROWS * 512 * 4
+    };
     let off = ublk + batch * 4;
     let tmask = off + batch * 4 * 8;
     let tm = tmask + batch * 4 * 2;
@@ -62,12 +148,19 @@ const fn qsa_attend_smem(kv_bytes: usize) -> usize {
     let warp = rows + 3 * QSA_ATTEND_ROWS * 4;
     warp + 33 * 4 + 12
 }
-/// Dynamic shared memory of `qsa_attend_kv8` and `qsa_attend_kv16`; set like [`GDN_STEP_SMEM`]. Qwen3.8 (LMT 7):
-/// 90140 and 99820. Qwen4 (LMT 5, two m-tiles of 1344 bytes fewer): 87452 and 97132.
-pub const QSA_ATTEND_KV8_SMEM: u32 = qsa_attend_smem(1) as u32;
-pub const QSA_ATTEND_KV16_SMEM: u32 = qsa_attend_smem(2) as u32;
-const _: () = assert!(QSA_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 87452 } else { 90140 }, "qsa_attend (fp8) shared memory mirror");
-const _: () = assert!(QSA_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 97132 } else { 99820 }, "qsa_attend (bf16) shared memory mirror");
+const _: () = assert!(qsa_union_ref::ATT_ROWS == QSA_ATTEND_ROWS, "the union model's rows are the attend's");
+/// The ring (the staged K | V tokens, the first region of the attend's shared memory) holds the union's bitmap and
+/// split tables between the Q fragment loads and the first batch: FP8 3 x 32 x 528 = 50688, BF16 2 x 32 x 1040 = 66560.
+const _: () = assert!(3 * 32 * (2 * dgx_shapes::HEAD_DIM + 16) >= qsa_union_ref::UNION_RING_BYTES
+    && 2 * 32 * (4 * dgx_shapes::HEAD_DIM + 16) >= qsa_union_ref::UNION_RING_BYTES, "the union fits the idle ring");
+/// Dynamic shared memory of `qsa_union_test`: the ids, the union's ring bytes, the row constants and the scan.
+pub const QSA_UNION_TEST_SMEM: u32 = (qsa_union_ref::ATT_ROWS * 512 * 4 + qsa_union_ref::UNION_RING_BYTES + 240) as u32;
+/// Dynamic shared memory of `qsa_union_bitmap_test`: the ids (in the earlier harness's ATT_ROWS x 512 + 16 slots), the
+/// MAX_CTX / 4 / 32 word bitmap, two 256-entry batch tables, the row constants and the scan.
+pub const QSA_UNION_BITMAP_TEST_SMEM: u32 = ((qsa_union_ref::ATT_ROWS * 512 + 16) * 4 + dgx_shapes::MAX_CTX / 4 / 32 * 4 + 2288) as u32;
+/// Dynamic shared memory of `qsa_union_bitmap_1m_test`: the ids, the 1M-token bitmap, the batch tables, the row
+/// constants and the scan.
+pub const QSA_UNION_BITMAP_1M_TEST_SMEM: u32 = (qsa_union_ref::ATT_ROWS * 512 * 4 + qsa_union_ref::UNION_MAP_WORDS * 4 + 2288) as u32;
 /// GB10's per-block opt-in shared memory (CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN; `pf_gemm_*` sets
 /// exactly this much). A kernel's static shared memory counts against it too. tests/smem_fit.rs adds it on the CPU
 /// from `cuobjdump -res-usage` for every kernel of [`raised_smem`]; tests/smem_limits.rs reads both from the device
@@ -75,9 +168,9 @@ const _: () = assert!(QSA_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 97132 } 
 /// dynamic size that cannot fit at all.
 pub const SMEM_OPTIN: u32 = 101_376;
 const _: () = assert!(
-    QSA_ATTEND_KV8_SMEM <= SMEM_OPTIN && QSA_ATTEND_KV16_SMEM <= SMEM_OPTIN && GDN_STEP_SMEM <= SMEM_OPTIN
+    GDN_STEP_SMEM <= SMEM_OPTIN
         && GDN_CHUNK_SMEM <= SMEM_OPTIN && QSA_PF_SCORE_SMEM <= SMEM_OPTIN && QSA_PF_ATTEND_KV8_SMEM <= SMEM_OPTIN
-        && QSA_PF_ATTEND_KV16_SMEM <= SMEM_OPTIN && QSA_PF_TOPK_SB_SMEM <= SMEM_OPTIN && PLE_PF_KV_SMEM <= SMEM_OPTIN
+        && QSA_PF_ATTEND_KV16_SMEM <= SMEM_OPTIN && PLE_PF_KV_SMEM <= SMEM_OPTIN
         && QSA_SELECT_SCORE_IX8_SMEM <= SMEM_OPTIN && QSA_SELECT_SCORE_IX16_SMEM <= SMEM_OPTIN,
     "a dynamic shared memory size above the per-block opt-in limit"
 );
@@ -88,11 +181,11 @@ pub const SMEM_RESERVED: u32 = 1024;
 /// The `cuobjdump` of the toolkit that compiled [`FATBIN`].
 pub const CUOBJDUMP: &str = env!("DGX_KERNELS_CUOBJDUMP");
 
-/// Every kernel whose dynamic shared memory the engine raises above the 48 KB default, with the size the engine
+/// Every kernel of `m` whose dynamic shared memory the engine raises above the 48 KB default, with the size the engine
 /// sets. Both KV formats are listed, whichever one the engine runs. Sizes the engine computes from its options
 /// (hc_pre, the decode ple_kv kernels) are not listed: an engine load covers them. tests/smem_fit.rs checks each
 /// against [`SMEM_OPTIN`] on the CPU, tests/smem_limits.rs on the device.
-pub fn raised_smem() -> Vec<(&'static std::ffi::CStr, u32)> {
+pub fn raised_smem(m: &KernelModule) -> Vec<(&'static std::ffi::CStr, u32)> {
     use prefill as pfk;
     let mut list = vec![
         (names::GDN_STEP, GDN_STEP_SMEM),
@@ -104,7 +197,7 @@ pub fn raised_smem() -> Vec<(&'static std::ffi::CStr, u32)> {
         (names::QSA_PF_SCORE_IX16, QSA_PF_SCORE_SMEM),
         (names::QSA_PF_ATTEND_KV8, QSA_PF_ATTEND_KV8_SMEM),
         (names::QSA_PF_ATTEND_KV16, QSA_PF_ATTEND_KV16_SMEM),
-        (names::QSA_PF_TOPK_SB, QSA_PF_TOPK_SB_SMEM),
+        (names::QSA_PF_TOPK_SB, m.pf_topk_sb_smem),
         (names::PF_GEMM_BF16, pfk::GEMM_SMEM_BYTES),
         (names::PF_GEMM_SWIGLU, pfk::GEMM_SMEM_BYTES),
         (names::PF_HC_DOWN, pfk::GEMM_SMEM_BYTES),
@@ -117,8 +210,8 @@ pub fn raised_smem() -> Vec<(&'static std::ffi::CStr, u32)> {
         (names::QSA_ATTEND_KV8_P4, names::QSA_ATTEND_KV16_P4),
         (names::QSA_ATTEND_KV8_GS, names::QSA_ATTEND_KV16_GS),
     ] {
-        list.push((kv8, QSA_ATTEND_KV8_SMEM));
-        list.push((kv16, QSA_ATTEND_KV16_SMEM));
+        list.push((kv8, m.attend_kv8_smem));
+        list.push((kv16, m.attend_kv16_smem));
     }
     if !dgx_shapes::PLE_BF16 {
         list.push((names::PLE_PF_KV_NVFP4, PLE_PF_KV_SMEM));
@@ -451,7 +544,7 @@ pub mod names {
     /// grid T x 256
     pub const QSA_PF_TOPK: &CStr = c"qsa_pf_topk";
     /// Opt-in one-pass variant of `qsa_pf_topk`: the same masks from one pass; grid T x 256,
-    /// [`QSA_PF_TOPK_SB_SMEM`](super::QSA_PF_TOPK_SB_SMEM) bytes
+    /// [`KernelModule::pf_topk_sb_smem`](super::KernelModule::pf_topk_sb_smem) bytes
     pub const QSA_PF_TOPK_SB: &CStr = c"qsa_pf_topk_sb";
     /// grid (ceil(T / 8), 2) x 256, [`QSA_PF_ATTEND_KV8_SMEM`](super::QSA_PF_ATTEND_KV8_SMEM) bytes
     pub const QSA_PF_ATTEND_KV8: &CStr = c"qsa_pf_attend_kv8";
@@ -481,7 +574,7 @@ pub mod names {
     /// `qsa_attend_*(const bf16* q, const bf16* proj /*gate*/, int stride, const int4* seqs, const int* table,
     /// int table_width, const KV* kv, const int* sel, const int* n_sel, float k_scale, float v_scale,
     /// float* part /*QSA_ATTEND_PART_PER_SEQ floats per sequence*/, bf16* out)`; grid (24, 2, n_seq) x 256,
-    /// [`QSA_ATTEND_KV8_SMEM`](super::QSA_ATTEND_KV8_SMEM) / [`QSA_ATTEND_KV16_SMEM`](super::QSA_ATTEND_KV16_SMEM)
+    /// [`KernelModule::attend_kv8_smem`](super::KernelModule::attend_kv8_smem) / `attend_kv16_smem`
     /// bytes of dynamic shared memory. At most 9 rows per sequence; reads each block of the union of the rows'
     /// selections once per kv head and writes 24 partial results; `qsa_attend_merge` finishes into `out`.
     pub const QSA_ATTEND_KV8: &CStr = c"qsa_attend_kv8";
@@ -495,6 +588,15 @@ pub mod names {
     /// sequence (copy windows up to 31 drafts).
     pub const QSA_ATTEND_KV8_P4: &CStr = c"qsa_attend_kv8_p4";
     pub const QSA_ATTEND_KV16_P4: &CStr = c"qsa_attend_kv16_p4";
+    /// Test entry points of the attend's union: `(const int* sel /*[R][512]*/, const int* n_sel, int R, int pos0,
+    /// int* out /*[1 + U]*/, u64* clk /*[4] or null*/)`, 256 threads, any grid (CTA x takes split x % 24; y == z == 0
+    /// writes), positions up to 1M tokens. `qsa_union_test` is the union qsa_attend runs (dynamic shared memory
+    /// [`QSA_UNION_TEST_SMEM`]); `_bitmap_test` is the union it ran before, with its MAX_CTX map, for equality and
+    /// timing below MAX_CTX ([`QSA_UNION_BITMAP_TEST_SMEM`]); `_bitmap_1m_test` is the same union with a 1M-token map
+    /// ([`QSA_UNION_BITMAP_1M_TEST_SMEM`]). Raise a function's limit before launching it above 48 KiB.
+    pub const QSA_UNION_TEST: &CStr = c"qsa_union_test";
+    pub const QSA_UNION_BITMAP_1M_TEST: &CStr = c"qsa_union_bitmap_1m_test";
+    pub const QSA_UNION_BITMAP_TEST: &CStr = c"qsa_union_bitmap_test";
     /// `qsa_attend_merge(const float* part, const bf16* proj /*gate*/, int stride, const int4* seqs, float v_scale,
     /// bf16* out /*[rows][24][256]*/)`; grid (108, 2, n_seq) x 256. Runs after `qsa_attend_*` on the same `part`.
     pub const QSA_ATTEND_MERGE: &CStr = c"qsa_attend_merge";
@@ -548,6 +650,52 @@ mod tests {
     #[test]
     fn fatbin_is_embedded() {
         // Fatbin wrapper magic 0xBA55ED50, little-endian.
-        assert_eq!(&super::FATBIN[..4], &[0x50, 0xED, 0x55, 0xBA]);
+        for m in super::MODULES {
+            assert_eq!(&m.image()[..4], &[0x50, 0xED, 0x55, 0xBA], "{}", m.describe());
+        }
+    }
+
+    /// The shared memory each module's kernels are compiled for: the numbers of the static_asserts in kernels/qsa.cu
+    /// and kernels/qsa_prefill.cu.
+    #[test]
+    fn module_records_hold_the_kernels_sizes() {
+        let got: Vec<_> = super::MODULES.iter().map(|m| (m.max_ctx, m.attend_kv8_smem, m.attend_kv16_smem, m.pf_topk_sb_smem, m.union_tests)).collect();
+        let want: &[(usize, u32, u32, u32, bool)] = if dgx_shapes::IS_QWEN4 {
+            &[(262_144, 87_452, 97_132, 31_856, false), (1_048_576, 88_476, 98_156, 56_432, true)]
+        } else {
+            &[(262_144, 90_140, 99_820, 31_856, false)]
+        };
+        assert_eq!(got, want);
+        assert_eq!(super::CEILING.max_ctx, dgx_shapes::MAX_CTX);
+    }
+
+    #[test]
+    fn the_context_picks_the_module() {
+        let pick = |ctx: usize| super::module_for(ctx).map(|m| m.max_ctx);
+        for ctx in [1, 4096, 262_143, 262_144] {
+            assert_eq!(pick(ctx), Some(262_144), "context {ctx}");
+        }
+        let above = dgx_shapes::IS_QWEN4.then_some(1_048_576);
+        assert_eq!((pick(262_145), pick(1_048_576), pick(1_048_577)), (above, above, None));
+        // The record follows the image, wherever the module came from; an image of another build has none.
+        for m in super::MODULES {
+            assert!(std::ptr::eq(super::module_of(m.image().as_ptr() as usize).unwrap(), m));
+        }
+        assert!(super::module_of(super::FATBIN.as_ptr() as usize + 64).is_none());
+    }
+
+    #[test]
+    fn a_module_with_the_others_sizes_is_refused() {
+        for m in super::MODULES {
+            assert_eq!(m.check(m.max_ctx, m.union_tests), Ok(()));
+            let e = m.check(m.max_ctx, !m.union_tests).unwrap_err();
+            assert!(e.contains("their sizes would be wrong") && e.contains(&m.describe()), "{e}");
+            let e = m.check(m.max_ctx + 1, m.union_tests).unwrap_err();
+            assert!(e.contains(&format!("max_ctx {} is above", m.max_ctx + 1)), "{e}");
+            let image = m.image().as_ptr() as usize;
+            assert!(std::ptr::eq(super::loaded(image, m.union_tests, m.max_ctx).unwrap(), m));
+            assert!(super::loaded(image, !m.union_tests, m.max_ctx).is_err() && super::loaded(image, m.union_tests, m.max_ctx + 1).is_err());
+        }
+        assert!(super::loaded(1, true, 4096).is_err_and(|e| e.contains("not one of this build's modules")));
     }
 }

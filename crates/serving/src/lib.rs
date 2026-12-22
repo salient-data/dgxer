@@ -50,6 +50,10 @@ pub use ple_watch::EXIT_PLE_FAILED;
 pub use robust::EXIT_WORKER_RESET_FAILED;
 pub use worker::{SpecConfig, WorkerConfig};
 
+/// Seconds admission keeps backfilling later requests that fit ahead of a front request waiting for KV
+/// pages; after that nothing is admitted ahead of it. dgx-serve-cuda's startup `kv renewal` line names it.
+pub const KV_BACKFILL_WINDOW_S: u64 = 60;
+
 /// The production speculative-round settings for the checkpoint at `dir` (its
 /// RoPE base): MultiRound's own rule, drafts up to 8 deep with the 0.7
 /// confidence stop for every lane. A round's rows are capped by DGX_ROUND_ROWS
@@ -130,9 +134,16 @@ pub(crate) struct Counts {
     /// The PLE reader's failure cell, set once the engine is built. A recorded failure is fatal: `/health` is
     /// unhealthy, submissions are refused, and the process exits ([`ple_watch`]).
     pub ple: std::sync::OnceLock<Arc<dgx_ple::ReaderFailure>>,
+    /// The front request admission has deferred for KV pages, and since when (None: no deferral).
+    pub kv_wait: Mutex<Option<(RequestId, std::time::Instant)>>,
 }
 
 impl Counts {
+    /// The worker starts (Some) or ends (None) a deferral of the front request for KV pages.
+    pub(crate) fn kv_wait_since(&self, id: Option<RequestId>) {
+        *self.kv_wait.lock().unwrap() = id.map(|id| (id, std::time::Instant::now()));
+    }
+
     /// The recorded PLE reader failure, if any.
     pub(crate) fn ple_failure(&self) -> Option<String> {
         self.ple.get().and_then(|f| f.get()).map(str::to_string)
@@ -149,6 +160,8 @@ pub struct CudaEngine {
     /// queue ([`WorkerConfig::queue`]).
     queue: WaitQueue,
     desc: String,
+    /// The loaded kernel module, from its record (`dgx_kernels::KernelModule::describe`).
+    kernels: String,
 }
 
 impl CudaEngine {
@@ -194,7 +207,7 @@ impl CudaEngine {
             if let Err(e) = ple_watch::spawn_exit_watch(failure, ple_watch::EXIT_GRACE, move || table.release_waits(), |code| std::process::exit(code)) {
                 eprintln!("dgx-engine: could not start the PLE exit watch: {e}");
             }
-            let _ = ready_tx.send(Ok(desc));
+            let _ = ready_tx.send(Ok((desc, eng.kernels.describe())));
             if let Err(e) = worker::run(eng, rx, c.clone(), cfg) {
                 if let Some(why) = c.ple_failure() {
                     // The worker stopped on an error and the reader has failed: the failure is the cause.
@@ -210,8 +223,8 @@ impl CudaEngine {
                 eprintln!("dgx-engine worker stopped: {e:#}");
             }
         })?;
-        let desc = ready_rx.recv()??;
-        Ok(Arc::new(Self { tx: Mutex::new(Some(tx)), worker: Mutex::new(Some(worker)), next_id: AtomicU64::new(1), counts, queue, desc }))
+        let (desc, kernels) = ready_rx.recv()??;
+        Ok(Arc::new(Self { tx: Mutex::new(Some(tx)), worker: Mutex::new(Some(worker)), next_id: AtomicU64::new(1), counts, queue, desc, kernels }))
     }
 
     fn send(&self, m: Msg) -> bool {
@@ -274,6 +287,14 @@ impl Engine for CudaEngine {
 
     fn robust_counters(&self) -> dgx_server::engine::RobustCounters {
         self.counts.robust.counters()
+    }
+
+    fn kv_wait(&self) -> Option<(RequestId, u64)> {
+        self.counts.kv_wait.lock().unwrap().map(|(id, t)| (id, t.elapsed().as_secs()))
+    }
+
+    fn kernels(&self) -> Option<String> {
+        Some(self.kernels.clone())
     }
 
     /// The worker thread runs and has entered its round loop, and the PLE reader has not failed.

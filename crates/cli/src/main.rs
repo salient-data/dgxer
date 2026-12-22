@@ -1,7 +1,7 @@
 //! dgxer: build, prepare and serve dgxer models from recipes.
 //!
 //! A recipe is a named TOML file holding every choice for one configuration: the model and checkpoint, the
-//! build, the weight preparation and the serve settings. Built-in recipes: qwen4 (the default), qwen38 and
+//! build, the weight preparation and the serve settings. Built-in recipes: qwen4 (the default), qwen4-1m, qwen38 and
 //! qwen4-bf16 (experimental). User recipes live in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/NAME.toml` and may
 //! extend another recipe. `build`, `prepare` and `start` run a recipe on the native backend (the host's own binaries;
 //! `stop`, `status` and `doctor` go with them); with `--dry-run` they print the commands instead, for either backend.
@@ -630,6 +630,8 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         }
     }
     let dir = native::state_dir(&env)?;
+    // Held until the server's executable runs: exec closes it, and a detached start drops it once the record is written.
+    let starting = native::start_lock(&dir, &r.name)?;
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
         match native::liveness(&old) {
@@ -693,6 +695,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         let _ = child.wait();
         return Err(e.context(format!("writing the run record; stopped the server (pid {})", rec.pid)));
     }
+    drop(starting);
     eprintln!("dgxer: started {} (pid {}, log {}); waiting for /health on {}:{port}", bin.display(), rec.pid, log.display(), native::probe_host(&host));
     match native::wait_ready(&mut child, &host, port, Duration::from_secs(a.wait)) {
         Ok(t) => {
@@ -749,6 +752,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     }
     let p = plan::start_plan(r, ctx, Backend::Container, Some(&we), image)?;
     let dir = native::state_dir(&env)?;
+    let starting = native::start_lock(&dir, &r.name)?;
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
         if matches!(native::liveness(&old), Liveness::Running | Liveness::Exiting) {
@@ -811,18 +815,34 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
         let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
         return Err(e.context(format!("writing the run record; removed the container {}", &id[..id.len().min(12)])));
     }
+    drop(starting);
     let short = &id[..id.len().min(12)];
     eprintln!("dgxer: started container {name} ({short}) from {image}; waiting for /health on {}:{port} (docker logs {name})", native::probe_host(&host));
     let t0 = std::time::Instant::now();
+    let mut other = false;
     loop {
-        if native::health(&host, port, Duration::from_secs(2)) == Some(200) {
-            println!("ready in {} s: http://{}:{port} (recipe {}, container {name}; dgxer stop --recipe {} stops it)", t0.elapsed().as_secs(), native::probe_host(&host), r.name, r.name);
-            return Ok(());
+        match native::container_answer(|| native::container_pid(&rec), &host, port, Duration::from_secs(2)) {
+            native::Answer::Own => {
+                println!("ready in {} s: http://{}:{port} (recipe {}, container {name}; dgxer stop --recipe {} stops it)", t0.elapsed().as_secs(), native::probe_host(&host), r.name, r.name);
+                return Ok(());
+            }
+            native::Answer::Other => {
+                if !other {
+                    eprintln!("dgxer: another process answers /health on {}:{port}, not the container {name}; still waiting", native::probe_host(&host));
+                }
+                other = true;
+            }
+            native::Answer::Nobody => {}
         }
         let state = native::liveness(&rec);
         if state != Liveness::Running || t0.elapsed() > Duration::from_secs(a.wait) {
             let logs = native::output_of(&["docker", "logs", "--tail", "20", &id]).unwrap_or_default();
-            let why = if state == Liveness::Running { format!("no /health 200 within {} s; the container still runs (dgxer stop --recipe {})", a.wait, r.name) } else { "the container exited".to_string() };
+            let taken = if other { format!("another process answers /health on {}:{port}; ", native::probe_host(&host)) } else { String::new() };
+            let why = if state == Liveness::Running {
+                format!("{taken}no /health 200 from the container within {} s; it still runs (dgxer stop --recipe {})", a.wait, r.name)
+            } else {
+                format!("{taken}the container exited")
+            };
             if state != Liveness::Running {
                 let _ = std::fs::remove_file(&rp);
             }
@@ -851,15 +871,35 @@ fn api_key_help(path: &str) -> String {
 
 fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> Result<()> {
     let dir = native::state_dir(&env)?;
-    let recs: Vec<(PathBuf, RunRecord)> = RunRecord::all(&dir).into_iter().filter_map(|(p, r)| r.ok().map(|r| (p, r))).collect();
+    let (mut recs, mut unreadable): (Vec<(PathBuf, RunRecord)>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    for (p, r) in RunRecord::all(&dir) {
+        match r {
+            Ok(r) => recs.push((p, r)),
+            Err(_) => unreadable.push(p),
+        }
+    }
+    // Its file is named after the recipe; what it recorded is unknown, so nothing is stopped and it stays.
+    for p in unreadable.iter().filter(|p| recipe.is_none_or(|n| p.file_stem().is_some_and(|s| s == n))) {
+        eprintln!("dgxer: {} is not a readable run record: its server, if one runs, is left alone; remove the file when none does", p.display());
+    }
     let pick: Vec<&(PathBuf, RunRecord)> = match recipe {
         Some(n) => recs.iter().filter(|(_, r)| r.recipe == n).collect(),
+        None if all => recs.iter().collect(),
         None => {
-            let live: Vec<_> = recs.iter().filter(|(_, r)| matches!(native::liveness(r), Liveness::Running | Liveness::Exiting)).collect();
-            if all || live.len() <= 1 { if all { recs.iter().collect() } else { live } } else {
+            let (live, stale): (Vec<_>, Vec<_>) = recs.iter().partition(|(_, r)| matches!(native::liveness(r), Liveness::Running | Liveness::Exiting));
+            if live.len() > 1 {
                 let names: Vec<&str> = live.iter().map(|(_, r)| r.recipe.as_str()).collect();
                 bail!("several servers run ({}): pass --recipe NAME or --all", names.join(", "));
             }
+            // No server runs: what is left are records of servers that exited on their own. An Other state of a
+            // container can also mean that docker did not answer, so those stay.
+            if live.is_empty() {
+                for (p, r) in stale.into_iter().filter(|(_, r)| r.container.is_none() || native::liveness(r) == Liveness::Gone) {
+                    let _ = std::fs::remove_file(p);
+                    println!("{} had exited; removed its record", r.recipe);
+                }
+            }
+            live
         }
     };
     if pick.is_empty() {
@@ -877,6 +917,9 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
             Ok(Stopped::Exited) => println!("stopped {} (pid {})", r.recipe, r.pid),
             Ok(Stopped::Killed) => println!("killed {} (pid {}) after {} s", r.recipe, r.pid, timeout.as_secs()),
             Ok(Stopped::NotRunning) => println!("{} was not running (pid {} gone); removed its record", r.recipe, r.pid),
+            Ok(Stopped::PidReused(e)) => {
+                println!("{} was not running: pid {} now runs {e}, not {} (nothing was signalled); removed its record", r.recipe, r.pid, r.exe)
+            }
             Err(e) => {
                 eprintln!("dgxer: {}: {e:#}", r.recipe);
                 failed = true;
@@ -905,14 +948,19 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
             Liveness::Other(e) if r.container.is_some() => e,
             Liveness::Other(e) => format!("exited (pid now runs {e})"),
         };
-        let health = (state == "running").then(|| native::health(&r.host, r.port, Duration::from_secs(2))).flatten();
+        let probe = (state == "running").then(|| native::health_text(&r.host, r.port, Duration::from_secs(2))).flatten();
+        let health = probe.as_ref().map(|p| p.code);
+        // The kernels the server loaded for its context (a server before v1.7 does not say).
+        let kernels = probe.as_ref().and_then(|p| p.kernels.clone());
+        // The server's own status lines ('waiting for KV pages: req N, S s'; a worker reset's 'degraded: ...').
+        let health_text = probe.map(|p| p.text).filter(|t| !t.is_empty());
         recorded_pids.push(r.pid);
         if let Some(p) = (state == "running").then(|| native::container_pid(&r)).flatten() {
             recorded_pids.push(p);
         }
         servers.push(serde_json::json!({
             "recipe": r.recipe, "state": state, "pid": r.pid, "exe": r.exe, "address": format!("{}:{}", r.host, r.port),
-            "health": health, "uptime_s": native::now_secs().saturating_sub(r.started), "log": r.log, "config": r.config,
+            "health": health, "health_text": health_text, "kernels": kernels, "uptime_s": native::now_secs().saturating_sub(r.started), "log": r.log, "config": r.config,
             "container": r.container,
         }));
     }
@@ -943,6 +991,14 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
             t.push([g("recipe"), g("state"), g("pid"), g("address"), h, format!("{} s", g("uptime_s")), g("log")]);
         }
         print!("{}", aligned(&t));
+        for s in &servers {
+            if let Some(k) = s.get("kernels").and_then(|v| v.as_str()) {
+                println!("{}: kernels {k}", s["recipe"].as_str().unwrap_or(""));
+            }
+            for line in s.get("health_text").and_then(|v| v.as_str()).into_iter().flat_map(str::lines) {
+                println!("{}: {line}", s["recipe"].as_str().unwrap_or(""));
+            }
+        }
     }
     for u in &unrecorded {
         println!("also running without a dgxer record: pid {} ({})", u["pid"], u["exe"].as_str().unwrap_or(""));

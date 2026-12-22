@@ -127,6 +127,7 @@ impl Drop for Context {
 pub struct Module {
     ctx: Arc<Context>,
     m: sys::CUmodule,
+    image: usize,
 }
 
 unsafe impl Send for Module {}
@@ -139,7 +140,13 @@ impl Module {
         ctx.bind()?;
         let mut m = ptr::null_mut();
         cu!(cuModuleLoadData(&mut m, image.as_ptr().cast()))?;
-        Ok(Arc::new(Self { ctx: ctx.clone(), m }))
+        Ok(Arc::new(Self { ctx: ctx.clone(), m, image: image.as_ptr() as usize }))
+    }
+
+    /// The address of the image this module was loaded from: which of the program's embedded images it is
+    /// (`dgx_kernels::module_of`). Never dereferenced; only meaningful for a static image.
+    pub fn image(&self) -> usize {
+        self.image
     }
 
     /// Resolves an `extern "C"` kernel by name.

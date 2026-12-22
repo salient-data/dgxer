@@ -7,9 +7,10 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use dgx_engine::round_forward::{LaneEvents, MultiRound};
 use dgx_engine::{Engine as Gpu, SNAP_EVERY, snap_boundaries};
 use dgx_sched::lane::{LaneParams, MAX_LANES, Mailbox};
+use dgx_sched::quantum::{LayerKind, LayerModel, Layout, Pacer, PassCursor, PlanConfig, QsaCut, TableWait};
 use dgx_sched::sched::{AdmitError, Config, Scheduler, round_tokens};
 use dgx_server::engine::{EngineEvent, FinishReason, GenerateRequest, QueueLimits, RequestId, SamplingParams, WaitTicket};
-use dgx_server::grammar::GrammarMatcher;
+use dgx_server::grammar::{GrammarMatcher, failure_event};
 use dgx_spec::round::{ERR_CATCHUP, ERR_ROWS, LERR_CATCHUP, LERR_NONFINITE};
 use dgx_spec::sample::SampleSeq;
 use tokio::sync::mpsc;
@@ -36,6 +37,86 @@ fn kv_trace() -> bool {
 fn admit_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DGX_ADMIT_TRACE").is_some())
+}
+
+/// How long admission keeps backfilling later requests ahead of a front request that waits for KV pages.
+const BACKFILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(crate::KV_BACKFILL_WINDOW_S);
+
+/// The one line a deferral logs when the front request is first refused for KV pages: its id and prompt, the
+/// pages its admission needs (prompt and first promise), the free pages and the pages promised to running lanes, and how
+/// long it has waited since it arrived.
+fn kv_defer_line(id: RequestId, prompt: usize, need: usize, free: usize, promised: usize, waited_ms: u64) -> String {
+    format!("[kv] deferral: req {id} ({prompt} tokens) waits for KV pages: needs {need}, free {free}, promised {promised}, waited {waited_ms} ms")
+}
+
+/// The deferral of the queue's front request for KV pages, and its bounded backfill, as a state machine with
+/// the clock passed in (`now`), so its rules are tested on the CPU with a fake clock. The worker logs the lines it
+/// returns and mirrors `wait` into the engine's counts (`/health`, `/metrics`).
+#[derive(Debug, Default)]
+struct KvDeferral {
+    /// The front request admission refused for pages, and the time of its first refusal.
+    wait: Option<(RequestId, std::time::Instant)>,
+    /// The deferred front request for which backfill has stopped (it waited [`BACKFILL_WINDOW`]).
+    stopped: Option<RequestId>,
+}
+
+/// What a refusal of the front request decided: the lines to log, whether a deferral started (the counts take its
+/// id), and whether backfill may admit a later request ahead of it.
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    lines: Vec<String>,
+    started: bool,
+    backfill: bool,
+}
+
+impl KvDeferral {
+    /// The front request `id` was refused for pages at `now`. The first refusal of a request starts its deferral and
+    /// logs `defer_line()`; backfill stays open until it has waited [`BACKFILL_WINDOW`], then stops (logged once).
+    fn refused(&mut self, id: RequestId, now: std::time::Instant, defer_line: impl FnOnce() -> String) -> Refusal {
+        let mut lines = Vec::new();
+        let (since, started) = match self.wait {
+            Some((w, t)) if w == id => (t, false),
+            _ => {
+                lines.push(defer_line());
+                self.wait = Some((id, now));
+                self.stopped = None;
+                (now, true)
+            }
+        };
+        let backfill = now.duration_since(since) < BACKFILL_WINDOW;
+        if !backfill && self.stopped != Some(id) {
+            lines.push(format!("[kv] backfill stopped: req {id} has waited {} s for KV pages; no request is admitted ahead of it", BACKFILL_WINDOW.as_secs()));
+            self.stopped = Some(id);
+        }
+        Refusal { lines, started, backfill }
+    }
+
+    /// Request `id` (`prompt` tokens) was admitted from queue position `idx` at `now`: a backfill line when it went
+    /// ahead of a deferred front (idx > 0), the deferral's end when it is the deferred request. The bool: the
+    /// deferral ended (the counts drop it).
+    fn admitted(&mut self, id: RequestId, prompt: usize, idx: usize, now: std::time::Instant) -> (Option<String>, bool) {
+        match self.wait {
+            Some((w, t)) if idx > 0 => (Some(format!("[kv] backfill: req {id} ({prompt} tokens) admitted ahead of req {w}, which has waited {} ms for KV pages", now.duration_since(t).as_millis())), false),
+            Some((w, t)) if w == id => {
+                self.wait = None;
+                self.stopped = None;
+                (Some(format!("[kv] deferral end: req {w} admitted after {} ms waiting for KV pages", now.duration_since(t).as_millis())), true)
+            }
+            _ => (None, false),
+        }
+    }
+
+    /// The queue's front is now `front`: a deferral whose request is no longer there (cancelled, expired or failed)
+    /// ends. Returns its line.
+    fn front_is(&mut self, front: Option<RequestId>) -> Option<String> {
+        let (w, _) = self.wait?;
+        if front == Some(w) {
+            return None;
+        }
+        self.wait = None;
+        self.stopped = None;
+        Some(format!("[kv] deferral end: req {w} left the queue while waiting for KV pages"))
+    }
 }
 
 /// DGX_ADMIT_TRACE's skip line: request `id` (a prompt of `n` tokens, waiting `waited_ms`) stays queued for `why`.
@@ -111,6 +192,10 @@ pub struct WorkerConfig {
     /// is more. The default is `dgx_engine::VOCAB`, which excludes nothing; dgx-serve-cuda sets it to the same value
     /// as the engine's `Options::real_vocab`.
     pub real_vocab: usize,
+    /// With `prefill_first` off: milliseconds of prefill GPU time enqueued between decode rounds, in pieces planned
+    /// by [`dgx_sched::quantum::Pacer`] (a QSA layer of a one-prompt pass is cut between selection groups to fit).
+    /// One grant per finished round, never banked. 0: off, and `prefill_rows_per_round` decides.
+    pub prefill_quantum_ms: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,7 +229,173 @@ pub const SERVER_PREFILL_ROWS_PER_ROUND: usize = if dgx_shapes::IS_QWEN4 { 65536
 
 impl Default for WorkerConfig {
     fn default() -> Self {
-        Self { prefill_rows_per_round: 8192, prefill_first: true, pass_rows: 16384, spec: None, pack_admission: false, admit_window: std::time::Duration::from_millis(2), drain_at_pass: false, first_round_ahead: false, queue: QueueLimits::default(), real_vocab: dgx_engine::VOCAB }
+        Self { prefill_rows_per_round: 8192, prefill_first: true, pass_rows: 16384, spec: None, pack_admission: false, admit_window: std::time::Duration::from_millis(2), drain_at_pass: false, first_round_ahead: false, queue: QueueLimits::default(), real_vocab: dgx_engine::VOCAB, prefill_quantum_ms: 0.0 }
+    }
+}
+
+/// The prefill quantum ([`WorkerConfig::prefill_quantum_ms`] above 0 with `prefill_first` off): pieces of the open
+/// pass planned to a GPU-time budget, at most one piece per finished round.
+struct PrefillQuantum {
+    pacer: Pacer,
+    /// A finished round (or, without rounds, a loop) granted one piece that has not run yet. A flag, not a count:
+    /// grants never bank, so the decode lanes wait for at most one budget of prefill per round.
+    grant: bool,
+    /// Layers of the current piece still to enqueue; 0 between pieces.
+    left: usize,
+    /// The current piece cuts a QSA layer and ends at this selection row.
+    row_end: Option<usize>,
+    /// The current piece.
+    open: Option<OpenPiece>,
+    /// Enqueued pieces whose GPU time is not read yet, each with the event recorded after its last launch.
+    timing: VecDeque<(OpenPiece, dgx_gpu::Event)>,
+    /// Pass-end pieces measured since the last `prefill quantum:` line, and the largest of them in milliseconds.
+    ends: usize,
+    end_worst_ms: f64,
+    /// Selection sub-chunks the engine ran with a QSA layer open before or after the call (a cut that happened).
+    cut_calls: usize,
+    /// The host time of the prompt's last pass end (lm_head row, MTP KV, the start of its lanes), in milliseconds.
+    last_host_ms: f64,
+    /// The smallest and largest scale the prompt's measured pieces were granted at.
+    scale_span: Option<(f64, f64)>,
+    /// The prompt's first [`FIRST_PIECES`] measured pieces, as its `prefill pacing:` line prints them.
+    first: Vec<String>,
+}
+
+/// What a prefill-quantum piece is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceKind {
+    /// Planned layers or a QSA layer's middle selection rows: its time feeds the pacer.
+    Layers,
+    /// The first or last chunk of a cut QSA layer, priced at a bound: its time is counted, not fed back.
+    Bound,
+    /// A pass's end (lm_head row, the MTP layer's KV) and the next pass's start through its PLE layer.
+    End,
+    /// The end of a prompt's last pass and the start of its lanes: when read, the prompt's line is printed.
+    Last,
+}
+
+/// A measured piece above this many budgets prints a `prefill piece over budget:` line.
+const SLOW_PIECE_BUDGETS: f64 = 1.2;
+
+/// How many of a prompt's first pieces its `prefill pacing:` line lists: they run at the scale the last prompt left.
+const FIRST_PIECES: usize = 3;
+
+/// A prefill-quantum piece as it was granted.
+struct OpenPiece {
+    kind: PieceKind,
+    /// Predicted time in milliseconds; 0 for a pass's end, which is not predicted.
+    predicted_ms: f64,
+    /// The part of `predicted_ms` that is an upper bound ([`dgx_sched::quantum::Piece::bound_ms`]).
+    bound_ms: f64,
+    /// The pacer's scale at the grant, which the rest of `predicted_ms` includes.
+    scale: f64,
+    /// Pieces enqueued before this one whose GPU time was not read yet at the grant.
+    unread: usize,
+    /// Position of the pass's first row, the layers of the piece, and its rows within the pass.
+    pos0: usize,
+    layers: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+    /// Recorded before the piece's first launch.
+    start: dgx_gpu::Event,
+}
+
+impl PrefillQuantum {
+    fn new(eng: &Gpu, pass_rows: usize, t_q_ms: f64) -> Self {
+        let layout = Layout::new((0..eng.layer_count()).map(|l| if eng.layer_is_qsa(l) { LayerKind::Qsa } else { LayerKind::Gdn }).collect());
+        // Only a prompt's first planned piece holds the table layer: a later pass runs it inside its end piece.
+        let table = eng.table_layer().map(|layer| TableWait { layer, ms_per_row: TableWait::QWEN4_GB10_MS_PER_ROW });
+        let cfg = PlanConfig { t_q_ms, pass_rows, row_align: dgx_engine::PREFILL_SELECT_ROWS, cut: QsaCut::SelectGroups, table };
+        let pacer = Pacer::new(layout, LayerModel::QWEN4_GB10, cfg);
+        PrefillQuantum { pacer, grant: false, left: 0, row_end: None, open: None, timing: VecDeque::new(), ends: 0, end_worst_ms: 0.0, cut_calls: 0, last_host_ms: 0.0, scale_span: None, first: Vec::new() }
+    }
+
+    /// Reads the finished pieces' GPU times without waiting for the rest: planned pieces feed the pacer, end
+    /// pieces their own count, and a prompt's last piece prints its line.
+    fn collect(&mut self) {
+        while let Some((p, e)) = self.timing.front() {
+            // A failed query (a sticky CUDA error the worker reports elsewhere) drops the sample.
+            let ms = match e.query() {
+                Ok(false) => break,
+                Ok(true) => e.elapsed_ms_since(&p.start).ok().map(f64::from),
+                Err(_) => None,
+            };
+            let Some((p, _)) = self.timing.pop_front() else { break };
+            let kind = p.kind;
+            if let Some(ms) = ms {
+                self.report_slow(&p, ms);
+                let (lo, hi) = self.scale_span.unwrap_or((p.scale, p.scale));
+                self.scale_span = Some((lo.min(p.scale), hi.max(p.scale)));
+                if self.first.len() < FIRST_PIECES && kind != PieceKind::Last {
+                    self.first.push(format!("{ms:.1} ms {kind:?} at {:.3}", p.scale));
+                }
+            }
+            match (kind, ms) {
+                (PieceKind::Layers, Some(ms)) => self.pacer.observe_bounded(p.predicted_ms, p.bound_ms, p.scale, ms),
+                (PieceKind::Bound, Some(ms)) => self.pacer.record(ms),
+                (PieceKind::End, Some(ms)) => {
+                    self.ends += 1;
+                    self.end_worst_ms = self.end_worst_ms.max(ms);
+                }
+                _ => {}
+            }
+            if kind == PieceKind::Last {
+                self.report(ms);
+            }
+        }
+    }
+
+    /// One line for a piece that took more than [`SLOW_PIECE_BUDGETS`] budgets: what it was, how it was priced, and
+    /// when its time was read (at or after its end).
+    fn report_slow(&self, p: &OpenPiece, ms: f64) {
+        let budget = self.pacer.config().t_q_ms;
+        if ms <= SLOW_PIECE_BUDGETS * budget {
+            return;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        eprintln!(
+            "prefill piece over budget: {ms:.1} ms, budget {budget} ms, kind {:?}, predicted {:.1} ms, scale at grant {:.3}, unread at grant {}, layers {}..{}, rows {}..{} of the pass at {}, read at unix {now:.3}",
+            p.kind, p.predicted_ms, p.scale, p.unread, p.layers.start, p.layers.end, p.rows.start, p.rows.end, p.pos0
+        );
+    }
+
+    /// The `prefill quantum:` line of the prompt that just finished (`last_ms`: its last pass end's GPU time, if
+    /// read), and its counts reset. Planned pieces, pass ends inside the prompt and the prompt's end are reported
+    /// apart, so the end alone can be compared with the budget. A `prefill pacing:` line follows: the span of the
+    /// scale over the prompt's grants, and its first pieces.
+    fn report(&mut self, last_ms: Option<f64>) {
+        let s = self.pacer.take_stats();
+        eprintln!(
+            "prefill quantum: budget {} ms, pieces {}, sub-chunks planned {} ran {}, forced {}, worst predicted {:.1} ms, worst measured {:.1} ms ({} measured), pass ends {} worst {:.1} ms, prompt end {} ms gpu {:.1} ms host, scale {:.3}",
+            self.pacer.config().t_q_ms,
+            s.pieces,
+            s.qsa_chunks,
+            self.cut_calls,
+            s.forced,
+            s.worst_predicted_ms,
+            s.worst_measured_ms,
+            s.observed,
+            self.ends,
+            self.end_worst_ms,
+            last_ms.map_or("unread".to_string(), |ms| format!("{ms:.1}")),
+            self.last_host_ms,
+            self.pacer.scale()
+        );
+        self.ends = 0;
+        self.end_worst_ms = 0.0;
+        self.cut_calls = 0;
+        self.last_host_ms = 0.0;
+        if let Some((lo, hi)) = self.scale_span.take() {
+            eprintln!("prefill pacing: scale at grants {lo:.3} to {hi:.3}, first pieces: {}", self.first.join(", "));
+        }
+        self.first.clear();
+    }
+
+    /// Forgets the current piece and any grant (a new prompt, a cancel, or the worker's reset).
+    fn reset(&mut self) {
+        self.grant = false;
+        self.left = 0;
+        self.row_end = None;
+        self.open = None;
     }
 }
 
@@ -272,8 +523,12 @@ struct Worker {
     pf: Vec<Prefilling>,
     /// Prefill row-layers the open pass may still enqueue before the next round.
     layer_credit: usize,
+    /// The prefill quantum; None (the default) leaves the schedule to `layer_credit`.
+    quantum: Option<PrefillQuantum>,
     /// DGX_KV_TRACE: admissions refused for pages since the last admission.
     kv_nopages: u64,
+    /// The front request's deferral for KV pages and its bounded backfill ([`KvDeferral`]).
+    kv_defer: KvDeferral,
     /// DGX_ADMIT_TRACE: the (request, reason) of the last skip line, so a request logs once per reason change.
     admit_last: Option<(RequestId, &'static str)>,
     /// The round driver's next round when the counters were last published.
@@ -535,6 +790,7 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
     if let (Some(m), Some(_)) = (mr.as_mut(), trace) {
         m.driver.stamp_log = Some(Vec::new());
     }
+    let quantum = (cfg.prefill_quantum_ms > 0.0 && !cfg.prefill_first).then(|| PrefillQuantum::new(&eng, cfg.pass_rows, cfg.prefill_quantum_ms));
     let mut w = Worker {
         inbox: rx,
         eng,
@@ -545,7 +801,9 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         lanes: (0..lanes).map(|_| None).collect(),
         pf: Vec::new(),
         layer_credit: 0,
+        quantum,
         kv_nopages: 0,
+        kv_defer: KvDeferral::default(),
         admit_last: None,
         counted_round: 0,
         first_round_until: None,
@@ -744,6 +1002,9 @@ impl Worker {
             while !self.eng.prefill_can_interleave() && self.eng.prefill_layer()? {}
             let p = self.pf.pop().unwrap();
             self.eng.prefill_abort()?;
+            if let Some(q) = self.quantum.as_mut() {
+                q.reset();
+            }
             if let Some(mr) = &self.mr {
                 mr.prefill_guard(&mut self.eng, false);
             }
@@ -866,7 +1127,52 @@ impl Worker {
         eprintln!("{}", dgx_ple::trace::admit_t_line(dgx_ple::trace::ms(), r.id, Some(why)));
     }
 
+    /// Called when the front request is refused for KV pages on a busy engine. Starts (and logs, once) its
+    /// deferral, and returns the queue index of the first later request that backfill may admit ahead of it: one whose
+    /// whole need (prompt and its first promise) fits in the free pages above every promise, without evicting. None
+    /// once the front has waited [`BACKFILL_WINDOW`] (logged once), so a stream of small requests cannot starve it.
+    fn backfill_candidate(&mut self, usable: usize) -> Option<usize> {
+        let head = self.waiting.front()?;
+        let (id, plen, need) = (head.id, head.prompt.len(), self.sched.admit_need(head.prompt.len(), head.params.max_tokens as usize));
+        let waited = head.arrived.map_or(0, |a| a.elapsed().as_millis() as u64);
+        let (free, promised) = self.sched.pages_free_promised();
+        let r = self.kv_defer.refused(id, std::time::Instant::now(), || kv_defer_line(id, plen, need, free, promised, waited));
+        for l in &r.lines {
+            eprintln!("{l}");
+        }
+        if r.started {
+            self.counts.kv_wait_since(Some(id));
+        }
+        if !r.backfill {
+            return None;
+        }
+        (1..self.waiting.len()).find(|&j| {
+            let r = &self.waiting[j];
+            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_pending(&r.prompt, &self.pending) && self.sched.fits_free(r.prompt.len(), r.params.max_tokens as usize)
+        })
+    }
+
+    /// Logs a backfilled admission (queue index > 0) and the end of a deferral (the deferred front admitted).
+    fn note_admitted(&mut self, req: &Req, idx: usize) {
+        let (line, ended) = self.kv_defer.admitted(req.id, req.prompt.len(), idx, std::time::Instant::now());
+        if let Some(l) = line {
+            eprintln!("{l}");
+        }
+        if ended {
+            self.counts.kv_wait_since(None);
+        }
+    }
+
+    /// Forgets a deferral whose request is no longer at the queue's front (cancelled, expired or failed).
+    fn drop_stale_kv_wait(&mut self) {
+        if let Some(l) = self.kv_defer.front_is(self.waiting.front().map(|r| r.id)) {
+            eprintln!("{l}");
+            self.counts.kv_wait_since(None);
+        }
+    }
+
     fn admit(&mut self) -> anyhow::Result<()> {
+        self.drop_stale_kv_wait();
         // A pass opens with at most one round queued (MultiRound::pump_max; the
         // worker then keeps it at one while the pass is open).
         if !self.pf.is_empty() || self.mr.as_ref().is_some_and(|m| m.in_flight() > 1) {
@@ -890,11 +1196,15 @@ impl Worker {
         // A packed pass's rows: within the pass buffers (prefill_reserve).
         let budget = self.cfg.pass_rows.min(max_ctx);
         let mut rows = 0;
-        while let Some(req) = self.waiting.front() {
+        // The queue position admission works on: 0 (the front), or a later request that backfill admits while the
+        // front waits for KV pages. Every removal returns to the front.
+        let mut idx = 0;
+        while let Some(req) = self.waiting.get(idx) {
             // A 1-token prompt prefills nothing: end = from = 0 below, so it starts like a prompt
-            // restored to its end, its token at position 0 (RC47 item 3; round.cu round_lanes).
+            // restored to its end, its token at position 0 (round.cu round_lanes).
             if req.prompt.is_empty() || req.prompt.len() >= usable {
-                let req = self.waiting.pop_front().unwrap();
+                let req = self.waiting.remove(idx).unwrap();
+                idx = 0;
                 req.fail(format!("prompt of {} tokens: the engine takes 1 to {} tokens", req.prompt.len(), usable - 1));
                 continue;
             }
@@ -905,7 +1215,7 @@ impl Worker {
                 break;
             }
             // Worst-case pages (prompt + max_tokens): an admitted request never runs the
-            // pool dry mid-decode (TQ64-K1B: lanes ended short with finish_reason length);
+            // pool dry mid-decode (lanes would end short with finish_reason length);
             // one that does not fit waits (NoPages) below.
             // A follow-up of a turn whose insert check is still running waits for it (poll_inserts, next loop).
             if waits_for_pending(&req.prompt, &self.pending) {
@@ -929,9 +1239,19 @@ impl Worker {
                     break;
                 }
                 Err(AdmitError::NoPages) if busy => {
+                    // Backfill: while the front waits for pages, a later request whose whole need fits in the
+                    // free pages above every promise is admitted ahead of it, for BACKFILL_WINDOW after its first
+                    // refusal. A backfill candidate refused here (it fit a moment ago) ends this round of admission.
+                    // (The request's id and length are copied first: backfill_candidate borrows the worker mutably.)
+                    let (id, n) = (req.id, req.prompt.len());
+                    if idx == 0
+                        && let Some(j) = self.backfill_candidate(usable)
+                    {
+                        idx = j;
+                        continue;
+                    }
                     if kv_trace() {
                         if self.kv_nopages == 0 {
-                            let (id, n) = (req.id, req.prompt.len());
                             self.kv_line(format_args!("nopages req {id} prompt {n} tokens"));
                         }
                         self.kv_nopages += 1;
@@ -940,12 +1260,15 @@ impl Worker {
                     break;
                 }
                 Err(e) => {
-                    let req = self.waiting.pop_front().unwrap();
+                    let req = self.waiting.remove(idx).unwrap();
+                    idx = 0;
                     req.fail(format!("cannot admit a prompt of {} tokens: {e:?}", req.prompt.len()));
                     continue;
                 }
             };
-            let mut req = self.waiting.pop_front().unwrap();
+            let mut req = self.waiting.remove(idx).unwrap();
+            self.note_admitted(&req, idx);
+            idx = 0;
             // Admitted: the request leaves the wait queue's count.
             req.ticket = None;
             let lane = adm.lane;
@@ -1011,9 +1334,12 @@ impl Worker {
             }
             // A new prompt starts with no layer credit: credit banked by earlier
             // rounds (or left by a finished or cancelled prompt) must not decide this
-            // prompt's schedule (rc46: whole-pass stalls after a decode-heavy history,
+            // prompt's schedule (it caused whole-pass stalls after a decode-heavy history,
             // interleaved passes on a cold engine).
             self.layer_credit = 0;
+            if let Some(q) = self.quantum.as_mut() {
+                q.reset();
+            }
             self.begin_pass()?;
         }
         Ok(())
@@ -1170,7 +1496,14 @@ impl Worker {
     /// counted from the prompt's admission; the host decoder
     /// grants it every loop, and needs the pass to have joined its PLE round
     /// before a step submits its own).
+    ///
+    /// With the prefill quantum the open pass instead advances by one planned piece per grant: whole layers, or a
+    /// QSA layer's selection rows, sized to the budget. A pass's end is a piece of its own, after a yield; when
+    /// another pass follows, that piece runs on through the new pass's PLE layer, since no round may queue before it.
     fn prefill(&mut self) -> anyhow::Result<()> {
+        if let Some(q) = self.quantum.as_mut() {
+            q.collect();
+        }
         let Some(p) = self.pf.first() else { return Ok(()) };
         // Busy: lanes decode, or rounds are queued. Queued rounds wait for PLE rows the
         // host submits only while it polls, so an unbroken run of layers would fill the
@@ -1181,15 +1514,67 @@ impl Worker {
         // host-decoded lanes), with every loop.
         if !self.lanes.iter().flatten().any(|r| matches!(r.kind, Kind::Round { stopping: None })) {
             self.layer_credit = self.layer_credit.max(self.cfg.prefill_rows_per_round);
+            if let Some(q) = self.quantum.as_mut() {
+                q.grant = true;
+            }
         }
         let lane = p.lane;
         loop {
-            // A pass yields only after enqueuing its PLE layer: its PLE round is at the
-            // reader's head, and a round enqueued ahead of that layer would wait for
-            // the next version forever. With `prefill_first` it never yields: the
-            // prompt's passes run to the end while the lanes' queued rounds wait (the
-            // poll below still serves their PLE rows, so the launch queue drains).
-            if busy && !self.cfg.prefill_first && self.layer_credit == 0 && self.eng.prefill_can_interleave() {
+            // The prefill quantum's next piece, when the last one is enqueued: the pass's end, a layer up to the new
+            // pass's PLE layer (inside an end piece), or planned layers.
+            let mut end_piece = false;
+            if let Some(q) = self.quantum.as_mut() {
+                if q.left == 0 {
+                    // The same yield rule as below, with the grant in place of the credit.
+                    if busy && !q.grant && self.eng.prefill_can_interleave() {
+                        return Ok(());
+                    }
+                    let c = self.eng.prefill_cursor().ok_or_else(|| anyhow::anyhow!("prefill quantum: no pass open"))?;
+                    let in_end = q.open.as_ref().is_some_and(|o| matches!(o.kind, PieceKind::End | PieceKind::Last));
+                    if c.next_layer >= self.eng.layer_count() {
+                        q.grant = false;
+                        end_piece = true;
+                        q.open = Some(OpenPiece {
+                            kind: PieceKind::End,
+                            predicted_ms: 0.0,
+                            bound_ms: 0.0,
+                            scale: q.pacer.scale(),
+                            unread: q.timing.len(),
+                            pos0: c.pos0,
+                            layers: c.next_layer..c.next_layer,
+                            rows: 0..c.rows,
+                            start: self.eng.stream_event()?,
+                        });
+                    } else if in_end && !self.eng.prefill_can_interleave() {
+                        q.left = 1;
+                        q.row_end = None;
+                    } else {
+                        q.grant = false;
+                        let cur = PassCursor { rows: c.rows, pos0: c.pos0, next_layer: c.next_layer, next_row: c.next_row };
+                        let piece = q.pacer.next(cur).ok_or_else(|| anyhow::anyhow!("prefill quantum: no piece at {c:?}"))?;
+                        q.left = piece.layers;
+                        q.row_end = (piece.row_end < c.rows && c.solo).then_some(piece.row_end);
+                        let cut_end = c.solo && piece.row_end - piece.row_start < c.rows && (piece.row_start == 0 || piece.row_end >= c.rows);
+                        let kind = if cut_end { PieceKind::Bound } else { PieceKind::Layers };
+                        q.open = Some(OpenPiece {
+                            kind,
+                            predicted_ms: piece.predicted_ms,
+                            bound_ms: piece.bound_ms,
+                            scale: q.pacer.scale(),
+                            unread: q.timing.len(),
+                            pos0: c.pos0,
+                            layers: piece.first_layer..piece.first_layer + piece.layers,
+                            rows: piece.row_start..piece.row_end,
+                            start: self.eng.stream_event()?,
+                        });
+                    }
+                }
+            } else if busy && !self.cfg.prefill_first && self.layer_credit == 0 && self.eng.prefill_can_interleave() {
+                // A pass yields only after enqueuing its PLE layer: its PLE round is at the
+                // reader's head, and a round enqueued ahead of that layer would wait for
+                // the next version forever. With `prefill_first` it never yields: the
+                // prompt's passes run to the end while the lanes' queued rounds wait (the
+                // poll below still serves their PLE rows, so the launch queue drains).
                 return Ok(());
             }
             // Poll before every launch burst: queued rounds need the host for their PLE
@@ -1203,43 +1588,108 @@ impl Worker {
                 self.deliver(ev);
             }
             self.eng.lane = lane;
-            let pass_rows: usize = self.pf.iter().map(|p| p.pass_rows).sum();
-            let more = self.eng.prefill_layer()?;
-            self.layer_credit = self.layer_credit.saturating_sub(pass_rows);
-            if !more {
-                self.eng.prefill_finish_async()?;
-                if let Some(mr) = &self.mr {
-                    // The MTP layer's KV over the pass, paired with each row's next token.
-                    if let [p] = &self.pf[..] {
-                        self.eng.prefill_mtp_kv(&mr.head.mtp_kv(), p.req.prompt[p.from])?;
-                    } else {
-                        let next: Vec<u32> = self.pf.iter().map(|p| p.req.prompt[p.from]).collect();
-                        self.eng.prefill_mtp_kv_packed(&mr.head.mtp_kv(), &next)?;
-                    }
+            if end_piece {
+                let t0 = std::time::Instant::now();
+                let next_pass = self.end_pass(busy)?;
+                let kind = if next_pass { PieceKind::End } else { PieceKind::Last };
+                if !next_pass && let Some(q) = self.quantum.as_mut() {
+                    q.last_host_ms = t0.elapsed().as_secs_f64() * 1e3;
                 }
+                if let Some(q) = self.quantum.as_mut()
+                    && (!next_pass || self.eng.prefill_can_interleave())
+                    && let Some(p) = q.open.take()
+                {
+                    q.timing.push_back((OpenPiece { kind, ..p }, self.eng.stream_event()?));
+                }
+                if !next_pass {
+                    return Ok(());
+                }
+                if busy && self.eng.prefill_can_interleave() {
+                    return Ok(());
+                }
+                continue;
+            }
+            let pass_rows: usize = self.pf.iter().map(|p| p.pass_rows).sum();
+            let open_row = |eng: &Gpu| eng.prefill_cursor().map_or(0, |c| c.next_row);
+            let before = if self.quantum.is_some() { open_row(&self.eng) } else { 0 };
+            let more = match self.quantum.as_ref().and_then(|q| q.row_end) {
+                Some(row_end) => self.eng.prefill_layer_rows(row_end)?,
+                None => self.eng.prefill_layer()?,
+            };
+            // A cut that ran: the engine held a QSA layer open before or after the call.
+            if let Some(q) = self.quantum.as_mut()
+                && (before > 0 || open_row(&self.eng) > 0)
+            {
+                q.cut_calls += 1;
+            }
+            self.layer_credit = self.layer_credit.saturating_sub(pass_rows);
+            if let Some(q) = self.quantum.as_mut() {
                 self.eng.lane = 0;
-                // Only a solo prompt takes several passes.
-                if self.pf.iter().any(|p| p.from < p.end) {
-                    if busy
-                        && self.cfg.drain_at_pass
-                        && let Some(mr) = self.mr.as_mut()
-                    {
-                        let ev = mr.drain(&mut self.eng)?;
-                        if let Err(bits) = check_rounds(&ev) {
-                            return self.reset_worker(bits);
-                        }
-                        self.deliver(ev);
-                    }
-                    // The new pass's PLE round is now at the reader's head: keep
-                    // going until its PLE layer is enqueued (the check above), or a
-                    // round pumped in between waits for its PLE rows forever.
-                    self.begin_pass()?;
+                q.left = q.left.saturating_sub(1);
+                if q.left > 0 {
                     continue;
                 }
-                return self.finish_prefill();
+                q.row_end = None;
+                // A piece ends here; an end piece only once the new pass has joined its PLE round.
+                let can = self.eng.prefill_can_interleave();
+                if let Some(p) = q.open.take_if(|p| matches!(p.kind, PieceKind::Layers | PieceKind::Bound) || can) {
+                    q.timing.push_back((p, self.eng.stream_event()?));
+                }
+                // At most one piece between two decode launches: a grant that came with a round finished while the
+                // piece was enqueued waits for the next call, after the worker launches the next round.
+                if busy && can {
+                    return Ok(());
+                }
+                // Idle lanes, or the pass has not joined its PLE round yet: the next piece follows at once (after a
+                // pass's last layer, its end).
+                continue;
+            }
+            if !more {
+                if self.end_pass(busy)? {
+                    continue;
+                }
+                return Ok(());
             }
             self.eng.lane = 0;
         }
+    }
+
+    /// The open pass's end, after its last layer: lm_head on its last row, the MTP layer's KV, then either the
+    /// prompt's next pass (true) or the start of its lanes (false). Runs with `eng.lane` at the pass's lane.
+    fn end_pass(&mut self, busy: bool) -> anyhow::Result<bool> {
+        self.eng.prefill_finish_async()?;
+        if let Some(mr) = &self.mr {
+            // The MTP layer's KV over the pass, paired with each row's next token.
+            if let [p] = &self.pf[..] {
+                self.eng.prefill_mtp_kv(&mr.head.mtp_kv(), p.req.prompt[p.from])?;
+            } else {
+                let next: Vec<u32> = self.pf.iter().map(|p| p.req.prompt[p.from]).collect();
+                self.eng.prefill_mtp_kv_packed(&mr.head.mtp_kv(), &next)?;
+            }
+        }
+        self.eng.lane = 0;
+        // Only a solo prompt takes several passes.
+        if self.pf.iter().any(|p| p.from < p.end) {
+            if busy
+                && self.cfg.drain_at_pass
+                && let Some(mr) = self.mr.as_mut()
+            {
+                let ev = mr.drain(&mut self.eng)?;
+                if let Err(bits) = check_rounds(&ev) {
+                    // The open pass was aborted and its request failed: nothing is left to prefill.
+                    self.reset_worker(bits)?;
+                    return Ok(false);
+                }
+                self.deliver(ev);
+            }
+            // The new pass's PLE round is now at the reader's head: keep
+            // going until its PLE layer is enqueued (the yield checks), or a
+            // round pumped in between waits for its PLE rows forever.
+            self.begin_pass()?;
+            return Ok(true);
+        }
+        self.finish_prefill()?;
+        Ok(false)
     }
 
     /// The host decoder's round: one token for every running lane.
@@ -1281,7 +1731,7 @@ impl Worker {
                 return Ok(());
             }
             Err(e) => {
-                let _ = self.lanes[lane].as_ref().unwrap().req.tx.send(EngineEvent::Error(format!("grammar: {e:#}")));
+                let _ = self.lanes[lane].as_ref().unwrap().req.tx.send(failure_event(format!("grammar: {e:#}")));
                 self.stop_lane(lane, false, FinishReason::Cancelled);
                 return Ok(());
             }
@@ -1320,10 +1770,12 @@ impl Worker {
         }
     }
 
-    /// The pool could not grow an admitted lane. Admission reserves every request's worst
-    /// case (Scheduler::admit_reserving), so this is an engine fault: the request fails
-    /// loudly and is not cached. It never ends as if it had reached its length (TQ64-K1B,
-    /// 32K c64: 51 of 192 requests ended short with finish_reason length and no error).
+    /// The pool could not grow an admitted lane. Admission reserves up to min(max_tokens, reserve_max_new) new tokens
+    /// per request, and a lane that uses that up renews it when the pool can cover the next chunk
+    /// (Scheduler::admit_reserving, Scheduler::grow). So this happens only to a lane past its reservation
+    /// whose renewal did not fit, when the pool is dry (several long lanes outgrowing the pool together). The request
+    /// fails loudly and is not cached. It never ends as if it had reached its length (an earlier version did: at 64
+    /// requests of 32K, some ended short with finish_reason length and no error).
     fn page_error(&mut self, lane: usize) {
         if let Some(r) = self.lanes[lane].as_ref() {
             let _ = r.req.tx.send(EngineEvent::Error(format!("KV pages exhausted at {} tokens (lane {lane})", r.pos + 1)));
@@ -1447,6 +1899,9 @@ impl Worker {
             }
         });
         self.layer_credit = 0;
+        if let Some(q) = self.quantum.as_mut() {
+            q.reset();
+        }
         self.first_round_until = None;
         Ok(())
     }
@@ -1581,6 +2036,9 @@ impl Worker {
         }
         if !ev.rounds.is_empty() {
             self.layer_credit += ev.rounds.len() * self.cfg.prefill_rows_per_round;
+            if let Some(q) = self.quantum.as_mut() {
+                q.grant = true;
+            }
         }
         let mut lps = ev.logprobs.into_iter();
         for (lane, toks) in ev.tokens.into_iter().enumerate() {
@@ -1601,7 +2059,7 @@ impl Worker {
                     _ => None,
                 };
                 if let Some(e) = grammar_err {
-                    let _ = r.req.tx.send(EngineEvent::Error(format!("grammar: {e:#}")));
+                    let _ = r.req.tx.send(failure_event(format!("grammar: {e:#}")));
                     self.stop_lane(lane, false, FinishReason::Cancelled);
                     break;
                 }
@@ -1620,7 +2078,7 @@ impl Worker {
                         Ok(true) => {}
                         Ok(false) => self.stop_lane(lane, true, FinishReason::GrammarDone),
                         Err(e) => {
-                            let _ = r.req.tx.send(EngineEvent::Error(format!("grammar: {e:#}")));
+                            let _ = r.req.tx.send(failure_event(format!("grammar: {e:#}")));
                             self.stop_lane(lane, false, FinishReason::Cancelled);
                         }
                     }
@@ -2088,7 +2546,7 @@ impl FirstMask {
 fn place_round_lane(lanes: &mut [Option<Running>], post_stop: &mut dyn FnMut(usize) -> u32, lane: usize, mut r: Running, first: FirstMask) {
     if let Some(reason) = first.end_reason() {
         if let FirstMask::Failed(msg) = first {
-            r.req.fail(msg);
+            let _ = r.req.tx.send(failure_event(msg));
         }
         r.req.end(reason);
         r.kind = Kind::Round { stopping: Some((post_stop(lane), false)) };
@@ -2981,5 +3439,95 @@ mod admit_trace_tests {
             admit_line(7, 2, 12289, 10240, 2048, 512),
             "[admit] admit req 7 lane 2: prompt 12289 tokens, restored 10240, prefill rows 2048, waited 512 ms"
         );
+    }
+}
+
+#[cfg(test)]
+mod kv_deferral_tests {
+    //! The deferral and its bounded backfill on the CPU, with a fake clock: a GPU run must not be the first place this
+    //! logic runs.
+    use super::{BACKFILL_WINDOW, KvDeferral, kv_defer_line};
+    use std::time::{Duration, Instant};
+
+    fn line(id: u64) -> String {
+        kv_defer_line(id, 244768, 3828, 3200, 300, 0)
+    }
+
+    #[test]
+    fn the_first_refusal_logs_the_deferral_once_and_opens_backfill() {
+        let (mut d, t0) = (KvDeferral::default(), Instant::now());
+        let r = d.refused(7, t0, || line(7));
+        assert_eq!(r.lines, vec!["[kv] deferral: req 7 (244768 tokens) waits for KV pages: needs 3828, free 3200, promised 300, waited 0 ms".to_string()]);
+        assert!(r.started && r.backfill);
+        // Later refusals of the same request: no line, no new start, backfill still open, the clock not reset.
+        let r = d.refused(7, t0 + Duration::from_secs(30), || panic!("the deferral line is logged once"));
+        assert_eq!((r.lines.len(), r.started, r.backfill), (0, false, true));
+        assert_eq!(d.wait.map(|w| w.1), Some(t0));
+    }
+
+    #[test]
+    fn a_backfill_ahead_of_the_deferred_front_is_logged_and_keeps_the_deferral() {
+        let (mut d, t0) = (KvDeferral::default(), Instant::now());
+        d.refused(7, t0, || line(7));
+        let (l, ended) = d.admitted(9, 1000, 1, t0 + Duration::from_millis(5250));
+        assert_eq!(l.as_deref(), Some("[kv] backfill: req 9 (1000 tokens) admitted ahead of req 7, which has waited 5250 ms for KV pages"));
+        assert!(!ended);
+        assert_eq!(d.wait.map(|w| w.0), Some(7), "the front still waits");
+    }
+
+    #[test]
+    fn backfill_stops_at_the_window_and_logs_it_once() {
+        let (mut d, t0) = (KvDeferral::default(), Instant::now());
+        d.refused(7, t0, || line(7));
+        let just = d.refused(7, t0 + BACKFILL_WINDOW - Duration::from_millis(1), || unreachable!());
+        assert!(just.backfill && just.lines.is_empty(), "open 1 ms before the window ends");
+        let r = d.refused(7, t0 + BACKFILL_WINDOW, || unreachable!());
+        assert!(!r.backfill);
+        assert_eq!(r.lines, vec!["[kv] backfill stopped: req 7 has waited 60 s for KV pages; no request is admitted ahead of it".to_string()]);
+        let r = d.refused(7, t0 + BACKFILL_WINDOW + Duration::from_secs(40), || unreachable!());
+        assert_eq!((r.backfill, r.lines.len()), (false, 0), "stopped, and the line is not repeated");
+        assert_eq!(BACKFILL_WINDOW, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_deferred_front_admitted_ends_the_deferral() {
+        let (mut d, t0) = (KvDeferral::default(), Instant::now());
+        d.refused(7, t0, || line(7));
+        d.refused(7, t0 + Duration::from_secs(61), || unreachable!());
+        let (l, ended) = d.admitted(7, 244768, 0, t0 + Duration::from_millis(131_400));
+        assert_eq!(l.as_deref(), Some("[kv] deferral end: req 7 admitted after 131400 ms waiting for KV pages"));
+        assert!(ended);
+        assert!(d.wait.is_none() && d.stopped.is_none());
+        // Admissions with no deferral log nothing.
+        assert_eq!(d.admitted(8, 10, 0, t0 + Duration::from_secs(200)), (None, false));
+        // A new front's first refusal starts a fresh deferral with a fresh window.
+        let t1 = t0 + Duration::from_secs(300);
+        let r = d.refused(8, t1, || line(8));
+        assert!(r.started && r.backfill && r.lines.len() == 1);
+        assert!(d.refused(8, t1 + Duration::from_secs(59), || unreachable!()).backfill);
+    }
+
+    #[test]
+    fn a_front_that_leaves_the_queue_ends_its_deferral() {
+        let (mut d, t0) = (KvDeferral::default(), Instant::now());
+        assert_eq!(d.front_is(None), None, "no deferral: nothing to end");
+        d.refused(7, t0, || line(7));
+        assert_eq!(d.front_is(Some(7)), None, "still at the front");
+        assert_eq!(d.front_is(Some(9)).as_deref(), Some("[kv] deferral end: req 7 left the queue while waiting for KV pages"));
+        assert!(d.wait.is_none());
+        d.refused(9, t0, || line(9));
+        assert_eq!(d.front_is(None).as_deref(), Some("[kv] deferral end: req 9 left the queue while waiting for KV pages"));
+    }
+
+    #[test]
+    fn a_different_front_refused_restarts_the_deferral() {
+        // The deferred front was replaced without a front_is call (it failed inside admit): the next refusal names
+        // the new front, logs a new deferral and opens a new window.
+        let (mut d, t0) = (KvDeferral::default(), Instant::now());
+        d.refused(7, t0, || line(7));
+        d.refused(7, t0 + BACKFILL_WINDOW, || unreachable!());
+        let r = d.refused(8, t0 + Duration::from_secs(70), || line(8));
+        assert!(r.started && r.backfill && r.lines.len() == 1);
+        assert_eq!(d.stopped, None);
     }
 }

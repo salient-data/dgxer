@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub const BUILTIN: &[(&str, &str)] = &[
     ("qwen4", include_str!("../../../recipes/qwen4.toml")),
     ("qwen38", include_str!("../../../recipes/qwen38.toml")),
+    ("qwen4-1m", include_str!("../../../recipes/qwen4-1m.toml")),
     ("qwen4-bf16", include_str!("../../../recipes/qwen4-bf16.toml")),
 ];
 
@@ -139,6 +140,22 @@ mod tests {
         assert_eq!(bf.chain, vec!["qwen4", "qwen4-bf16"]);
         assert_eq!(bf.str("prepare", "dense"), Some("bf16"));
         assert!(!s.resolve("qwen4").unwrap().experimental());
+    }
+
+    /// qwen4-1m is qwen4 with three serve settings changed: the same weights directory, checkpoint and build.
+    #[test]
+    fn the_1m_recipe_changes_three_serve_settings_only() {
+        let s = Store::load(None).unwrap();
+        let (base, long) = (s.resolve("qwen4").unwrap(), s.resolve("qwen4-1m").unwrap());
+        for (k, v) in [("max_model_len", 1_048_576), ("kv_tokens", 1_200_000), ("prefill_quantum_ms", 500)] {
+            assert_eq!(long.get("serve", k), Some(&toml::Value::Integer(v)), "{k}");
+        }
+        // The default recipe leaves the pacing off, and its context is unchanged.
+        assert_eq!(base.get("serve", "prefill_quantum_ms"), None);
+        assert_eq!(base.get("serve", "max_model_len"), Some(&toml::Value::Integer(262_144)));
+        let own = toml::from_str::<toml::Table>(BUILTIN.iter().find(|b| b.0 == "qwen4-1m").unwrap().1).unwrap();
+        assert_eq!(own.keys().collect::<Vec<_>>(), ["recipe", "serve"]);
+        assert_eq!(own["serve"].as_table().unwrap().len(), 3);
     }
 
     fn scratch(tag: &str) -> PathBuf {

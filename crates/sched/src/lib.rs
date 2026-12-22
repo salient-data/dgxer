@@ -5,6 +5,7 @@
 pub mod lane;
 pub mod pool;
 pub mod prefix;
+pub mod quantum;
 pub mod sched;
 
 pub use lane::{DEFAULT_LANES, LaneOp, LaneParams, LaneResources, LaneState, LaneTable, MAX_LANES, Mailbox};

@@ -12,6 +12,7 @@ use llguidance::toktrie::SimpleVob;
 use llguidance::{Matcher, ParserFactory};
 use serde_json::Value as Json;
 
+use crate::engine::EngineEvent;
 use crate::tokenizer::{MODEL_VOCAB, Tokenizer};
 
 /// Compiles grammars for one tokenizer; shared by all requests.
@@ -1189,6 +1190,17 @@ impl GrammarMatcher {
     pub fn error(&self) -> Option<String> {
         self.m.as_ref().and_then(|m| m.get_error())
     }
+}
+
+/// The event for a request whose matcher failed while generating; `msg` is "grammar: " and the matcher's error.
+/// A grammar over one of llguidance's run-time limits is the client's ([`EngineEvent::Grammar`], 400). Every other
+/// failure, above all a token that the grammar does not allow although the mask should have kept it out, is the
+/// server's ([`EngineEvent::Error`], 500). The matcher drops its typed stop reason when it fails, so this reads the
+/// start of its text: llguidance is pinned to an exact version, and tests/grammar_limits.rs checks both kinds.
+pub fn failure_event(msg: String) -> EngineEvent {
+    const LIMITS: [&str; 3] = ["Parser Error: Current row has ", "parser error: Too many items ", "lexer error: "];
+    let own = msg.strip_prefix("grammar: ").unwrap_or(&msg);
+    if LIMITS.iter().any(|l| own.starts_with(l)) { EngineEvent::Grammar(msg) } else { EngineEvent::Error(msg) }
 }
 
 #[cfg(test)]

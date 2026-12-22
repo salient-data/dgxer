@@ -16,7 +16,17 @@
 #endif
 
 namespace dgx_shape {
+// shapes.def's MAX_CTX is the longest context any build of the kernels serves. crates/kernels/build.rs also compiles
+// Qwen4's kernels for a shorter one, with -DDGX_KERNELS_MAX_CTX=<tokens>; the kernels then see that value as MAX_CTX.
+#if defined(DGX_KERNELS_MAX_CTX)
+#define MAX_CTX MAX_CTX_CEILING
 #include "shapes.def"
+#undef MAX_CTX
+constexpr int MAX_CTX = DGX_KERNELS_MAX_CTX;
+static_assert(MAX_CTX < MAX_CTX_CEILING, "DGX_KERNELS_MAX_CTX is for a context shorter than the model's own MAX_CTX");
+#else
+#include "shapes.def"
+#endif
 
 // Derived values.
 constexpr int GROUP = NQ / NKV;              // query heads per KV head (GQA)

@@ -78,7 +78,7 @@ fn serve_choices_match_the_readme() {
         let family = r.family().unwrap();
         let get = |k: &str| q.serve_env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("NAME"), Some(plan::container_name(family).as_str()), "{name}: container name");
-        assert_eq!(get("IMAGE"), Some(plan::default_image("v1.6").as_str()), "{name}: image (the v1.6 release image)");
+        assert_eq!(get("IMAGE"), Some(plan::default_image("v1.7").as_str()), "{name}: image (the v1.7 release image)");
         assert_eq!(get("ENGINE"), Some("cuda"));
         assert_eq!(get("MAXLEN").map(|v| v.parse::<i64>().unwrap()), r.get("serve", "max_model_len").and_then(|v| v.as_integer()));
         assert_eq!(get("BIND_HOST"), r.str("serve", "host"), "{name}: host");

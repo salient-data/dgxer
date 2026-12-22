@@ -20,7 +20,8 @@
 //! follow-up writes into it) and restores at L.
 //!
 //! Every reference the cache holds is counted in the caller's
-//! [`RefPool`]s. Nodes are evicted least recently used first; the oldest
+//! [`RefPool`]s, its page references as the cache's own
+//! ([`RefPool::retain_cached`]). Nodes are evicted least recently used first; the oldest
 //! node is always a leaf, because a lookup or insert touches the whole path
 //! with the same timestamp. A node's tails go with it.
 
@@ -34,7 +35,7 @@ pub const BLOCK: usize = 64;
 /// Tokens between recurrent-state snapshots.
 pub const SNAP_EVERY: usize = 2048;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Node {
     parent: Option<usize>,
     /// The block's tokens (key in the parent's child map).
@@ -56,7 +57,7 @@ struct Node {
 /// A cached completion's end past its last full block: its tokens (0 to 63), the
 /// partial KV page holding them (None when there are none) and the snapshot at
 /// its length.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Tail {
     tokens: Box<[u32]>,
     page: Option<u32>,
@@ -84,7 +85,7 @@ pub struct Hit {
     pub decode_block: Option<usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PrefixCache {
     nodes: Vec<Option<Node>>,
     free_ids: Vec<usize>,
@@ -126,6 +127,18 @@ impl PrefixCache {
     /// Cached snapshots.
     pub fn snapshots(&self) -> usize {
         self.nodes.iter().flatten().map(|n| n.snap.is_some() as usize + n.tails.len()).sum()
+    }
+
+    /// Every page the cache holds, with the number of its entries that hold it.
+    #[cfg(test)]
+    pub(crate) fn page_refs(&self) -> HashMap<u32, u32> {
+        let mut refs = HashMap::new();
+        for n in self.nodes.iter().flatten() {
+            for p in std::iter::once(n.page).chain(n.tails.iter().filter_map(|t| t.page)) {
+                *refs.entry(p).or_insert(0) += 1;
+            }
+        }
+        refs
     }
 
     /// Cached completions.
@@ -252,7 +265,7 @@ impl PrefixCache {
         }
         let page = (!rest.is_empty()).then(|| seq_pages[full]);
         if let Some(p) = page {
-            pages.retain(p);
+            pages.retain_cached(p);
         }
         self.clock += 1;
         let tail = Tail { tokens: rest.into(), page, snap, last_use: self.clock };
@@ -285,8 +298,8 @@ impl PrefixCache {
                 Some(c) => {
                     let n = self.nodes[c].as_mut().unwrap();
                     if !self.swap_off && n.decode && b < decode_from && n.page != seq_pages[b] {
-                        pages.retain(seq_pages[b]);
-                        pages.release(n.page);
+                        pages.retain_cached(seq_pages[b]);
+                        pages.release_cached(n.page);
                         n.page = seq_pages[b];
                         n.decode = false;
                         self.page_swaps += 1;
@@ -306,7 +319,7 @@ impl PrefixCache {
                         last_use: 0,
                         tails: Vec::new(),
                     };
-                    pages.retain(seq_pages[b]);
+                    pages.retain_cached(seq_pages[b]);
                     let id = match self.free_ids.pop() {
                         Some(id) => {
                             self.nodes[id] = Some(node);
@@ -354,14 +367,14 @@ impl PrefixCache {
             None => self.root.remove(&n.tokens),
             Some(p) => self.nodes[p].as_mut().unwrap().children.remove(&n.tokens),
         };
-        pages.release(n.page);
+        pages.release_cached(n.page);
         if let Some(s) = n.snap {
             snaps.release(s);
         }
         for t in n.tails {
             snaps.release(t.snap);
             if let Some(p) = t.page {
-                pages.release(p);
+                pages.release_cached(p);
             }
         }
         self.free_ids.push(i);
@@ -391,7 +404,7 @@ impl PrefixCache {
             let t = n.tails.swap_remove(t);
             snaps.release(t.snap);
             if let Some(p) = t.page {
-                pages.release(p);
+                pages.release_cached(p);
             }
         } else {
             snaps.release(n.snap.take().unwrap());
@@ -461,7 +474,7 @@ impl PrefixCache {
                 let tl = n.tails.swap_remove(t);
                 snaps.release(tl.snap);
                 if let Some(p) = tl.page {
-                    pages.release(p);
+                    pages.release_cached(p);
                 }
             }
             None => snaps.release(n.snap.take().unwrap()),

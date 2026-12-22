@@ -635,16 +635,17 @@ __device__ void topk_radix_row(const float* sr, int vis, uint32_t* mr, int mask_
 
 constexpr int SB_TILE = 2 * 4 * PF_TK_THREADS;   // blocks per iteration: two 16-byte loads a thread
 constexpr int SB_CAP = 2816;                     // candidate slots (u64)
-static_assert(dgx_shape::MAX_CTX / CR <= 65536, "selected blocks are u16 ids");
-constexpr int SB_WORDS = dgx_shape::MAX_CTX / CR / 32;  // shared mask words: 65,536 blocks, MAX_CTX (262,144) tokens
+static_assert(dgx_shape::MAX_CTX / CR <= 0x7fffffff, "block ids are 32-bit (~b fills the low half of the composite key)");
+constexpr int SB_WORDS = dgx_shape::MAX_CTX / CR / 32;  // shared mask words: one bit for each block of MAX_CTX tokens
 constexpr int SB_PER = (SB_CAP + PF_TK_THREADS - 1) / PF_TK_THREADS;
 static_assert(SB_CAP >= TOPK + SB_TILE, "a compacted buffer must take one more tile");
 // Shared layout: buf u64[SB_CAP] | smask u32[SB_WORDS] | hist i32[260] (257 used) | s_warp i32[8] |
 // s_cut u64[6]: [0] cut value, [1] and, [2] or, [3] cut mask, [4..5] pick (3 ints); s_n in the last int.
-constexpr int SB_SMEM = SB_CAP * 8 + SB_WORDS * 4 + 260 * 4 + 8 * 4 + 64;  // 31,856 bytes
-// SB_SMEM scales with SB_WORDS (MAX_CTX), not with the model: 22528 + SB_WORDS * 4 + 1040 + 32 + 64 = 23664 + 4 * SB_WORDS,
-// and SB_WORDS = 262144 / 4 / 32 = 2048 for both models (8192 bytes), so 31,856. It differs only if MAX_CTX changes.
-static_assert(dgx_shape::MAX_CTX != 262144 || SB_SMEM == 31856, "QSA_PF_TOPK_SB_SMEM in crates/kernels/src/lib.rs");
+constexpr int SB_SMEM = SB_CAP * 8 + SB_WORDS * 4 + 260 * 4 + 8 * 4 + 64;
+// SB_SMEM scales with SB_WORDS (MAX_CTX): 22528 + SB_WORDS * 4 + 1040 + 32 + 64 = 23664 + 4 * SB_WORDS. SB_WORDS is
+// 262144 / 4 / 32 = 2048 for Qwen3.8, so 31,856 bytes, and 1048576 / 4 / 32 = 8192 for Qwen4, so 56,432.
+static_assert(dgx_shape::MAX_CTX != 262144 || SB_SMEM == 31856, "KernelModule::pf_topk_sb_smem in crates/kernels/src/lib.rs");
+static_assert(dgx_shape::MAX_CTX != 1048576 || SB_SMEM == 56432, "KernelModule::pf_topk_sb_smem in crates/kernels/src/lib.rs");
 // The radix fallback borrows the buffer for its 2,048-bin histogram.
 static_assert(SB_CAP * 8 >= PF_TK_BINS * 4, "fallback histogram fits in the buffer");
 
@@ -745,7 +746,7 @@ qsa_pf_topk(const float* scores, int score_stride, int T, int pos0, uint32_t* ma
 }
 
 // Streaming-buffer selector (opt-in, DGX_PF_TOPK=sb): the same masks as qsa_pf_topk from one pass over
-// the scores. Grid T x 256, QSA_PF_TOPK_SB_SMEM dynamic shared bytes.
+// the scores. Grid T x 256, SB_SMEM dynamic shared bytes.
 extern "C" __global__ void __launch_bounds__(qsa_pf::PF_TK_THREADS)
 qsa_pf_topk_sb(const float* scores, int score_stride, int T, int pos0, uint32_t* mask, int mask_words) {
     using namespace qsa_pf;

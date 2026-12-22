@@ -1,0 +1,14 @@
+# Built-in recipe: qwen4 with a context of 1,048,576 tokens, the model's own limit. It uses qwen4's prepared weights and
+# the same server binary. The key-value pool holds one prompt of that length and running requests beside it, and
+# prefill_quantum_ms splits a long prompt into pieces, so that requests that are already generating keep going between them.
+# Use it only when you need more than 262,144 tokens. Below that, qwen4 is the faster choice.
+
+[recipe]
+name = "qwen4-1m"
+extends = "qwen4"
+description = "Qwen4-35B-A3B, NVIDIA NVFP4 checkpoint, FP8 dense weights, 1M-token context"
+
+[serve]
+max_model_len = 1048576
+kv_tokens = 1200000
+prefill_quantum_ms = 500

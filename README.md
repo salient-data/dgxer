@@ -39,7 +39,7 @@ own CUDA Toolkit. The model weights are not part of dgxer; you obtain them separ
 | Shell tools | `curl` and `openssl`, which the Quickstart uses. |
 | Python | `python3`, which `dgxer prepare` runs on the host. Preparing the FP4-Local checkpoint also needs NumPy: `sudo apt install python3-numpy`. The container image has both. |
 | Containers | Only for the container backend and the [manual steps](#manual-steps-with-docker): Docker with the NVIDIA Container Toolkit. `docker run --rm --gpus all ubuntu:24.04 true` must work without `sudo`, so your user must be in the `docker` group. |
-| Memory | dgxer takes about 100 GiB of the 121 GiB, so keep other processes under about 15 GiB while it serves. The pack step of weight preparation needs 90 GiB MemAvailable. |
+| Memory | With Qwen3.8, dgxer takes about 100 GiB of the 121 GiB, so keep other processes under about 15 GiB while it serves. Qwen4 takes about 42 GiB, or 50 GiB with `qwen4-1m`. `dgxer doctor` warns below 100 GiB for either model. The pack step of weight preparation needs 90 GiB MemAvailable. |
 | Disk, Qwen4 | 43.7 GiB for the Hub checkpoint, which the server keeps reading, plus 26 GiB free for the prepared weights. |
 | Disk, Qwen3.8 | About 293 GiB in all: 95.2 GiB for the Hub checkpoint and 197.5 GiB for the prepared weights. The disk that holds the prepared weights needs 206 GiB free, because preparation first checks for its outputs plus 2% and 4 GiB. After preparation you can delete the Hub checkpoint: the server reads only the prepared files. Preparing again needs it again. |
 | Hugging Face | The `hf` CLI ([how to install it](https://huggingface.co/docs/huggingface_hub/guides/cli)), logged in with `hf auth login`. Accept the model's terms on its model page with the same account if it asks. Downloads, `dgxer doctor` and preparation all use the same cache: `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`. If you set one of the variables, set it for all three. |
@@ -67,8 +67,9 @@ curl -fsSL https://dgxer.com/install.sh | sh -s -- --model both
 dgxer recipe list
 ```
 
-**2. Download the checkpoint, prepare the weights and start the server**, for one of the two models. One server fits in
-memory at a time.
+**2. Download the checkpoint, prepare the weights and start the server**, for one of the two models. Run one server at a
+time. Preparation writes under `/data`, so your user must be able to create a directory there. If you have no `/data`, or
+want another disk, first write your own recipe, as [below](#your-own-recipe), and use its name in these commands.
 
 Qwen4-35B-A3B:
 
@@ -88,17 +89,28 @@ dgxer prepare --recipe qwen38
 dgxer start --recipe qwen38 --detach
 ```
 
+Qwen4-35B-A3B with a context of 1,048,576 tokens instead of 262,144:
+
+```bash
+hf download nvidia/Qwen4-35B-NVFP4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1
+dgxer doctor --recipe qwen4-1m
+dgxer prepare --recipe qwen4-1m
+dgxer start --recipe qwen4-1m --detach
+```
+
+Use `qwen4-1m` only when you need more than 262,144 tokens: below that, `qwen4` is the faster choice. It uses the same
+download, prepared weights and server binary as `qwen4`, so `prepare` keeps what `qwen4` already prepared. After the start
+the server holds about 50 GiB of memory, and with `qwen4` about 42 GiB.
+
 - `hf download` puts the checkpoint in the Hugging Face cache. Do not use `--local-dir`: preparation reads the cache.
 - `dgxer doctor` checks the GPU, memory, binaries, Python, checkpoint, disk, API key and port. Each line says `ok`,
   `WARN` or `FAIL`, with what to do. The last line counts them, and the command fails if any check says `FAIL`.
   Before the first preparation it warns that the weights are not prepared. That is expected. Read the other warnings
   before you go on: too little free memory and a port in use are warnings too.
 - `dgxer prepare` verifies the download, converts it and writes the packed file. It is needed once, and its last line
-  starts with `prepared`. After an interruption, run the same command again and it resumes. It writes under `/data`, so
-  your user must be able to create a directory there. If you have no `/data`, or want another disk, first write your own
-  recipe, as [below](#your-own-recipe), and use its name in these commands.
+  starts with `prepared`. After an interruption, run the same command again and it resumes.
 - `dgxer start --detach` returns when the server is ready and prints `ready in ... s` with the address. It waits at most
-  30 minutes (`--wait SECONDS` changes that). It finds the files that `prepare` wrote and needs no other setting. The
+  30 minutes (`--wait SECONDS` changes that). With the recipe that `prepare` had, it finds the files that `prepare` wrote. The
   first start reads the whole packed file from disk: 22.6 GB for Qwen4, 75 GB for Qwen3.8. If the server fails to
   start, the command prints the end of its log.
 
@@ -126,7 +138,7 @@ Without `--recipe`, `dgxer status` lists every server that `dgxer` started, and 
 
 ### Your own recipe
 
-To change a setting, write your own recipe that extends a built-in one (`qwen4` or `qwen38`), and use its name with
+To change a setting, write your own recipe that extends a built-in one (`qwen4`, `qwen4-1m` or `qwen38`), and use its name with
 `--recipe` in `doctor`, `prepare` and `start`. This one keeps Qwen4's prepared weights on another disk:
 
 ```bash
@@ -169,12 +181,10 @@ Model weights and prepared packs are never touched.
 - It also refuses while `${XDG_STATE_HOME:-~/.local/state}/dgxer/NO-BUILDS` exists. Create that file to keep updates
   from building during a job that needs the machine to itself.
 
-To build by hand instead:
-
-The release image holds every model. From the repository root, on the Spark:
+**The container image.** Only Docker needs it. It holds every model. From the repository root, on the Spark:
 
 ```bash
-tools/build-image.sh        # at a release tag: dgxer:v1.6 (the tag's name); anywhere else: dgxer:dev
+tools/build-image.sh        # at a release tag: dgxer:v1.7 (the tag's name); anywhere else: dgxer:dev
 ```
 
 For each model it builds `dgx-serve-cuda`, `dgx-weights` and `dgx-serve` the way `dgxer build` does (see
@@ -194,8 +204,9 @@ build compiles its kernels and takes a while.
 
 `install.sh` also installs `dgxer`, which runs a model from a recipe, as the [Quickstart](#quickstart) shows. A recipe is
 one TOML file that holds the model and checkpoint, the build, the weight preparation and the serve settings. The
-built-in recipes are `qwen4` (the default when you give no `--recipe`), `qwen38` and `qwen4-bf16` (experimental). Your
-own recipes go in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/` and can extend a built-in one with
+built-in recipes are `qwen4` (the default when you give no `--recipe`), `qwen4-1m` (the same weights and server binary
+with a context of 1,048,576 tokens instead of 262,144; use it only when you need more than 262,144 tokens, because `qwen4`
+is the faster choice below that), `qwen38` and `qwen4-bf16` (experimental). Your own recipes go in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/` and can extend a built-in one with
 `extends = "qwen4"` in the `[recipe]` table.
 
 `dgxer recipe list`, `show NAME --resolved --origin`, `diff A B` and `validate` read and check recipes; `--set
@@ -255,6 +266,10 @@ and the settings themselves with the image's server and the GPU hidden. `--image
 the recipe's `container.image`, else `dgxer:<release>` (`dgxer:dev` for a development build of `dgxer`). `dgxer` pulls
 an image only with `--pull`. `dgxer stop` and `dgxer status` handle these containers like native servers.
 
+`dgxer start` reports a server as ready when `/health` answers and the port belongs to the container. With a rootless
+Docker, or one that remaps user ids, `dgxer` cannot see who holds the port and accepts any answer. If another program
+took the port while the weights were loading, the server then exits after the ready message, and `dgxer status` says so.
+
 ## Manual steps with Docker
 
 These steps do what the [Quickstart](#quickstart) does, without the `dgxer` command: two scripts run the preparation and
@@ -265,8 +280,8 @@ made.
 
 Run every step from the root of a dgxer source tree, in one shell. Do this once, for either model:
 
-1. Get the source at a release tag, and build its image `dgxer:v1.6` (see [Build](#build)):
-   `git clone --branch v1.6 https://github.com/salient-data/dgxer && cd dgxer && tools/build-image.sh`. A build outside
+1. Get the source at a release tag, and build its image `dgxer:v1.7` (see [Build](#build)):
+   `git clone --branch v1.7 https://github.com/salient-data/dgxer && cd dgxer && tools/build-image.sh`. A build outside
    a release tag is `dgxer:dev`, so use that name in the commands instead.
 2. Make the API key: the line of the Quickstart's step 1 that starts with `[ -f ~/.config/dgxer/api-key ]`.
 3. Define `wait_dgxer`, which the serve steps below use. It returns 0 once `GET /health` answers 200. It returns 1, with
@@ -289,8 +304,8 @@ Then follow the section of one model. Afterwards, send the Quickstart's first re
 `PORT=8101` before `tools/serve-engine.sh`, and give the port to `wait_dgxer` and to your clients. The script refuses to
 start on a port that is in use.
 
-One server fits in memory at a time. Stop a server with `docker rm -f` and its container's name, also before you retry
-a failed step: a running server holds about 100 GiB. When no such container exists, the command prints
+Run one server at a time. Stop a server with `docker rm -f` and its container's name, also before you retry
+a failed step: a running server holds up to about 100 GiB. When no such container exists, the command prints
 `No such container` and still returns 0.
 
 ### Qwen3.8-Flash-Next
@@ -306,11 +321,11 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6887e18c089fde
 
 # Prepare the weights: verify the download, decode its CSF scales, repack the PLE table, write the packed file.
 # Resumable: rerun the same command after an interruption. Logs go to $W/prepare/.
-tools/prepare-weights.sh --image dgxer:v1.6 --out "$W"
+tools/prepare-weights.sh --image dgxer:v1.7 --out "$W"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen38.
 set -a; . "$W/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.6 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.7 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -380,14 +395,14 @@ hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54fb0174e0913e6adf8
 
 # Verify the download and write the packed file (71.4 GiB). The packed file records revision fc694b54, and the
 #    server refuses it with any other checkpoint. Resumable.
-tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.6 --out "$WN"
+tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.7 --out "$WN"
 
 # Serve, with this weights.env, then wait until GET /health answers 200. weights.env sets MODEL_HOST to the checkpoint's directory in the Hugging Face cache. It
 #    also sets DGX_PLE_ROWS empty. The server reads this checkpoint's PLE rows from the shards and ignores
 #    DGX_PLE_ROWS; the empty value clears a rows path that an FP4-Local weights.env sourced earlier may have left in
 #    the shell.
 set -a; . "$WN/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.6 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.7 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -411,18 +426,18 @@ hf download nvidia/Qwen4-35B-NVFP4 --revision 8e5a3e908c39c939720386f56dccabdcc4
 
 # Prepare the weights: verify the download, convert the tokenizer, write the packed file (22.6 GB). Resumable:
 # rerun the same command after an interruption.
-tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.6 --out "$W4"
+tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.7 --out "$W4"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen4.
 # weights.env also sets TOKENIZER and CHAT_TEMPLATE, which serve-engine.sh mounts read-only, and the server's
 # model name follows from MODEL_REV: qwen4-35b-nvidia.
 set -a; . "$W4/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer:v1.6 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.7 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen4
 ```
 
-The first boot reads the 22.6 GB packed file. Like Qwen3.8, the server asks for about 100 GiB of memory. Stop it with
+The first boot reads the 22.6 GB packed file. After the start the server holds about 42 GiB of memory. Stop it with
 `docker rm -f dgxer-qwen4`.
 
 Qwen4 needs none of the Qwen3.8 steps' tuning variables: `--pack-admission`, `DGX_COPY=1` and `DGX_LANE_CAP=off` are
@@ -442,7 +457,7 @@ What `tools/prepare-weights.sh --checkpoint qwen4` does, inside the image like t
 **BF16 dense weights (experimental).** FP8 is the default and the tested configuration. To keep the checkpoint's
 BF16 weights outside the routed experts in BF16 instead, prepare a second weights directory with `--dense bf16` and
 serve from its weights.env:
-`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.6 --out /data/dgxer-weights-qwen4-bf16`.
+`tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.7 --out /data/dgxer-weights-qwen4-bf16`.
 Its packed file, `qwen4-35b-nvidia-8e5a3e90-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
 correspondingly more memory. Its weights.env sets `DENSE_PRECISION=bf16`, which `tools/serve-engine.sh` passes to the
 server as `--qwen4-dense-precision bf16`. The server refuses a BF16 pack served as FP8, and an FP8 pack served as
@@ -488,7 +503,7 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
 | `GET /v1/models` | OpenAI | |
 | `POST /tokenize`, `POST /detokenize` | token ids | |
 | `GET /metrics` | Prometheus | Includes `dgx_worker_resets_total`, `dgx_lane_errors_total{kind="nonfinite"\|"catchup"}` (`catchup` is reserved and stays 0 today), `dgx_nonfinite_cache_rejects_total` and `dgx_prompt_snap_skipped_total{reason="rejected"\|"check_busy"}` (see Device errors below) |
-| `GET /health` | | **No key needed.** 200 once the engine has warmed up, else 503. After a worker reset it is still 200, with the body `degraded: worker reset at <time>, <reason>` (an empty body means ok). |
+| `GET /health` | | **No key needed.** 200 once the engine has warmed up, else 503. After a worker reset it is still 200, with the body `degraded: worker reset at <time>, <reason>`. While a request waits for KV cache pages, the body has a line `waiting for KV pages: req N, S s`. An empty body means neither. The header `x-dgxer-kernels` names the longest context the loaded kernels serve. |
 
 - **Text only.** Image, audio, video, file and document parts are accepted on every route. Each one is replaced
   by a short note saying it was omitted, so a conversation that holds one keeps working.
@@ -549,6 +564,9 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
     schema nodes is refused.
   - Regex and choice lists: 64 KiB.
 
+  A grammar that passes these checks can still prove too complex while the answer is generated. Then the request gets
+  HTTP 400 with the reason, or an error event if it is already streaming.
+
   At most 2 grammars compile at a time; other requests wait in arrival order. The compile queue waits up to
   `DGX_QUEUE_TIMEOUT_S`, or 30 s when that is off; past it the request gets 503 with `Retry-After`. A request that
   compiles then waits for a lane (engine admission) as usual. A grammar that crashes the compiler gets HTTP 500
@@ -606,7 +624,11 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
     [Qwen4-35B-A3B](#qwen4-35b-a3b)).
 
   The binaries run on GB10 (sm_121a) only.
-- **Concurrent sequences share one KV page pool** of 1M tokens; a prompt that does not fit waits.
+- **Concurrent sequences share one KV page pool** of 1M tokens (1.2M with `qwen4-1m`). A request that does not fit waits,
+  and for up to 60 seconds later requests that fit may go ahead of it. It cannot take pages that are reserved for a
+  running answer. Several long answers together can still need more pages than the pool has: then an answer can end with
+  an error that says `KV pages exhausted`. A request that has to wait for pages also empties the prefix cache, so the
+  next request that repeats an earlier prompt computes it again.
 - **Greedy output can differ with batch composition.** Requests share verify rounds, so at a near-tie between two
   tokens, what else is running can decide the pick. Batch equality is tested only at a fixed draft depth.
 - **The default decode path is not run-to-run deterministic for some prompts.** The same greedy request, sent
@@ -614,7 +636,7 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
   the row-identity mode used in dgxer's own release checks exists only in its development tools, for one sequence.
 - **Constrained requests verify one token per round**, without drafts: JSON schema, grammar and `min_tokens`.
 - **Usable context.** 262,080 tokens with copy drafts on and 262,112 with them off, at the default
-  `--max-model-len 262144`: the server keeps the rest for the decoding rounds in flight. A prompt that fills the
+  `--max-model-len 262144`; 1,048,512 and 1,048,544 with `qwen4-1m`. The server keeps the rest for the decoding rounds in flight. A prompt that fills the
   usable context is refused as `prompt is too long: N tokens > M maximum`.
 
 ## The image: one for every model

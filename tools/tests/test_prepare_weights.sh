@@ -46,7 +46,9 @@ chmod +x "$TMP/bin/docker"
 FAILED=0
 pass() { echo "PASS $1: $2"; }
 fail() { echo "FAIL $1: $2"; FAILED=1; }
-skip() { echo "SKIP $1: $2"; }
+# A skipped test proves nothing: the last line counts them, and REQUIRE_ALL=1 (a release's test run) fails on one.
+SKIPPED=0
+skip() { echo "SKIP $1: $2"; SKIPPED=$((SKIPPED + 1)); [[ "${REQUIRE_ALL:-0}" != 1 ]] || fail "$1" "skipped with REQUIRE_ALL=1"; }
 
 # One dry run, shared by T1 and T2.
 DRY_OUT="" DRY_RC=-1
@@ -284,4 +286,20 @@ STUB
   else pass T11 "the image packages line runs grep in the image with --entrypoint grep and logs both rows"; fi
 fi
 
+# --- T12: the Hub cache and the host's python3 --------------------------------------------------------------------
+# With only XDG_CACHE_HOME set, serve-engine.sh looks for the default checkpoint where `hf download` puts it. The
+# directory is empty, so the refusal names the path. No snapshot is needed.
+N12="$(env -u HF_HUB_CACHE -u HF_HOME -u MODEL_HOST -u MODEL_REV XDG_CACHE_HOME="$TMP/xdg" PATH="$TMP/bin:$PATH" IMAGE=t12:none DRY_RUN=1 ENGINE=mock bash "$SERVE" 2>&1)"
+if grep -qF "no checkpoint at $TMP/xdg/huggingface/hub/models--nvidia--Qwen3.8-Flash-Next-FP4-Local/snapshots/" <<<"$N12"; then
+  pass T12a "serve-engine.sh's default checkpoint follows XDG_CACHE_HOME"
+else fail T12a "the default checkpoint is not under XDG_CACHE_HOME: $(tail -1 <<<"$N12")"; fi
+if grep -qF '$XDG_CACHE_HOME/huggingface/hub' < <(sed -n '/--hub DIR/,/--image IMAGE/p' "$PREP"); then
+  pass T12b "prepare-weights.sh's help names XDG_CACHE_HOME"
+else fail T12b "prepare-weights.sh's --hub help does not name XDG_CACHE_HOME"; fi
+# Every native python3 step passes -B, so that no __pycache__ appears in the installed tools directory.
+nopyc="$(grep -nE 'run env CUDA_VISIBLE_DEVICES= python3 ' "$PREP" | grep -vE 'python3 (-I )?-B ')"
+if [[ -z "$nopyc" ]]; then pass T12c "the native python3 steps write no __pycache__"
+else fail T12c "a native python3 step has no -B: $nopyc"; fi
+
+(( SKIPPED == 0 )) || echo "$SKIPPED tests skipped: they need the Qwen4 snapshot (Q4_SNAP)"
 exit "$FAILED"

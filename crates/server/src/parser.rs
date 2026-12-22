@@ -381,12 +381,17 @@ impl StreamParser {
     }
 
     /// Adds `tail_text` and ends the input. The delta carries the rest of the
-    /// content and all tool calls. Calls after this one return empty deltas.
+    /// content and all tool calls, without a call whose name was still open.
+    /// Calls after this one return empty deltas.
     pub fn finish(&mut self, g: &Qwen3Grammar, tail_text: &str) -> Delta {
         if self.finished {
             return Delta::default();
         }
         self.feed(g, tail_text, true);
+        if self.mode == Mode::Name {
+            // The name's `>` never came, so the name may be cut short, and a cut name can be another tool's full name.
+            self.records.pop();
+        }
         self.finished = true;
         let r = self.result();
         let full = r.content.unwrap_or_default();
@@ -1237,6 +1242,43 @@ mod tests {
         assert_eq!(sp.push_text(&g, "more"), Delta::default());
         assert_eq!(sp.finish(&g, ""), Delta::default());
         assert_eq!(sp.result().tool_calls.map(|c| c.len()), Some(1));
+    }
+
+    /// Input that ends inside a call's name leaves a shortened name, which can be another tool's full name. That call
+    /// is dropped, whatever ended the input; the text and the complete calls before it stay, streamed or not.
+    #[test]
+    fn a_call_cut_inside_its_name_is_dropped() {
+        const DONE: &str = "\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n";
+        const OSLO: (&str, &str) = ("get_weather", r#"{"city": "Oslo"}"#);
+        let open = Step::Marker("<tool_call>");
+        type Case = (&'static str, Vec<Step>, Option<&'static str>, &'static [(&'static str, &'static str)]);
+        let cases: Vec<Case> = vec![
+            ("token limit", vec![Step::Text("I'll look.\n\n"), open, Step::Text("\n<function=read"), Step::Finish("")], Some("I'll look.\n\n"), &[]),
+            ("the detokenizer's tail", vec![Step::Text("I'll look.\n\n"), open, Step::Text("\n<function=read"), Step::Finish("_f")], Some("I'll look.\n\n"), &[]),
+            ("end token", vec![Step::Text("I'll look.\n\n"), open, Step::Text("\n<function=read"), Step::Silent("<|im_end|>"), Step::Finish("")], Some("I'll look.\n\n"), &[]),
+            ("stop string", vec![Step::Text("I'll look.\n\n"), open, Step::Cut("\n<function=read"), Step::Finish("")], Some("I'll look.\n\n"), &[]),
+            ("no text before it", vec![open, Step::Text("\n<function=read"), Step::Finish("")], None, &[]),
+            ("no wrapper", vec![Step::Text("Hi <function=read"), Step::Finish("")], Some("Hi "), &[]),
+            ("after a complete call", vec![open, Step::Text(DONE), Step::Marker("</tool_call>"), open, Step::Text("\n<function=read"), Step::Finish("")], None, &[OSLO]),
+            ("text and a complete call", vec![Step::Text("I'll look.\n\n"), open, Step::Text(DONE), Step::Text("<function=read"), Step::Finish("")], Some("I'll look."), &[OSLO]),
+            // Not cut inside the name: the call stays.
+            ("the name is complete", vec![open, Step::Text("\n<function=read_file>"), Step::Finish("")], None, &[("read_file", "{}")]),
+        ];
+        let g = grammar();
+        for (what, steps, content, want) in cases {
+            let mut sp = StreamParser::new(ParseOptions { tools: Tools::Weather.list(), ..Default::default() });
+            let (mut text, mut released) = (String::new(), Vec::new());
+            for step in steps {
+                let d = apply(&mut sp, &g, step);
+                text.push_str(d.content.as_deref().unwrap_or(""));
+                released.extend(d.tool_calls);
+            }
+            assert_eq!(released, calls(want), "{what}: streamed calls");
+            let r = sp.result();
+            assert_eq!(r.tool_calls.unwrap_or_default(), calls(want), "{what}: calls");
+            assert_eq!(r.content.as_deref(), content, "{what}: content");
+            assert_eq!(text, content.unwrap_or(""), "{what}: streamed content");
+        }
     }
 
     // The parser specification, section 8 vectors, groups R, C, S, T and A.

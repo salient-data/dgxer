@@ -93,6 +93,9 @@ pub enum EngineEvent {
     Token { id: u32, logprobs: Option<TokenLogprobs> },
     Finished(FinishReason),
     Error(String),
+    /// The request's grammar compiled but could not be applied while generating (it passed a parser limit). The same
+    /// request fails again, so the routes answer 400 when no response has started.
+    Grammar(String),
     /// The engine dropped the request before running it: it waited longer than
     /// the queue timeout ([`QueueLimits::timeout`]). The client may retry; the
     /// routes answer 503 when no response has started.
@@ -133,7 +136,7 @@ impl RequestHandle {
 
     pub async fn next(&mut self) -> Option<EngineEvent> {
         let e = self.events.recv().await;
-        if matches!(e, None | Some(EngineEvent::Finished(_) | EngineEvent::Error(_) | EngineEvent::Unavailable(_))) {
+        if matches!(e, None | Some(EngineEvent::Finished(_) | EngineEvent::Error(_) | EngineEvent::Grammar(_) | EngineEvent::Unavailable(_))) {
             self.done = true;
         }
         e
@@ -334,8 +337,18 @@ pub trait Engine: Send + Sync + 'static {
     fn degraded(&self) -> Option<String> {
         None
     }
+    /// The GPU kernels the engine loaded, e.g. `qwen4 up to 262144 tokens`: `/health` names them in its
+    /// `x-dgxer-kernels` header. None: no GPU kernels.
+    fn kernels(&self) -> Option<String> {
+        None
+    }
     /// Counters of the errors the engine contained (`/metrics`).
     fn robust_counters(&self) -> RobustCounters {
         RobustCounters::default()
+    }
+    /// The request at the queue's front that waits for KV pages (admission deferred it: the running lanes'
+    /// promises leave too few pages), and for how many seconds. `/health` says so, and `/metrics` has the wait.
+    fn kv_wait(&self) -> Option<(RequestId, u64)> {
+        None
     }
 }

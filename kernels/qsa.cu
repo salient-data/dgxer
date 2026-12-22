@@ -27,6 +27,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include <type_traits>
+
 #include "common.cuh"
 #include "shapes.cuh"
 
@@ -591,11 +593,139 @@ constexpr int MG = 1;                             // CTA groups per (sequence, k
 constexpr int LMT = (MT + MG - 1) / MG;           // m-tiles per CTA: 7 / 5
 // One warp per m-tile in the QK stage (warp < lmt), so a CTA's tiles fit its 8 warps (256 threads).
 static_assert(LMT <= 8, "qsa_attend: one warp per m-tile of 16 query rows");
-static_assert(dgx_shape::MAX_CTX / CR <= 65536, "selected blocks are u16 ids");
-constexpr int MAP_WORDS = dgx_shape::MAX_CTX / CR / 32;  // block bitmap: MAX_CTX (262144) tokens of context
+static_assert(dgx_shape::MAX_CTX / CR <= 0x7fffffff, "selected blocks are 32-bit ids, read back as int");
+
+// The union of a CTA's row selections and open-group tail blocks, by a block bitmap built in the attend's ring while
+// the ring is idle (after every warp has read its Q fragments, before the first batch's loads). The bitmap covers one
+// million tokens whatever MAX_CTX is (the union test kernel runs positions past MAX_CTX), and only the words up to the
+// highest block the rows touch are cleared and scanned. Each CTA keeps only its split's entries
+// (block << MASK_BITS) | row mask, ranks u0 .. u1 - 1 in ascending block order, which it writes over the front of the
+// selections. crates/kernels/src/qsa_union_ref.rs models every step (union_split_kernel).
+constexpr int MASK_BITS = 10;
+constexpr int UNION_MAP_WORDS = (1 << 20) / CR / 32;                  // 8192 words: the blocks of 1M tokens
+constexpr int UNION_MAX = ATT_ROWS * TOPK + ATT_ROWS;                 // 4617: every selection and every open tail
+constexpr int SPLIT_CAP = (UNION_MAX + NSPLIT - 1) / NSPLIT;          // 193: entries of one split at most
+constexpr int UNION_RING_BYTES = (UNION_MAP_WORDS + 2 * SPLIT_CAP) * 4;  // bitmap, then the split's blocks and masks
+static_assert(ATT_ROWS <= MASK_BITS, "a union entry's row mask holds every row");
+static_assert(dgx_shape::MAX_CTX <= (1 << 20), "the union's bitmap covers MAX_CTX tokens");
+static_assert((1 << 20) / CR < (1 << (32 - MASK_BITS)), "a union entry holds the block id in 22 bits");
+// A split takes floor((s + 1) U / NSPLIT) - floor(s U / NSPLIT) <= ceil(U / NSPLIT) entries, and U <= UNION_MAX
+// (at most TOPK live selections per row, at most one open tail per row).
+static_assert(SPLIT_CAP * NSPLIT >= UNION_MAX, "a split's entries fit SPLIT_CAP");
+
+// Stages the rows' selections: s_ids[r * TOPK + j] = sel[row0 + r][j], 16 bytes per load, all of a thread's loads
+// in flight together. The caller syncs before the ids are read.
+__device__ __forceinline__ void union_stage(unsigned* s_ids, const int* __restrict__ sel, int row0, int R) {
+    const int tid = threadIdx.x;
+    constexpr int PER = (ATT_ROWS * TOPK / 4 + 255) / 256;  // <= 5 loads per thread
+    int4 v[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int i = tid + k * 256;
+        if (i < R * (TOPK / 4)) v[k] = *reinterpret_cast<const int4*>(sel + (size_t)(row0 + i / (TOPK / 4)) * TOPK + (i % (TOPK / 4)) * 4);
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int i = tid + k * 256;
+        if (i < R * (TOPK / 4)) *reinterpret_cast<int4*>(s_ids + i * 4) = v[k];
+    }
+}
+
+// %globaltimer into clk[k] from thread 0 when clk is not null (the union test kernel's phase readings; the attend
+// passes null and the stores compile out of nothing it uses).
+__device__ __forceinline__ void union_stamp(unsigned long long* clk, int k) {
+    if (clk && threadIdx.x == 0) {
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        clk[k] = t;
+    }
+}
+
+// The union of rows pos0 .. pos0 + R - 1 (their live selections in s_ids, nsel_r[r] each, ascending, and every row's
+// open tail block) and this split's share of it. Every thread of the CTA calls it (blockDim 256); the staged ids and
+// nsel_r, tail_b, tail_n must be written before the call (the first barrier publishes them). `ring` is UNION_RING_BYTES
+// of scratch that nobody else touches until the caller's next barrier: the bitmap, then the split's blocks and row masks.
+// Writes entry u0 + i, (block << MASK_BITS) | mask, to s_out[i] for i < u1 - u0, where u0 = split U / NSPLIT and
+// u1 = (split + 1) U / NSPLIT, and returns U. A row's bit is set when the row selected the block below its own tail
+// block (a block at or past it is in the union for the rows whose tail is later). s_out may alias s_ids: the entries
+// are written after the last read of the ids. The last read of `ring` is the entry write at the end; the caller syncs
+// before it reads s_out or reuses the ring.
+__device__ __forceinline__ int union_split(const unsigned* s_ids, unsigned* s_out, unsigned* ring, int* s_warp, int R,
+                                           int pos0, int split, const int* nsel_r, const int* tail_b, const int* tail_n,
+                                           int& u0, int& u1, unsigned long long* clk = nullptr) {
+    unsigned* s_map = ring;
+    int* s_blk = reinterpret_cast<int*>(ring + UNION_MAP_WORDS);
+    unsigned* s_msk = ring + UNION_MAP_WORDS + SPLIT_CAP;
+    const int tid = threadIdx.x;
+    const int last_block = (pos0 + R - 1) / CR;  // highest block any row selects or holds open
+    const int words = last_block / 32 + 1;
+    __syncthreads();  // the ids and row constants are written, and every warp is done with what the ring held before
+    union_stamp(clk, 1);
+    for (int i = tid; i < words; i += blockDim.x) s_map[i] = 0u;
+    for (int i = tid; i < SPLIT_CAP; i += blockDim.x) s_msk[i] = 0u;
+    __syncthreads();
+    for (int i = tid; i < R * TOPK; i += blockDim.x) {
+        const int r = i / TOPK, j = i % TOPK;
+        if (j < nsel_r[r]) {
+            const unsigned b = s_ids[i];
+            if (b <= (unsigned)last_block) atomicOr(&s_map[b >> 5], 1u << (b & 31));  // a selection names a block the rows have
+        }
+    }
+    if (tid < R && tail_n[tid] > 0) atomicOr(&s_map[tail_b[tid] >> 5], 1u << (tail_b[tid] & 31));
+    __syncthreads();
+    // Thread tid owns words [w0, w1); ranks follow block order.
+    const int wpt = (words + blockDim.x - 1) / blockDim.x;
+    const int w0 = min(tid * wpt, words), w1 = min(w0 + wpt, words);
+    int cnt = 0;
+    for (int w = w0; w < w1; ++w) cnt += __popc(s_map[w]);
+    int U;
+    int r = cta_scan(cnt, s_warp, &U);
+    u0 = split * U / NSPLIT;
+    u1 = (split + 1) * U / NSPLIT;
+    union_stamp(clk, 2);
+    for (int w = w0; w < w1 && r < u1; ++w) {
+        unsigned bits = s_map[w];
+        while (bits) {
+            const int bit = __ffs(bits) - 1;
+            bits &= bits - 1;
+            if (r >= u0 && r < u1) s_blk[r - u0] = w * 32 + bit;
+            ++r;
+        }
+    }
+    __syncthreads();
+    const int n = u1 - u0;
+    for (int p = tid; p < n * R; p += blockDim.x) {
+        const int i = p / R, rr = p % R, b = s_blk[i];
+        if (b < tail_b[rr]) {  // binary search the row's ascending selection
+            const unsigned* sr = s_ids + rr * TOPK;
+            int lo = 0, hi = nsel_r[rr];
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (sr[mid] < (unsigned)b) lo = mid + 1; else hi = mid;
+            }
+            if (lo < nsel_r[rr] && sr[lo] == (unsigned)b) atomicOr(&s_msk[i], 1u << rr);
+        }
+    }
+    __syncthreads();  // the last read of the ids
+    for (int i = tid; i < n; i += blockDim.x) s_out[i] = ((unsigned)s_blk[i] << MASK_BITS) | s_msk[i];
+    return U;
+}
 constexpr int P_STRIDE = CHUNK + 8;               // 16-bit P row, padded against bank conflicts
 constexpr int PART_ROW = HD / 2 + 2;              // floats per query row: O / l as 256 f16, then m, l
 
+// Two versions of AttendSmem and attend() exist. Kernels whose MAX_CTX is at most 262144 (Qwen3.8's, and Qwen4's build
+// for the default context) compile the one with 16-bit block ids, qsa_attend_u16.cuh, which is v1.6's code unchanged:
+// their machine code stays the measured v1.6 code. Qwen4's build for longer contexts needs the 32-bit ids below. The
+// 16-bit version goes once the 32-bit ids have been measured against it, for outputs and speed.
+#if DGX_MODEL == DGX_MODEL_QWEN38 || defined(DGX_KERNELS_MAX_CTX)
+#define DGX_QSA_U16_IDS 1
+#else
+#define DGX_QSA_U16_IDS 0
+#endif
+static_assert((DGX_QSA_U16_IDS == 1) == (dgx_shape::MAX_CTX <= 262144), "the 16-bit attend serves exactly the builds up to 262144 tokens");
+#if DGX_QSA_U16_IDS
+#include "qsa_attend_u16.cuh"
+#else
 template <typename KV> struct AttendSmem {
     static constexpr int BATCH = sizeof(KV) == 1 ? 192 : 96;  // union blocks staged per batch
     static constexpr int ROWB = 2 * HD * (int)sizeof(KV) + 16;  // K | V of one token, padded
@@ -604,9 +734,10 @@ template <typename KV> struct AttendSmem {
     static constexpr int RING = 0;
     static constexpr int P = RING + STAGES * STAGE;            // 16-bit [LMT * 16][P_STRIDE]
     static constexpr int ALPHA = P + LMT * 16 * P_STRIDE * 2;   // f32 [LMT * 16]
-    static constexpr int SEL = ALPHA + LMT * 16 * 4;            // u16 [ATT_ROWS][TOPK] selections (blocks < 65536)
-    static constexpr int MAP = SEL + ATT_ROWS * TOPK * 2;       // u32 [MAP_WORDS] union bitmap
-    static constexpr int UBLK = MAP + MAP_WORDS * 4;            // i32 [BATCH] union blocks of this batch
+    // u32 [ATT_ROWS][TOPK]: the selected block ids (union_stage), then from its front this split's union entries
+    // (union_split). 16-byte aligned.
+    static constexpr int SEL = ALPHA + LMT * 16 * 4;
+    static constexpr int UBLK = SEL + ATT_ROWS * TOPK * 4;      // i32 [BATCH] union blocks of this batch
     static constexpr int OFF = UBLK + BATCH * 4;                // i64 [BATCH * CR] token offsets
     static constexpr int TMASK = OFF + BATCH * CR * 8;          // u16 [BATCH * CR] row masks, chunk order
     static constexpr int TM = TMASK + BATCH * CR * 2;           // u16 [BATCH * CR] row masks, block order
@@ -618,6 +749,8 @@ template <typename KV> struct AttendSmem {
     static constexpr int WARP = ROWS + 3 * ATT_ROWS * 4;        // i32 [33] scan scratch
     static constexpr int BYTES = WARP + 33 * 4 + 12;
     static_assert(QROWS * HD * 2 <= ALPHA, "Q staging aliases the ring and P");
+    static_assert(STAGES * STAGE >= UNION_RING_BYTES, "union_split's bitmap and split tables live in the ring, idle between the Q fragment loads and the first batch");
+    static_assert(SEL % 16 == 0, "the selections are staged with 16-byte stores");
 };
 
 // PIECES: descriptors per sequence (1, or 2 or 4 after fwd_qsa_pieces).
@@ -636,8 +769,7 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
     extern __shared__ __align__(16) unsigned char smem[];
     uint16_t* s_p = reinterpret_cast<uint16_t*>(smem + L::P);
     float* s_alpha = reinterpret_cast<float*>(smem + L::ALPHA);
-    uint16_t* s_sel = reinterpret_cast<uint16_t*>(smem + L::SEL);
-    unsigned* s_map = reinterpret_cast<unsigned*>(smem + L::MAP);
+    unsigned* s_sel = reinterpret_cast<unsigned*>(smem + L::SEL);  // selected ids, then this split's union entries
     int* s_ublk = reinterpret_cast<int*>(smem + L::UBLK);
     long long* s_off = reinterpret_cast<long long*>(smem + L::OFF);
     uint16_t* s_tmask = reinterpret_cast<uint16_t*>(smem + L::TMASK);
@@ -685,30 +817,7 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
         tail_b[tid] = tid < R ? (pos + 1) / CR : -1;
         tail_n[tid] = tid < R ? (pos + 1) % CR : 0;
     }
-    // Selections, 16 bytes per load, all of a thread's loads in flight together.
-    {
-        constexpr int PER = (ATT_ROWS * TOPK / 4 + 255) / 256;  // <= 5 loads per thread
-        int4 v[PER];
-#pragma unroll
-        for (int k = 0; k < PER; ++k) {
-            const int i = tid + k * 256;
-            if (i < R * (TOPK / 4)) v[k] = *reinterpret_cast<const int4*>(sel + (size_t)(row0 + i / (TOPK / 4)) * TOPK + (i % (TOPK / 4)) * 4);
-        }
-#pragma unroll
-        for (int k = 0; k < PER; ++k) {
-            const int i = tid + k * 256;
-            if (i < R * (TOPK / 4)) {
-                uint16_t* d = s_sel + (i / (TOPK / 4)) * TOPK + (i % (TOPK / 4)) * 4;
-                d[0] = (uint16_t)v[k].x;
-                d[1] = (uint16_t)v[k].y;
-                d[2] = (uint16_t)v[k].z;
-                d[3] = (uint16_t)v[k].w;
-            }
-        }
-    }
-    const int last_block = (pos0 + R - 1) / CR;  // highest block any row touches
-    const int words = last_block / 32 + 1;
-    for (int i = tid; i < words; i += blockDim.x) s_map[i] = 0u;
+    union_stage(s_sel, sel, row0, R);
     cp_async_wait<0>();
     __syncthreads();
 
@@ -728,24 +837,12 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
         }
 
     QSA_STAMP(1);
-    // Union of the rows' selections and open-group tail blocks, as a bitmap.
-    for (int i = tid; i < R * TOPK; i += blockDim.x) {
-        const int r = i / TOPK, j = i % TOPK;
-        if (j < nsel_r[r]) {
-            const int b = s_sel[i];
-            atomicOr(&s_map[b >> 5], 1u << (b & 31));
-        }
-    }
-    if (tid < R && tail_n[tid] > 0) atomicOr(&s_map[tail_b[tid] >> 5], 1u << (tail_b[tid] & 31));
-    __syncthreads();
-    // Thread tid owns words [w0, w1); ranks follow block order.
-    const int wpt = (words + blockDim.x - 1) / blockDim.x;
-    const int w0 = min(tid * wpt, words), w1 = min(w0 + wpt, words);
-    int cnt = 0;
-    for (int w = w0; w < w1; ++w) cnt += __popc(s_map[w]);
-    int U;
-    const int rank0 = cta_scan(cnt, s_warp, &U);
-    const int u0 = split * U / NSPLIT, u1 = (split + 1) * U / NSPLIT;
+    // Union of the rows' selections and open-group tail blocks; this split's entries u0 .. u1 - 1, (block << MASK_BITS)
+    // | row mask, land at the front of s_sel. Ring hand-off: the ring holds the Q staging until the qa loads above,
+    // union_split's first barrier ends those reads, and union_split's entry writes are the ring's last union use. The
+    // batch loop's first __syncthreads orders them before the first issue() writes the ring.
+    int u0, u1;
+    union_split(s_sel, s_sel, reinterpret_cast<unsigned*>(smem + L::RING), s_warp, R, pos0, split, nsel_r, tail_b, tail_n, u0, u1);
     QSA_STAMP(2);
 
     // Online softmax state of rows g and g + 8 of this warp's m-tile, and the P V accumulators.
@@ -760,42 +857,19 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
 
     for (int ub = u0; ub < u1; ub += L::BATCH) {
         const int nu = min(L::BATCH, u1 - ub), n_tok = nu * CR;
-        __syncthreads();  // the previous batch is done with the staging arrays and the ring
-        {
-            int r = rank0;
-            for (int w = w0; w < w1; ++w) {
-                unsigned bitsw = s_map[w];
-                while (bitsw) {
-                    const int bit = __ffs(bitsw) - 1;
-                    bitsw &= bitsw - 1;
-                    if (r >= ub && r < ub + nu) s_ublk[r - ub] = w * 32 + bit;
-                    ++r;
-                }
-            }
-        }
-        __syncthreads();
+        __syncthreads();  // the previous batch is done with the staging arrays and the ring (first batch: the union is written and the ring is free)
         const int* tbl = table + (size_t)seq * table_width;
         // Row masks per token, then blocks sorted by (row mask, block), so a chunk
         // mostly holds blocks of the same rows and the other rows' tiles skip it.
-        // (A) page of each block; (B) one thread per (block, row) pair tests the
-        // row's selection; (C) token masks add the rows' open-group tails;
-        // (D) rank sort, two threads per key; (E) token offsets in sorted order.
+        // (A) block, page and selecting rows of each union entry; (C) token masks
+        // add the rows' open-group tails; (D) rank sort, two threads per key;
+        // (E) token offsets in sorted order.
         for (int i = tid; i < nu; i += blockDim.x) {
-            s_page[i] = tbl[s_ublk[i] / CK_PER_PAGE];
-            s_key[i] = 0u;
-        }
-        __syncthreads();
-        for (int p = tid; p < nu * R; p += blockDim.x) {
-            const int i = p / R, r = p % R, b = s_ublk[i];
-            if (b < tail_b[r]) {  // binary search the row's ascending selection
-                const uint16_t* sr = s_sel + r * TOPK;
-                int lo = 0, hi = nsel_r[r];
-                while (lo < hi) {
-                    const int mid = (lo + hi) >> 1;
-                    if (sr[mid] < b) lo = mid + 1; else hi = mid;
-                }
-                if (lo < nsel_r[r] && sr[lo] == b) atomicOr(&s_key[i], 1u << r);
-            }
+            const unsigned e = s_sel[ub - u0 + i];
+            const int b = (int)(e >> MASK_BITS);
+            s_ublk[i] = b;
+            s_page[i] = tbl[b / CK_PER_PAGE];
+            s_key[i] = e & ((1u << MASK_BITS) - 1u);
         }
         __syncthreads();
         for (int i = tid; i < nu; i += blockDim.x) {
@@ -1042,6 +1116,7 @@ __device__ void attend(const __nv_bfloat16* q, const __nv_bfloat16* proj, int st
         one(z0);
     }
 }
+#endif  // DGX_QSA_U16_IDS
 
 // Merge the NSPLIT partial results of every query row of every sequence, in
 // split order: with c_j = 2^(m_j - max m) l_j, o = bf16(sum_j c_j o_j * v_scale / sum_j c_j),
@@ -1162,9 +1237,9 @@ __device__ __forceinline__ int block_scan(int v, int* s_warp, int* total) {
 // Rows with fewer than TK_SMALL visible blocks run on CTA 0 alone.
 constexpr int TK_PARTS = 8;
 constexpr int TK_THREADS = 256;
-constexpr int TK_RUN = dgx_shape::MAX_CTX / qsa::CR / TK_PARTS / TK_THREADS;  // 32 scores per thread at MAX_CTX (262144) tokens
+constexpr int TK_RUN = dgx_shape::MAX_CTX / qsa::CR / TK_PARTS / TK_THREADS;  // most scores per thread: 32 at MAX_CTX 262144, 128 at 1048576
 constexpr int TK_CAND = 8192;                           // boundary-bin candidates kept per row
-constexpr int TK_SMALL = TK_THREADS * TK_RUN;           // up to 8192 visible blocks: one CTA
+constexpr int TK_SMALL = TK_THREADS * TK_RUN;           // fewer visible blocks (8192, or 32768 at 1M): one CTA
 // Per-row scratch: histograms (2048 + 1024 + 1024), per-CTA counts, candidate count, candidates.
 constexpr int TK_SCRATCH = 4096 + 2 * TK_PARTS + 1 + TK_CAND;
 
@@ -1403,29 +1478,192 @@ qsa_attend_merge_gs(const float* part, const __nv_bfloat16* proj, int stride, co
                     __nv_bfloat16* out, int nz) {
     qsa::attend_merge<true>(part, proj, stride, seqs, v_scale, out, nz);
 }
+// Test entry points of qsa_attend's union (tests/qsa_union.rs, examples/bench_qsa_union.rs). One sequence: R rows at
+// positions pos0 .. pos0 + R - 1, selections sel [R][TOPK] with counts n_sel [R]. Grid (x, y, z), 256 threads. CTA x
+// takes split x % NSPLIT of the union, as qsa_attend does, and the CTAs with y == z == 0 write the entries of their
+// split: out[0] = U, out[1 + i] = (block << MASK_BITS) | row mask of union entry i. When clk is not null, CTA (0, 0, 0)
+// thread 0 writes %globaltimer into clk[0] before staging and clk[3] after its split's entries are stored; the union
+// test also writes clk[1] (staging done, union_split's first barrier) and clk[2] (bitmap built and scanned).
+// qsa_union_test runs union_stage and union_split, the code qsa_attend runs (dynamic shared memory ATT_ROWS * TOPK * 4
+// + UNION_RING_BYTES + 240 bytes), for positions up to 1M tokens whatever MAX_CTX is. The bitmap tests run the union
+// qsa_attend ran before, a bitmap kept beside the selections with a per-batch rank fill and per-row binary search over
+// its split: qsa_union_bitmap_test with the MAX_CTX map and the selection slots of the earlier harness, byte for byte
+// ((ATT_ROWS * TOPK + 16) * 4 + MAX_CTX / CR / 32 * 4 + 2288 bytes; positions below MAX_CTX), and
+// qsa_union_bitmap_1m_test with a 1M-token map (ATT_ROWS * TOPK * 4 + UNION_MAP_WORDS * 4 + 2288 bytes).
+// Built only with the 32-bit attend, whose union they test: with 16-bit ids the module holds v1.6's kernels and no more.
+#if !DGX_QSA_U16_IDS
+namespace qsa_union_harness {
+using namespace qsa;
+__device__ __forceinline__ void rows(int* s_rows, const int* n_sel, int R, int pos0) {
+    if (threadIdx.x < ATT_ROWS) {
+        const int t = threadIdx.x, pos = pos0 + t;
+        s_rows[t] = t < R ? n_sel[t] : 0;
+        s_rows[ATT_ROWS + t] = t < R ? (pos + 1) / CR : -1;
+        s_rows[2 * ATT_ROWS + t] = t < R ? (pos + 1) % CR : 0;
+    }
+}
+__device__ __forceinline__ void stamp(unsigned long long* clk, int k) {
+    if (clk && threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        clk[k] = t;
+    }
+}
+}  // namespace qsa_union_harness
+
+extern "C" __global__ void __launch_bounds__(256)
+qsa_union_test(const int* sel, const int* n_sel, int R, int pos0, int* out, unsigned long long* clk) {
+    using namespace qsa_union_harness;
+    extern __shared__ __align__(16) unsigned char smem[];
+    unsigned* s_ids = reinterpret_cast<unsigned*>(smem);                  // [ATT_ROWS * TOPK], then the entries
+    unsigned* s_ring = s_ids + ATT_ROWS * TOPK;                          // [UNION_RING_BYTES / 4]
+    int* s_rows = reinterpret_cast<int*>(s_ring + UNION_RING_BYTES / 4);
+    int* s_warp = s_rows + 3 * ATT_ROWS;
+    unsigned long long* c0 = blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 ? clk : nullptr;
+    R = min(R, ATT_ROWS);
+    stamp(clk, 0);
+    rows(s_rows, n_sel, R, pos0);
+    union_stage(s_ids, sel, 0, R);
+    int u0, u1;
+    const int U = union_split(s_ids, s_ids, s_ring, s_warp, R, pos0, blockIdx.x % NSPLIT, s_rows, s_rows + ATT_ROWS,
+                              s_rows + 2 * ATT_ROWS, u0, u1, c0);
+    __syncthreads();
+    if (blockIdx.y != 0 || blockIdx.z != 0) return;
+    if (blockIdx.x % NSPLIT == 0 && threadIdx.x == 0) out[0] = U;
+    for (int i = threadIdx.x; i < u1 - u0; i += blockDim.x) out[1 + u0 + i] = (int)s_ids[i];
+    __syncthreads();
+    stamp(clk, 3);  // after the entries' stores, as in qsa_union_bitmap_test
+}
+
+namespace qsa_union_harness {
+template <int SEL_WORDS, int MAP_WORDS>
+__device__ __forceinline__ void bitmap_union(const int* sel, const int* n_sel, int R, int pos0, int* out, unsigned long long* clk) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    unsigned* s_sel = reinterpret_cast<unsigned*>(smem);          // [SEL_WORDS]
+    unsigned* s_map = s_sel + SEL_WORDS;                           // [MAP_WORDS]
+    int* s_ublk = reinterpret_cast<int*>(s_map + MAP_WORDS);       // [256]
+    unsigned* s_key = reinterpret_cast<unsigned*>(s_ublk + 256);   // [256]
+    int* s_rows = reinterpret_cast<int*>(s_key + 256);
+    int* s_warp = s_rows + 3 * ATT_ROWS;
+    const int* nsel_r = s_rows;
+    const int* tail_b = s_rows + ATT_ROWS;
+    const int* tail_n = s_rows + 2 * ATT_ROWS;
+    const int tid = threadIdx.x;
+    R = min(R, ATT_ROWS);
+    stamp(clk, 0);
+    rows(s_rows, n_sel, R, pos0);
+    {
+        constexpr int PER = (ATT_ROWS * TOPK / 4 + 255) / 256;
+        int4 v[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int i = tid + k * 256;
+            if (i < R * (TOPK / 4)) v[k] = *reinterpret_cast<const int4*>(sel + (size_t)(i / (TOPK / 4)) * TOPK + (i % (TOPK / 4)) * 4);
+        }
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int i = tid + k * 256;
+            if (i < R * (TOPK / 4)) *reinterpret_cast<int4*>(s_sel + i * 4) = v[k];
+        }
+    }
+    const int last_block = (pos0 + R - 1) / CR;
+    const int words = last_block / 32 + 1;
+    for (int i = tid; i < words; i += blockDim.x) s_map[i] = 0u;
+    __syncthreads();
+    for (int i = tid; i < R * TOPK; i += blockDim.x) {
+        const int r = i / TOPK, j = i % TOPK;
+        if (j < nsel_r[r]) {
+            const int b = s_sel[i];
+            atomicOr(&s_map[b >> 5], 1u << (b & 31));
+        }
+    }
+    if (tid < R && tail_n[tid] > 0) atomicOr(&s_map[tail_b[tid] >> 5], 1u << (tail_b[tid] & 31));
+    __syncthreads();
+    const int wpt = (words + blockDim.x - 1) / blockDim.x;
+    const int w0 = min(tid * wpt, words), w1 = min(w0 + wpt, words);
+    int cnt = 0;
+    for (int w = w0; w < w1; ++w) cnt += __popc(s_map[w]);
+    int U;
+    const int rank0 = cta_scan(cnt, s_warp, &U);
+    const int split = blockIdx.x % NSPLIT, u0 = split * U / NSPLIT, u1 = (split + 1) * U / NSPLIT;
+    const bool writer = blockIdx.y == 0 && blockIdx.z == 0;
+    for (int ub = u0; ub < u1; ub += 256) {
+        const int nu = min(256, u1 - ub);
+        __syncthreads();
+        int r = rank0;
+        for (int w = w0; w < w1; ++w) {
+            unsigned bitsw = s_map[w];
+            while (bitsw) {
+                const int bit = __ffs(bitsw) - 1;
+                bitsw &= bitsw - 1;
+                if (r >= ub && r < ub + nu) s_ublk[r - ub] = w * 32 + bit;
+                ++r;
+            }
+        }
+        for (int i = tid; i < nu; i += blockDim.x) s_key[i] = 0u;
+        __syncthreads();
+        for (int p = tid; p < nu * R; p += blockDim.x) {
+            const int i = p / R, rr = p % R, b = s_ublk[i];
+            if (b < tail_b[rr]) {
+                const unsigned* sr = s_sel + rr * TOPK;
+                int lo = 0, hi = nsel_r[rr];
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (sr[mid] < (unsigned)b) lo = mid + 1; else hi = mid;
+                }
+                if (lo < nsel_r[rr] && sr[lo] == (unsigned)b) atomicOr(&s_key[i], 1u << rr);
+            }
+        }
+        __syncthreads();
+        if (writer)
+            for (int i = tid; i < nu; i += blockDim.x) out[1 + ub + i] = (int)(((unsigned)s_ublk[i] << MASK_BITS) | s_key[i]);
+    }
+    __syncthreads();
+    stamp(clk, 3);
+    if (writer && split == 0 && tid == 0) out[0] = U;
+}
+}  // namespace qsa_union_harness
+
+extern "C" __global__ void __launch_bounds__(256)
+qsa_union_bitmap_test(const int* sel, const int* n_sel, int R, int pos0, int* out, unsigned long long* clk) {
+    qsa_union_harness::bitmap_union<qsa::ATT_ROWS * qsa::TOPK + 16, dgx_shape::MAX_CTX / qsa::CR / 32>(sel, n_sel, R, pos0, out, clk);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qsa_union_bitmap_1m_test(const int* sel, const int* n_sel, int R, int pos0, int* out, unsigned long long* clk) {
+    qsa_union_harness::bitmap_union<qsa::ATT_ROWS * qsa::TOPK, qsa::UNION_MAP_WORDS>(sel, n_sel, R, pos0, out, clk);
+}
+#endif  // !DGX_QSA_U16_IDS
+
 static_assert(qsa::ScoreSmem<__nv_fp8_e4m3>::BYTES == 62464, "keep QSA_SELECT_SCORE_IX8_SMEM in crates/kernels/src/lib.rs in sync");
 static_assert(qsa::ScoreSmem<__nv_bfloat16>::BYTES == 95232, "keep QSA_SELECT_SCORE_IX16_SMEM in crates/kernels/src/lib.rs in sync");
-// AttendSmem depends on the model only through LMT (the P and ALPHA tables: LMT * 16 * (P_STRIDE 40 * 2 + 4) = LMT * 1344
-// bytes), so Qwen4 (LMT 5) is 2 * 1344 = 2688 bytes below Qwen3.8 (LMT 7). MAP_WORDS is 262144 / 4 / 32 = 2048 for both.
+// AttendSmem's layout, by the version of the attend (LMT m-tiles: Qwen3.8 7, Qwen4 5).
+// 32-bit block ids (Qwen4): the selections are ATT_ROWS * TOPK u32 = 18432 bytes for both KV formats; the union's bitmap
+// lives in the ring (UNION_RING_BYTES 34312).
 //   KV8 (BATCH 192, ROWB 528, STAGES 3, STAGE 32 * 528 = 16896): P = 50688, ALPHA = P + LMT * 1280,
-//     SEL = ALPHA + LMT * 64, MAP = SEL + 9216, UBLK = MAP + 8192, OFF = UBLK + 768, TMASK = OFF + 6144,
+//     SEL = ALPHA + LMT * 64, UBLK = SEL + 18432, OFF = UBLK + 768, TMASK = OFF + 6144,
 //     TM = TMASK + 1536, KEY = TM + 1536, ORDER = KEY + 768, CMASK = ORDER + 768, PAGE_ = CMASK + 96,
 //     ROWS = PAGE_ + 768, WARP = ROWS + 108, BYTES = WARP + 144.
-//     Qwen3.8 (LMT 7): ALPHA 59648, SEL 60096, MAP 69312, UBLK 77504, OFF 78272, TMASK 84416, TM 85952, KEY 87488,
-//       ORDER 88256, CMASK 89024, PAGE_ 89120, ROWS 89888, WARP 89996, BYTES 90140.
-//     Qwen4 (LMT 5): ALPHA 57088, SEL 57408, MAP 66624, UBLK 74816, OFF 75584, TMASK 81728, TM 83264, KEY 84800,
-//       ORDER 85568, CMASK 86336, PAGE_ 86432, ROWS 87200, WARP 87308, BYTES 87452.
+//     Qwen4 (LMT 5): ALPHA 57088, SEL 57408, UBLK 75840, OFF 76608, TMASK 82752, TM 84288, KEY 85824,
+//       ORDER 86592, CMASK 87360, PAGE_ 87456, ROWS 88224, WARP 88332, BYTES 88476.
 //   KV16 (BATCH 96, ROWB 1040, STAGES 2, STAGE 32 * 1040 = 33280): P = 66560, ALPHA = P + LMT * 1280,
-//     SEL = ALPHA + LMT * 64, MAP = SEL + 9216, UBLK = MAP + 8192, OFF = UBLK + 384, TMASK = OFF + 3072,
+//     SEL = ALPHA + LMT * 64, UBLK = SEL + 18432, OFF = UBLK + 384, TMASK = OFF + 3072,
 //     TM = TMASK + 768, KEY = TM + 768, ORDER = KEY + 384, CMASK = ORDER + 384, PAGE_ = CMASK + 48,
 //     ROWS = PAGE_ + 384, WARP = ROWS + 108, BYTES = WARP + 144.
-//     Qwen3.8 (LMT 7): ALPHA 75520, SEL 75968, MAP 85184, UBLK 93376, OFF 93760, TMASK 96832, TM 97600, KEY 98368,
-//       ORDER 98752, CMASK 99136, PAGE_ 99184, ROWS 99568, WARP 99676, BYTES 99820.
-//     Qwen4 (LMT 5): ALPHA 72960, SEL 73280, MAP 82496, UBLK 90688, OFF 91072, TMASK 94144, TM 94912, KEY 95680,
-//       ORDER 96064, CMASK 96448, PAGE_ 96496, ROWS 96880, WARP 96988, BYTES 97132.
-// The i64 OFF table needs 8-byte alignment: 78272, 75584, 93760, 91072 are all multiples of 8.
-static_assert(qsa::AttendSmem<__nv_fp8_e4m3>::BYTES == (DGX_MODEL == DGX_MODEL_QWEN38 ? 90140 : 87452), "keep QSA_ATTEND_KV8_SMEM in crates/kernels/src/lib.rs in sync");
-static_assert(qsa::AttendSmem<__nv_bfloat16>::BYTES == (DGX_MODEL == DGX_MODEL_QWEN38 ? 99820 : 97132), "keep QSA_ATTEND_KV16_SMEM in crates/kernels/src/lib.rs in sync");
+//     Qwen4 (LMT 5): ALPHA 72960, SEL 73280, UBLK 91712, OFF 92096, TMASK 95168, TM 95936, KEY 96704,
+//       ORDER 97088, CMASK 97472, PAGE_ 97520, ROWS 97904, WARP 98012, BYTES 98156.
+// 16-bit block ids (qsa_attend_u16.cuh; the numbers are Qwen3.8's): u16 selections of 9216 bytes, then MAP, the bitmap of MAP_WORDS 2048
+// words, so UBLK = SEL + 9216 + 8192; the rest as above.
+//   KV8: ALPHA 59648, SEL 60096, MAP 69312, UBLK 77504, OFF 78272, TMASK 84416, TM 85952, KEY 87488,
+//     ORDER 88256, CMASK 89024, PAGE_ 89120, ROWS 89888, WARP 89996, BYTES 90140.
+//   KV16: ALPHA 75520, SEL 75968, MAP 85184, UBLK 93376, OFF 93760, TMASK 96832, TM 97600, KEY 98368,
+//     ORDER 98752, CMASK 99136, PAGE_ 99184, ROWS 99568, WARP 99676, BYTES 99820.
+//   Qwen4's kernels up to 262144 tokens have the same layout with LMT 5, two m-tiles (2688 bytes) fewer: KV8 OFF 75584,
+//     BYTES 87452; KV16 OFF 91072, BYTES 97132.
+// The i64 OFF table needs 8-byte alignment: 76608, 92096, 78272, 93760, 75584, 91072 are all multiples of 8.
+static_assert(qsa::AttendSmem<__nv_fp8_e4m3>::BYTES == (!DGX_QSA_U16_IDS ? 88476 : DGX_MODEL == DGX_MODEL_QWEN4 ? 87452 : 90140), "keep qsa_attend_smem in crates/kernels/src/lib.rs in sync");
+static_assert(qsa::AttendSmem<__nv_bfloat16>::BYTES == (!DGX_QSA_U16_IDS ? 98156 : DGX_MODEL == DGX_MODEL_QWEN4 ? 97132 : 99820), "keep qsa_attend_smem in crates/kernels/src/lib.rs in sync");
+static_assert(qsa::UNION_RING_BYTES == 34312 && qsa::SPLIT_CAP == 193, "keep UNION_RING_BYTES and SPLIT_CAP in crates/kernels/src/qsa_union_ref.rs in sync");
 
 /*
  * NVIDIA CUDA Toolkit notice. This file includes the CUDA Toolkit 13.0 headers <cuda_bf16.h>, <cuda_fp8.h>.

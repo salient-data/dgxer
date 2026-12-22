@@ -68,7 +68,7 @@ async fn collect(mut h: RequestHandle) -> Result<(Vec<u32>, FinishReason)> {
         match e {
             EngineEvent::Token { id, .. } => out.push(id),
             EngineEvent::Finished(r) => return Ok((out, r)),
-            EngineEvent::Error(m) | EngineEvent::Unavailable(m) => bail!("engine error: {m}"),
+            EngineEvent::Error(m) | EngineEvent::Grammar(m) | EngineEvent::Unavailable(m) => bail!("engine error: {m}"),
         }
     }
     bail!("event stream ended without Finished")

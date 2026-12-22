@@ -583,6 +583,7 @@ mod tests {
         let s = Store::load(None).unwrap();
         let fp = |n: &str| crate::lock::fingerprint(&s.resolve(n).unwrap(), "build", &[]);
         assert_eq!(fp("qwen4-bf16"), fp("qwen4"));
+        assert_eq!(fp("qwen4-1m"), fp("qwen4"));
         assert_ne!(fp("qwen4"), fp("qwen38"));
     }
 

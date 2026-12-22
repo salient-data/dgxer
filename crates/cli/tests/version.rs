@@ -10,7 +10,10 @@ fn version_is_the_build_version_not_the_crate_version() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.trim(), format!("dgxer {}", env!("DGXER_BUILD_VERSION")));
     let v = env!("DGXER_BUILD_VERSION");
-    assert!(!v.is_empty());
-    // The release tags are spelled vX.Y[.Z], so the bare crate version is never a correct answer.
-    assert_ne!(v, env!("CARGO_PKG_VERSION"), "dgxer --version printed the crate version");
+    // One of the forms build.rs can give: a release tag vX.Y[.Z] or what git describe adds to it, a commit (no tag in
+    // the clone), or "dev" (no git). A crate version such as 0.1.0 is none of them, whatever its number.
+    let tag = v.strip_prefix('v').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    let c = v.strip_suffix("-dirty").unwrap_or(v);
+    let commit = c.len() >= 7 && c.chars().all(|c| c.is_ascii_hexdigit());
+    assert!(tag || commit || v == "dev", "dgxer --version prints {v:?}: not a release tag, a commit or dev");
 }

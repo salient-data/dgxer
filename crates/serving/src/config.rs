@@ -196,9 +196,9 @@ pub static SETTINGS: &[Setting] = &[
     row("packed", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:101 (main)", "Packed weight file (.dgxw). Unset: $HOME/.cache/dgxer/qwen38-flash-next.dgxw."),
     row("chat_template", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Chat template file (Jinja). Unset: chat_template.jinja in the checkpoint directory."),
     row("tokenizer", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Tokenizer file (Hugging Face tokenizer.json format). Unset: tokenizer.json in the checkpoint directory."),
-    row("qwen4_default_effort", Kind::Enum(&["off", "low", "high", "xhigh"]), "high", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body)", "Qwen4 only: the reasoning effort when a request sets neither reasoning_effort nor enable_thinking. Operator decision 12-15: high."),
+    row("qwen4_default_effort", Kind::Enum(&["off", "low", "high", "xhigh"]), "high", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body)", "Qwen4 only: the reasoning effort when a request sets neither reasoning_effort nor enable_thinking."),
     row("qwen4_dense_precision", Kind::Enum(&["fp8", "bf16"]), "fp8", B, "crates/serving/src/config.rs (check_qwen4_dense_precision); crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Qwen4 only: the precision of the BF16 weights outside the routed experts: the dense weights and the MTP experts. fp8: both packed to FP8 128x128 blocks, the operator-approved 8-bit compression (today's behaviour); bf16: both kept BF16 (the MTP head's dense weights stay FP8), served from a native BF16 dense pack (weights cold --dense-bf16-native); a pack of the other format is refused at startup. A Qwen3.8 build ignores it, as it ignores the other qwen4_ settings."),
-    row("max_model_len", int(1, dgx_shapes::MAX_CTX as i64), "262144", B, "crates/serving/src/bin/dgx-serve-cuda.rs:106 (main)", "The server's max_model_len and the engine's context per lane; at most the build's MAX_CTX (262,144: a kernel ceiling, fixed at build); a larger value fails at start.").with_aliases(&[Alias { flag: "--max-ctx", value: None }]).checked(check_max_model_len),
+    row("max_model_len", int(1, dgx_shapes::MAX_CTX as i64), "262144", B, "crates/serving/src/bin/dgx-serve-cuda.rs:106 (main)", "The server's max_model_len and the engine's context per lane; at most the build's MAX_CTX (a kernel ceiling, fixed at build: 262,144 for Qwen3.8, 1,048,576 for Qwen4); a larger value fails at start.").with_aliases(&[Alias { flag: "--max-ctx", value: None }]).checked(check_max_model_len),
     row("api_key", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:128 (main)", "API key every route but /health requires. Unset: no key. Prefer api_key_file.").redacted(),
     row("api_key_file", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:129 (main)", "File holding the API key (trimmed); wins over api_key."),
     row("max_body_bytes", int(1, BIG), "67108864", E, "crates/server/src/api.rs:99 (max_body_bytes_from_env)", "Request body limit for every route, in bytes (64 MiB).").existed(),
@@ -223,7 +223,8 @@ pub static SETTINGS: &[Setting] = &[
     row("pack_admission", Kind::Bool, "true", B, "crates/serving/src/bin/dgx-serve-cuda.rs:112 (main)", "Prefill prompts that arrive together in one packed pass (speculative rounds only)."),
     row("admit_window_ms", float(0.0, 1e12), "2", B, "crates/serving/src/bin/dgx-serve-cuda.rs:116 (main)", "With pack_admission: milliseconds to wait after an idle wake for the rest of a burst."),
     row("first_round_ahead", Kind::Bool, "false", B, "crates/serving/src/bin/dgx-serve-cuda.rs:122 (main)", "After a pass starts lanes, queue their first round before the next pass opens (speculative rounds only)."),
-    row("reserve_max_new", int(0, BIG), "16384", E, "crates/sched/src/sched.rs:47 (reserve_max_new)", "Most new tokens admission reserves KV pages for (min(max_tokens, this)); printed in the kv reservation line."),
+    row("prefill_quantum_ms", float(0.0, 1e6), "0", B, "crates/serving/src/bin/dgx-serve-cuda.rs:131 (main)", "With prefill_first off: the GPU time in milliseconds of prefill enqueued between decode rounds, planned per piece from a per-layer cost model and corrected by measured piece times; a long prompt's QSA layers are cut between indexer selection groups to fit. 0: off (rows per round decide)."),
+    row("reserve_max_new", int(0, BIG), "16384", E, "crates/sched/src/sched.rs:47 (reserve_max_new)", "Most new tokens admission reserves KV pages for at a time (min(max_tokens, this)); a lane past it renews by the same chunk when the pool covers it; printed in the kv reservation and kv renewal lines."),
     row("round_tokens", int(32, 65536), "32", E, "crates/sched/src/sched.rs:34 (round_tokens)", "Page margin ahead of a lane's known length, in tokens: two queued rounds of a draft; at least 32 and 2 x (draft depth + 1)."),
     row("default_lanes", int(1, 64), "6", E, "crates/sched/src/lane.rs:26 (default_lanes)", "Lanes of LaneTable::new / Scheduler::new (library default only; the server passes lanes)."),
     row("turn_cache", Kind::Bool, "true", E, "crates/serving/src/worker.rs:495 (run)", "Cache a finished turn's state as a completion for the conversation's next request.").existed(),
@@ -923,7 +924,7 @@ mod tests {
         // Added for Qwen4: before these settings the files were always the checkpoint directory's.
         ("chat_template", ""),
         ("tokenizer", ""),
-        // Added for Qwen4 (operator decision, 12-15): new. Before it a Qwen4 chat
+        // Added for Qwen4: new. Before it a Qwen4 chat
         // request with neither reasoning_effort nor enable_thinking got off (the server default enable_thinking false).
         ("qwen4_default_effort", "high"),
         // Added for the NVIDIA checkpoint: new. fp8 is what the Qwen4 pack always did with its BF16 dense weights.
@@ -955,6 +956,8 @@ mod tests {
         ("admit_window_ms", "2"),
         // Added for first-round-ahead (12-15): new, off; no earlier value.
         ("first_round_ahead", "false"),
+        // Added for the prefill quantum: new, off; no earlier value.
+        ("prefill_quantum_ms", "0"),
         ("reserve_max_new", "16384"),
         ("round_tokens", "32"),
         ("default_lanes", "6"),

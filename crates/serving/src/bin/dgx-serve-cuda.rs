@@ -133,6 +133,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(ms) = cfg.given("admit_window_ms") {
         wc.admit_window = std::time::Duration::from_secs_f64(ms.trim().parse::<f64>()? / 1e3);
     }
+    wc.prefill_quantum_ms = cfg.parse("prefill_quantum_ms")?;
     // None: production depth (adaptive, up to 8); Some(d): fixed depth d.
     let fixed: Option<u32> = cfg.opt("fixed_depth")?;
     let spec = cfg.flag("spec");
@@ -228,8 +229,22 @@ fn main() -> anyhow::Result<()> {
     } else {
         eprintln!("dgx-serve-cuda: prefill interleaved, {} row-layers per round", wc.prefill_rows_per_round);
     }
+    // Only when on: at defaults the startup lines are unchanged.
+    if wc.prefill_quantum_ms > 0.0 {
+        eprintln!(
+            "dgx-serve-cuda: prefill quantum {} ms per decode round ({})",
+            wc.prefill_quantum_ms,
+            if wc.prefill_first { "inactive: prefill first" } else { "QSA layers cut between selection groups of 4096 rows" }
+        );
+    }
     eprintln!("dgx-serve-cuda: first round ahead {}", if wc.first_round_ahead { "on (a started lane's first round queues before the next pass)" } else { "off" });
     eprintln!("dgx-serve-cuda: kv reservation: prompt + min(max_tokens, {}) + a round per request", dgx_sched::sched::reserve_max_new());
+    // Its own line, because scripts may match the kv reservation line above as it is.
+    eprintln!(
+        "dgx-serve-cuda: kv renewal: a lane that has used its reservation renews it by min(tokens to max_tokens, {}) when the pool covers that above every reservation; a request waiting for pages lets later requests that fit go first for {} s",
+        dgx_sched::sched::reserve_max_new(),
+        dgx_serving::KV_BACKFILL_WINDOW_S
+    );
     eprintln!("dgx-serve-cuda: usable context {usable} tokens (max_ctx {max_ctx} less a margin of {margin} for rounds in flight, seq_rows {seq_rows})");
     let desc = dgx_server::engine::Engine::describe(&*engine);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

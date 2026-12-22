@@ -7,16 +7,25 @@
 
 /// A pool of `n` reference-counted items (KV pages, snapshots). An item is
 /// free when its count is zero.
+///
+/// The pool knows which references are the prefix cache's ([`retain_cached`](Self::retain_cached)), so it can count
+/// the items that only the cache holds: evicting the cache frees exactly those. The count changes only where a
+/// reference is taken or dropped, by at most one, so it is exact at any time and reading it costs nothing. An item in
+/// two cache entries counts once, and an item that a sequence also holds does not count.
 #[derive(Debug, Clone)]
 pub struct RefPool {
     refs: Vec<u32>,
     free: Vec<u32>,
+    /// Per item: how many of its references the prefix cache holds.
+    cached: Vec<u32>,
+    /// Items whose references are all the cache's (`refs == cached > 0`).
+    evictable: u32,
 }
 
 impl RefPool {
     pub fn new(n: u32) -> Self {
         // Pop from the end: hand out low indices first.
-        Self { refs: vec![0; n as usize], free: (0..n).rev().collect() }
+        Self { refs: vec![0; n as usize], free: (0..n).rev().collect(), cached: vec![0; n as usize], evictable: 0 }
     }
 
     pub fn capacity(&self) -> u32 {
@@ -25,6 +34,11 @@ impl RefPool {
 
     pub fn free_count(&self) -> u32 {
         self.free.len() as u32
+    }
+
+    /// Items that only the prefix cache holds: what evicting all of it would free.
+    pub fn evictable_count(&self) -> u32 {
+        self.evictable
     }
 
     /// One item with a count of one, if any is free.
@@ -47,15 +61,41 @@ impl RefPool {
     pub fn retain(&mut self, i: u32) {
         let r = &mut self.refs[i as usize];
         assert!(*r > 0, "retain of free item {i}");
+        if *r == self.cached[i as usize] {
+            self.evictable -= 1;
+        }
         *r += 1;
     }
 
-    /// Drops a reference; the item is free again when none remain.
-    pub fn release(&mut self, i: u32) {
+    /// Adds the prefix cache's reference to a live item. It never makes an item evictable, nor stops it being so.
+    pub fn retain_cached(&mut self, i: u32) {
         let r = &mut self.refs[i as usize];
+        assert!(*r > 0, "retain of free item {i}");
+        *r += 1;
+        self.cached[i as usize] += 1;
+    }
+
+    /// Drops a reference that is not the cache's; the item is free again when none remain.
+    pub fn release(&mut self, i: u32) {
+        let (r, c) = (&mut self.refs[i as usize], self.cached[i as usize]);
         assert!(*r > 0, "release of free item {i}");
+        assert!(*r > c, "release of item {i}: its {r} references are all the prefix cache's");
         *r -= 1;
         if *r == 0 {
+            self.free.push(i);
+        } else if *r == c {
+            self.evictable += 1;
+        }
+    }
+
+    /// Drops one of the prefix cache's references; the item is free again when none of any kind remain.
+    pub fn release_cached(&mut self, i: u32) {
+        let (r, c) = (&mut self.refs[i as usize], &mut self.cached[i as usize]);
+        assert!(*c > 0, "the prefix cache holds no reference to item {i}");
+        *r -= 1;
+        *c -= 1;
+        if *r == 0 {
+            self.evictable -= 1;
             self.free.push(i);
         }
     }
@@ -117,6 +157,44 @@ mod tests {
         p.release(1);
         assert_eq!(p.free_count(), 2);
         assert_eq!(p.refs(0), 1);
+    }
+
+    /// The evictable count over an item's life: a sequence's page, cached in one entry, in two, shared again by a hit.
+    #[test]
+    fn ref_pool_counts_the_items_only_the_cache_holds() {
+        let mut p = RefPool::new(2);
+        let i = p.alloc().unwrap();
+        let counts = |p: &RefPool| (p.evictable_count(), p.free_count());
+        p.retain_cached(i);
+        assert_eq!(counts(&p), (0, 1), "the sequence still holds it");
+        p.retain_cached(i);
+        p.release(i);
+        assert_eq!(counts(&p), (1, 1), "two entries of the cache count once");
+        p.retain(i);
+        assert_eq!(counts(&p), (0, 1), "a hit shares it");
+        p.release_cached(i);
+        assert_eq!(counts(&p), (0, 1));
+        p.release(i);
+        assert_eq!(counts(&p), (1, 1));
+        p.release_cached(i);
+        assert_eq!(counts(&p), (0, 2), "evicted");
+        // Evicted while a sequence holds it: free when the sequence ends, never evictable.
+        let i = p.alloc().unwrap();
+        p.retain_cached(i);
+        p.release_cached(i);
+        assert_eq!(counts(&p), (0, 1));
+        p.release(i);
+        assert_eq!(counts(&p), (0, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "are all the prefix cache's")]
+    fn ref_pool_a_sequence_cannot_drop_the_caches_reference() {
+        let mut p = RefPool::new(1);
+        let i = p.alloc().unwrap();
+        p.retain_cached(i);
+        p.release(i);
+        p.release(i);
     }
 
     #[test]
