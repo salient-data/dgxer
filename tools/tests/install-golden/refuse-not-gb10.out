@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.6 (qwen4) into <W>/home/.local
+installing dgxer v1.7 (qwen4) into <W>/home/.local
 install.sh: requirement: an NVIDIA GB10 GPU is required (nvidia-smi reports: NVIDIA H100 80GB HBM3)
 install.sh: 1 requirement(s) not met; nothing was changed
 rc=1
