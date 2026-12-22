@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-installing dgxer v1.4 (qwen4) into <W>/home/.local
+installing dgxer v1.5 (qwen4) into <W>/home/.local
 install.sh: requirement: 100 GiB of memory is required (this host has 64 GiB)
 install.sh: 1 requirement(s) not met; nothing was changed
 rc=1
