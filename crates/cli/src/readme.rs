@@ -104,8 +104,8 @@ pub fn quickstart(readme: &str, repo: &str) -> Result<Quickstart> {
         else {
             continue;
         };
-        if block.iter().any(|l| l.starts_with("dgxer ")) {
-            continue; // the recipe Quickstart: see recipe_quickstart
+        if block.iter().any(|l| l.starts_with("dgxer ") || l.starts_with("bin/dgxer ")) {
+            continue; // the recipe Quickstart (see recipe_quickstart), or the container image's
         }
         let w = words(dl);
         let revision = w

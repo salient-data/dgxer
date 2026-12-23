@@ -1,38 +1,37 @@
 #!/usr/bin/env bash
 # Builds the dgxer release image dgxer:<release> (docker/dgxer.Dockerfile): one image for every model, holding
-# /opt/dgxer/<model>/{dgx-serve-cuda, dgx-weights, dgx-serve}, the CLI /opt/dgxer/bin/dgxer and the preparation tools.
+# /opt/dgxer/<model>/{dgx-serve-cuda, dgx-weights, dgx-serve}, the CLI /opt/dgxer/bin/dgxer, the preparation tools and
+# the Python they run on, on NVIDIA's CUDA base image, which is kept whole.
 #
-#   SNAPSHOT=20261222T000000Z RELEASE=<release> tools/build-image.sh  # tag dgxer:<release>
-#   SNAPSHOT=20261222T000000Z tools/build-image.sh                    # tag dgxer:dev
-#   SNAPSHOT=... STAGE_ONLY=/path/ctx tools/build-image.sh            # build the binaries and stage the context in
-#                                                                     # /path/ctx (must not exist); no docker build
+#   RELEASE=<release> tools/build-image.sh        # tag dgxer:<release>
+#   tools/build-image.sh                          # tag dgxer:dev
+#   STAGE_ONLY=/path/ctx tools/build-image.sh     # build the binaries and stage the context in /path/ctx (must not
+#                                                 # exist); no docker build
 #
 # Every binary comes from `dgxer build --image-binaries` (crates/cli native.rs build_cmds), so all of them carry the
 # same path maps and match a reproduced build of the same commit. Steps:
 #   1. a bootstrap CLI (plain cargo build of dgx-cli; it only drives step 2 and is not shipped);
 #   2. per model: dgxer build --recipe <model> --image-binaries, into target-<model>;
 #   3. the context: the binaries; the CLI from the first model's target, after checking that every model's CLI is
-#      byte-identical (it depends on no model); pins.tsv (sha256 of every binary); USAGE; build-info.json; the licence
-#      files; the seccomp profile; the preparation tools; and, outside opt/ (so in no layer), docker/apt-snapshot.sh,
-#      which the image's apt step runs from a bind mount;
+#      byte-identical (it depends on no model); pins.tsv (sha256 of every binary); USAGE; SOURCES; build-info.json; the
+#      licence files; the seccomp profile; the preparation tools; their Python (tools/build-python.sh, which downloads
+#      its inputs once and checks their hashes); host/, the files the host needs, as links;
 #   4. docker build with the OCI labels and dgxer's own (dgxer.model.families, dgxer.recipe.<model>.build_fp,
-#      dgxer.<model>.<binary>.sha256), the CA bundle APT_CA as the BuildKit secret apt-ca (the apt step verifies
-#      snapshot.ubuntu.com's certificate with it), and the full build output (--progress=plain); a release build
-#      (RELEASE set) passes --no-cache, so its apt step runs and re-proves the snapshot;
+#      dgxer.<model>.<binary>.sha256) and the full build output (--progress=plain), without network in any step; a
+#      release build (RELEASE set) passes --no-cache;
 #   5. checks on the image without starting it: every binary copied out of a created (never started) container equals
-#      the staged file, and the image's pins.tsv equals the staged one; no layer holds the CA bundle or the apt script
-#      (tools/check-image-layers.py over `docker save`). Then it prints the tag, image id, size and package count.
+#      the staged file, and so do pins.tsv and the base's licence file; every layer of the base is there, and every added
+#      file is under /opt/dgxer and is none that must not ship (tools/check-image-layers.py over `docker save`). Then it
+#      prints the tag, image id, size and package count.
 #
-# Environment: SNAPSHOT (the snapshot.ubuntu.com moment apt installs from, YYYYMMDDTHHMMSSZ; default: the committed
-# docker/SNAPSHOT, so `dgxer build --backend container` needs no setting), RELEASE (the
-# release name; default: DGXER_VERSION or the release tag at HEAD, else none: tag dgxer:dev), TAG (default dgxer:${RELEASE:-dev}), MODELS (default "qwen4 qwen38"),
-# APT_CA (the CA bundle the apt step trusts for TLS; default /etc/ssl/certs/ca-certificates.crt; never copied into the
-# image).
+# Environment: RELEASE (the release name; default: DGXER_VERSION or the release tag at HEAD, else none: tag dgxer:dev),
+# TAG (default dgxer:${RELEASE:-dev}), MODELS (default "qwen4 qwen38"), CACHE (where downloaded inputs are kept,
+# tools/build-python.sh), SOURCES_IMAGE (the reference of the matching sources image, with its digest, which SOURCES and
+# a label then name).
 # CARGO_TARGET_DIR must be unset: each model builds into its own target-<model>.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-SNAPSHOT="${SNAPSHOT:-$(cat docker/SNAPSHOT 2>/dev/null || true)}"
 # The release: RELEASE, else DGXER_VERSION (install.sh), else the release tag at HEAD (v1.5, v1.5.1). The CLI's default
 # image (crates/cli plan.rs default_image) follows the same rule, so a build at a release tag tags the image the
 # release's dgxer runs by default, and any other build tags dgxer:dev.
@@ -43,22 +42,18 @@ fi
 TAG="${TAG:-dgxer:${RELEASE:-dev}}"
 read -r -a MODELS <<< "${MODELS:-qwen4 qwen38}"
 STAGE_ONLY="${STAGE_ONLY:-}"
-APT_CA="${APT_CA:-/etc/ssl/certs/ca-certificates.crt}"
+SOURCES_IMAGE="${SOURCES_IMAGE:-}"
 die() { echo "build-image: $*" >&2; exit 1; }
-[[ "$SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "SNAPSHOT must be YYYYMMDDTHHMMSSZ (the snapshot.ubuntu.com moment apt installs from; default docker/SNAPSHOT); got '${SNAPSHOT}'"
 [[ -z "${CARGO_TARGET_DIR:-}" ]] || die "CARGO_TARGET_DIR is set: unset it; each model builds into its own target-<model>"
 (( ${#MODELS[@]} > 0 )) || die "MODELS is empty"
-if [[ -n "$STAGE_ONLY" ]]; then
-  [[ ! -e "$STAGE_ONLY" ]] || die "STAGE_ONLY=$STAGE_ONLY exists; name a new directory"
-else
-  [[ -s "$APT_CA" ]] || die "APT_CA=$APT_CA is missing or empty: the image's apt step needs a CA bundle to reach snapshot.ubuntu.com"
-fi
-# A release image builds every layer anew (--no-cache), so its apt step re-proves the snapshot (host gate, .deb
-# shas) instead of reusing a cached layer: the secret is no part of BuildKit's cache key, so a build with a
-# changed secret reuses the old apt layer. A development build may reuse the cache.
-CACHE=(); [[ -z "$RELEASE" ]] || CACHE=(--no-cache)
+[[ -z "$STAGE_ONLY" || ! -e "$STAGE_ONLY" ]] || die "STAGE_ONLY=$STAGE_ONLY exists; name a new directory"
+[[ -z "$SOURCES_IMAGE" || "$SOURCES_IMAGE" =~ ^[a-z0-9./:_-]+@sha256:[0-9a-f]{64}$ ]] || die "SOURCES_IMAGE must name a digest (name:tag@sha256:...); got '$SOURCES_IMAGE'"
+BASE="$(sed -nE 's/^FROM ([^ ]+@sha256:[0-9a-f]{64}) AS image$/\1/p' docker/dgxer.Dockerfile)"
+[[ -n "$BASE" ]] || die "docker/dgxer.Dockerfile names no base image by digest"
+# A release image builds every layer anew (--no-cache). A development build may reuse the cache.
+CACHE_FLAGS=(); [[ -z "$RELEASE" ]] || CACHE_FLAGS=(--no-cache)
 # BUILD_FLAGS_ONLY=1: print the docker build flags this run would use, and build nothing (tools/tests/test_build_image.sh).
-if [[ -n "${BUILD_FLAGS_ONLY:-}" ]]; then echo "tag $TAG release ${RELEASE:-none} flags --progress=plain ${CACHE[*]}"; exit 0; fi
+if [[ -n "${BUILD_FLAGS_ONLY:-}" ]]; then echo "tag $TAG release ${RELEASE:-none} base ${BASE%%@*} flags --progress=plain ${CACHE_FLAGS[*]}"; exit 0; fi
 
 # 1. The bootstrap CLI.
 cargo build --release --locked -p dgx-cli --bin dgxer
@@ -70,10 +65,10 @@ for m in "${MODELS[@]}"; do
 done
 
 # 3. The context.
-if [[ -n "$STAGE_ONLY" ]]; then CTX="$STAGE_ONLY"; mkdir -p "$CTX"
+if [[ -n "$STAGE_ONLY" ]]; then CTX="$STAGE_ONLY"; mkdir -p "$CTX"; CTX="$(cd "$CTX" && pwd)"
 else CTX="$(mktemp -d)"; trap 'rm -rf "$CTX"' EXIT; fi
 O="$CTX/opt"
-mkdir -p "$O/bin" "$O/tools/tests" "$O/tools/weights"
+mkdir -p "$O/bin" "$O/tools/tests" "$O/tools/weights" "$O/host/bin" "$O/host/tools" "$O/host/docker"
 for m in "${MODELS[@]}"; do
   T="$ROOT/target-$m/release"
   mkdir -p "$O/$m"
@@ -86,12 +81,24 @@ cp "$ROOT/target-${MODELS[0]}/release/dgxer" "$O/bin/dgxer"
 BINS=(bin/dgxer)
 for m in "${MODELS[@]}"; do BINS+=("$m/dgx-serve-cuda" "$m/dgx-weights" "$m/dgx-serve"); done
 for f in "${BINS[@]}"; do printf '%s  /opt/dgxer/%s\n' "$(sha256sum "$O/$f" | cut -c1-64)" "$f"; done > "$O/pins.tsv"
-cp tools/csf_decode.py tools/ple_repack_nvfp4.py tools/qwen4_tokenizer.py "$O/tools/"
+cp tools/prepare-weights.sh tools/csf_decode.py tools/ple_repack_nvfp4.py tools/qwen4_tokenizer.py "$O/tools/"
 cp tools/tests/test_csf_decode.py "$O/tools/tests/"
-cp tools/weights/*.manifest "$O/tools/weights/"
+cp tools/weights/*.manifest tools/weights/packs.tsv "$O/tools/weights/"
+bash tools/build-python.sh "$O/python" "$CTX/python-licenses"
 python3 -I tools/collect-licenses.py "$O/licenses" >/dev/null
+tail -n +1 "$CTX/python-licenses/INDEX.tsv" >> "$O/licenses/INDEX.tsv"; rm "$CTX/python-licenses/INDEX.tsv"
+cp -r "$CTX/python-licenses/." "$O/licenses/"; rm -rf "$CTX/python-licenses"
 cp LICENSE NOTICE THIRD_PARTY_NOTICES.md docker/seccomp-io-uring.json "$O/"
-cp docker/apt-snapshot.sh "$CTX/apt-snapshot.sh"
+# packages.tsv: name, version, architecture, and the sha256 of the file it came from; the image build adds the base's.
+{ echo "# $BASE"
+  awk -F'\t' '$1 == "python" || $1 == "numpy" { print $2 "\t" $3 "\taarch64\t" $6 }' docker/python/inputs.tsv; } > "$O/packages.tsv"
+# host/: links to the files above, laid out like a source tree, so that `tar -ch` copies out the files themselves.
+ln -s ../../bin/dgxer "$O/host/bin/dgxer"
+ln -s ../../tools/prepare-weights.sh "$O/host/tools/prepare-weights.sh"
+ln -s ../../tools/weights "$O/host/tools/weights"
+ln -s ../../seccomp-io-uring.json "$O/host/docker/seccomp-io-uring.json"
+for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do ln -s "../$f" "$O/host/$f"; done
+echo "The files of $TAG that the host needs: the dgxer command and the weight preparation script. There is no source here." > "$O/host/HOST_FILES"
 COMMIT="$(git rev-parse HEAD 2>/dev/null || echo uncommitted)"
 if git diff --quiet HEAD 2>/dev/null; then TREE="$(git rev-parse --short HEAD)"
 else TREE="$(git rev-parse --short HEAD 2>/dev/null || echo uncommitted)+dirty-$(git diff HEAD | sha256sum | cut -c1-12)"; fi
@@ -99,30 +106,70 @@ BUILT="$(date -u +%FT%TZ)"
 cat > "$O/USAGE" <<EOF
 dgxer image ${TAG}: this image has no default command.
 
-Run a model with the dgxer CLI on the host:
-    dgxer prepare --backend container --image ${TAG} --recipe qwen4
-    dgxer start   --backend container --image ${TAG} --recipe qwen4
+Copy the dgxer command to the host, then run a model with it (IMAGE is this image's name):
+    mkdir dgxer && docker run --rm --entrypoint tar IMAGE -C /opt/dgxer/host -ch . | tar x -C dgxer && cd dgxer
+    bin/dgxer prepare --backend container --image IMAGE --recipe qwen4
+    bin/dgxer start   --backend container --image IMAGE --recipe qwen4
 
-The CLI is also in the image, at /opt/dgxer/bin/dgxer. The servers are /opt/dgxer/<model>/dgx-serve-cuda for the
-models in /opt/dgxer (${MODELS[*]}). /opt/dgxer/pins.tsv lists the sha256 of every binary, and
-/opt/dgxer/THIRD_PARTY_NOTICES.md the licences.
+The servers are /opt/dgxer/<model>/dgx-serve-cuda for the models in /opt/dgxer (${MODELS[*]}). /opt/dgxer/pins.tsv lists
+the sha256 of every binary, /opt/dgxer/THIRD_PARTY_NOTICES.md the licences, and /opt/dgxer/SOURCES the source code.
 EOF
-printf '{"release": "%s", "commit": "%s", "tree": "%s", "built_utc": "%s", "snapshot": "%s", "models": "%s"}\n' \
-  "$RELEASE" "$COMMIT" "$TREE" "$BUILT" "$SNAPSHOT" "${MODELS[*]}" > "$O/build-info.json"
+{ cat <<EOF
+The source code of what is in this image
+========================================
+
+dgxer: https://github.com/salient-data/dgxer, commit $COMMIT${RELEASE:+, release $RELEASE}.
+
+EOF
+  if [[ -n "$SOURCES_IMAGE" ]]; then cat <<EOF
+Every file named below, dgxer's own source and its Rust crates are also in one image:
+    $SOURCES_IMAGE
+It holds files only. To copy them to the directory dgxer-sources:
+    docker create --name dgxer-src $SOURCES_IMAGE none
+    docker cp dgxer-src:/ dgxer-sources && docker rm dgxer-src
+
+EOF
+  fi
+  cat <<EOF
+Python and NumPy (/opt/dgxer/python), built by tools/build-python.sh in dgxer's source; the CPython build comes from
+python-build-standalone. "source" rows are linked into it. Columns: role, name, version, file, bytes, sha256, URL.
+
+EOF
+  grep -vE '^#' docker/python/inputs.tsv
+  cat <<EOF
+
+The Ubuntu packages of the base image $BASE.
+Columns: source package, version, file, bytes, sha256, URL.
+
+EOF
+  tail -n +2 docker/ubuntu-sources.tsv
+  cat <<EOF
+
+NVIDIA's packages in the base image have no public source: cuda-compat-13-0, cuda-cudart-13-0, cuda-keyring,
+cuda-toolkit-13-0-config-common, cuda-toolkit-13-config-common and cuda-toolkit-config-common. Their terms are in
+/NGC-DL-CONTAINER-LICENSE and in THIRD_PARTY_NOTICES.md.
+EOF
+} > "$O/SOURCES"
+printf '{"release": "%s", "commit": "%s", "tree": "%s", "built_utc": "%s", "base": "%s", "models": "%s"}\n' \
+  "$RELEASE" "$COMMIT" "$TREE" "$BUILT" "$BASE" "${MODELS[*]}" > "$O/build-info.json"
 
 # 4. Labels and the docker build.
 LABELS=(
   "org.opencontainers.image.title=dgxer"
+  "org.opencontainers.image.source=https://github.com/salient-data/dgxer"
   "org.opencontainers.image.revision=$COMMIT"
   "org.opencontainers.image.version=${RELEASE:-unreleased}"
   "org.opencontainers.image.created=$BUILT"
   "org.opencontainers.image.vendor=Salient Data"
+  "maintainer=Salient Data"   # the base image sets this label to its own maintainer
+  "org.opencontainers.image.base.name=docker.io/${BASE%%@*}"
+  "org.opencontainers.image.base.digest=${BASE##*@}"
   # No org.opencontainers.image.licenses label: OCI reads it as the whole image's license expression, and the image
   # holds software under many licenses. The description is scoped to dgxer.
-  "org.opencontainers.image.description=Salient Data's own dgxer code is Apache-2.0. Every other component in the image keeps its own license: see /opt/dgxer/THIRD_PARTY_NOTICES.md."
+  "org.opencontainers.image.description=Salient Data licenses its DGXER contributions under Apache-2.0. By using the NVIDIA components, you agree to the NVIDIA container license and applicable CUDA terms. Run NVIDIA proprietary software only on systems with NVIDIA GPUs. Other components retain their own licenses. See /opt/dgxer/THIRD_PARTY_NOTICES.md and /opt/dgxer/SOURCES for details."
   "dgxer.tree=$TREE"
   "dgxer.notices=/opt/dgxer/THIRD_PARTY_NOTICES.md"
-  "dgxer.snapshot=$SNAPSHOT"
+  "dgxer.sources=${SOURCES_IMAGE:-/opt/dgxer/SOURCES}"
   "dgxer.model.families=$(IFS=,; echo "${MODELS[*]}")"
 )
 for m in "${MODELS[@]}"; do
@@ -144,11 +191,10 @@ if [[ -n "$STAGE_ONLY" ]]; then
   echo "staged   $CTX (labels in $CTX/labels.txt); no docker build (STAGE_ONLY)"
   exit 0
 fi
+chmod -R u=rwX,go=rX "$O"   # not the umask of whoever builds
 LARGS=()
 for l in "${LABELS[@]}"; do LARGS+=(--label "$l"); done
-echo "apt CA bundle $APT_CA sha256 $(sha256sum "$APT_CA" | cut -c1-64) (a build secret, in no layer)"
-docker build --progress=plain "${CACHE[@]}" -f docker/dgxer.Dockerfile --build-arg "SNAPSHOT=$SNAPSHOT" --secret "id=apt-ca,src=$APT_CA" \
-  "${LARGS[@]}" -t "$TAG" "$CTX" 2>&1
+docker build --progress=plain "${CACHE_FLAGS[@]}" --target image -f docker/dgxer.Dockerfile "${LARGS[@]}" -t "$TAG" "$CTX" 2>&1
 
 # 5. Checks on the image, without starting it (runc, GPU hidden: nothing runs, but no runtime hook is involved either).
 C="$(docker create --runtime runc -e NVIDIA_VISIBLE_DEVICES=void "$TAG")"
@@ -163,9 +209,16 @@ while read -r sha path; do
 done < "$O/pins.tsv"
 docker cp -q "$C:/opt/dgxer/pins.tsv" "$OUT/pins.tsv"
 docker cp -q "$C:/opt/dgxer/packages.tsv" "$OUT/packages.tsv"
+docker cp -q "$C:/NGC-DL-CONTAINER-LICENSE" "$OUT/NGC-DL-CONTAINER-LICENSE"
 cmp -s "$OUT/pins.tsv" "$O/pins.tsv" || { echo "build-image: FAIL the image's pins.tsv differs from the staged one" >&2; rc=1; }
+[[ "$(sha256sum "$OUT/NGC-DL-CONTAINER-LICENSE" | cut -c1-64)" == e4196076c5496c4bb5509be61e3d1cddf36b92a449a10ece1779afce3c65e684 ]] \
+  || { echo "build-image: FAIL /NGC-DL-CONTAINER-LICENSE is not the base image's" >&2; rc=1; }
 docker rm -f "$C" >/dev/null
-docker save "$TAG" | python3 -I tools/check-image-layers.py "$APT_CA" docker/apt-snapshot.sh || rc=1
+docker image inspect -f '{{json .RootFS.Layers}}' "$BASE" > "$CTX/base-layers.json"
+docker save "$TAG" | python3 -I tools/check-image-layers.py "$CTX/base-layers.json" || rc=1
+# The decoder's round-trip tests, on the image's own Python and NumPy.
+docker run --rm --runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --read-only --tmpfs /tmp --user 65534:65534 \
+  --entrypoint python3 "$TAG" -I -B /opt/dgxer/tools/tests/test_csf_decode.py 2>&1 | tail -3 || { echo "build-image: FAIL the decoder's tests" >&2; rc=1; }
 (( rc == 0 )) || die "image checks failed; the image $TAG is left for inspection"
 echo "image    $TAG"
 echo "image_id $(docker image inspect -f '{{.Id}}' "$TAG")"

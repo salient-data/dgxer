@@ -1,73 +1,115 @@
 #!/usr/bin/env python3
-"""Fails if any layer of an image holds a file it must not: the CA bundle the image's apt step used, or the build's
-apt script (tools/build-image.sh step 5).
+"""Checks the layers of a dgxer image against its base image (tools/build-image.sh step 5).
 
-    docker save dgxer:v1.5 | python3 -I tools/check-image-layers.py BUNDLE [SCRIPT]
+    docker save dgxer:v1.9 | python3 -I tools/check-image-layers.py BASE_DIFF_IDS
 
-Reads the `docker save` archive from stdin as a stream (nothing is written to disk). A layer file fails when its base
-name is the bundle's or the script's, or when its size and sha256 equal either file's (a renamed copy). Layers may be
-plain or compressed tars (docker's classic or OCI layout). Prints the layers and files scanned; zero layers scanned
-is a failure, never a pass.
+BASE_DIFF_IDS is a file with the base image's layer ids (docker image inspect -f '{{json .RootFS.Layers}}'). Reads the
+`docker save` archive from stdin as a stream; nothing is written to disk. It fails when
+- a layer of the base is missing from the image (the base is kept whole);
+- a layer added to it holds a file outside /opt/dgxer, or deletes a file (a whiteout);
+- an added layer holds what the image must not carry: model weights, packs or a tokenizer file, a CUDA or driver
+  library, a compiler, a CA bundle, a Python cache, a set-user-ID file, or a file open for writing by everyone.
+Prints the layers and files scanned; an archive without an added layer is a failure, never a pass.
 """
+import gzip
 import hashlib
-import os
+import json
+import re
+import stat
 import sys
 import tarfile
 
-NAMES = {"ca-certificates.crt", "apt-ca", "apt-snapshot.sh"}
+ROOT = "opt/dgxer"
+BANNED = [
+    (re.compile(p), why) for p, why in (
+        (r"\.(safetensors|dgxw|gguf|rows|bin|pt|npz)$", "model weights or a pack"),
+        (r"(^|/)(tokenizer[^/]*\.json|tiktoken\.model|vocab\.json|merges\.txt|chat_template\.jinja)$", "a tokenizer file"),
+        (r"(^|/)lib(cuda|cudart|nvidia|nv|cu[a-z]+)[^/]*\.(so|a)(\.|$)", "a CUDA or driver library"),
+        (r"(^|/)(nvcc|ptxas|cicc|gcc|g\+\+|cc1|cc|c\+\+|clang|rustc|cargo|ld)$", "a compiler"),
+        (r"(^|/)(ca-certificates\.crt|cacert\.pem|apt-ca)$", "a CA bundle"),
+        (r"(^|/)__pycache__(/|$)|\.pyc$", "a Python cache"),
+    )
+]
 
 
-def sha256(f):
-    h = hashlib.sha256()
-    for b in iter(lambda: f.read(1 << 20), b""):
-        h.update(b)
-    return h.hexdigest()
+class Hashed:
+    """A read-only stream that hashes what passes through it."""
+
+    def __init__(self, f):
+        self.f, self.h = f, hashlib.sha256()
+
+    def read(self, n=-1):
+        b = self.f.read(n)
+        self.h.update(b)
+        return b
+
+    def digest(self):
+        while self.read(1 << 20):
+            pass
+        return "sha256:" + self.h.hexdigest()
+
+
+def check(name, mode, is_file):
+    """The reasons one path of an added layer is refused."""
+    name = name.removeprefix("./").rstrip("/")
+    if name in ("", "opt", ROOT):
+        return []
+    out = []
+    if name.rsplit("/", 1)[-1].startswith(".wh."):
+        out.append("deletes a file")
+    if not name.startswith(ROOT + "/"):
+        out.append("outside /opt/dgxer")
+    out += [why for p, why in BANNED if p.search(name)]
+    if is_file and mode & (stat.S_ISUID | stat.S_ISGID):
+        out.append("set-user-ID or set-group-ID")
+    if is_file and mode & stat.S_IWOTH:
+        out.append("open for writing by everyone")
+    return out
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) != 2:
         sys.exit(__doc__)
-    banned = {}
-    for p in sys.argv[1:]:
-        with open(p, "rb") as f:
-            banned[(os.path.getsize(p), sha256(f))] = p
-    sizes = {s for s, _ in banned}
-    layers = files = 0
-    bad = []
+    with open(sys.argv[1]) as f:
+        base = json.load(f)
+    seen, added, files, bad = set(), 0, 0, []
     outer = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     for m in outer:
         if not m.isfile():
             continue
         f = outer.extractfile(m)
+        h = Hashed(gzip.GzipFile(fileobj=f) if f.peek(2)[:2] == b"\x1f\x8b" else f)
+        entries = []
         try:
-            inner = tarfile.open(fileobj=f, mode="r|*")
-            first = inner.next()
+            with tarfile.open(fileobj=h, mode="r|") as inner:
+                for e in inner:
+                    entries.append((e.name, e.mode, e.isfile()))
         except tarfile.TarError:
             # manifest.json, config blobs, index.json: small and not layers. A large blob that is no tar this reads
             # (a zstd layer) would go unscanned: that fails.
             if m.size > 1 << 20:
                 bad.append(f"{m.name}: {m.size} bytes that are no readable tar (unscanned layer?)")
             continue
-        layers += 1
-        e = first
-        while e is not None:
-            if e.isfile():
-                files += 1
-                base = os.path.basename(e.name)
-                if base in NAMES:
-                    bad.append(f"{m.name}: {e.name} (named like a banned file)")
-                elif e.size in sizes:
-                    h = sha256(inner.extractfile(e))
-                    if (e.size, h) in banned:
-                        bad.append(f"{m.name}: {e.name} (same bytes as {banned[(e.size, h)]})")
-            e = inner.next()
-    print(f"check-image-layers: {layers} layers, {files} files scanned")
-    if layers == 0:
-        sys.exit("check-image-layers: FAIL no layer found in the archive")
+        d = h.digest()
+        if d in base:
+            seen.add(d)
+            continue
+        if not entries:
+            continue
+        added += 1
+        for name, mode, is_file in entries:
+            files += is_file
+            bad += [f"{d[:19]}: {name}: {why}" for why in check(name, mode, is_file)]
+    bad += [f"the base layer {d[:19]} is not in the image" for d in base if d not in seen]
+    print(f"check-image-layers: {len(seen)} of {len(base)} base layers, {added} added layers, {files} added files scanned")
+    if not base:
+        sys.exit("check-image-layers: FAIL the base has no layer")
+    if added == 0:
+        sys.exit("check-image-layers: FAIL no added layer in the archive")
     if bad:
-        print("\n".join(f"check-image-layers: FAIL {b}" for b in bad), file=sys.stderr)
+        print("\n".join(f"check-image-layers: FAIL {b}" for b in bad[:40]), file=sys.stderr)
         sys.exit(1)
-    print("check-image-layers: no banned file in any layer")
+    print("check-image-layers: the base is whole; every added file is under /opt/dgxer and none is a banned one")
 
 
 if __name__ == "__main__":

@@ -152,13 +152,71 @@ fn stop_acts_on_the_recorded_container_and_keeps_the_record_when_docker_cannot_a
     let o = dgxer_fake(&d, &["status", "--json"]);
     let out = text(&o).0;
     assert!(out.contains("\"state\": \"running\"") && out.contains(&id), "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["servers"][0]["pid"], 999999, "the container's host pid, not the record's 0: {out}");
+    // The table names what a user can use: the container's host pid and the command that shows its log.
+    let o = dgxer_fake(&d, &["status"]);
+    let (out, _) = text(&o);
+    let row = out.lines().find(|l| l.starts_with("qwen4 ")).unwrap_or_else(|| panic!("no row for qwen4: {out}"));
+    assert!(row.contains("999999") && row.contains("docker logs cccccccccccc") && !row.contains("null"), "{row}");
     let o = dgxer_fake(&d, &["stop", "--recipe", "qwen4"]);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{err}");
-    assert!(out.contains("stopped qwen4"), "{out}");
+    assert!(out.contains("stopped qwen4 (container cccccccccccc)") && !out.contains("pid 0"), "{out}");
     assert!(!rp.exists());
     let log = std::fs::read_to_string(d.join("docker.log")).unwrap();
     assert!(log.contains(&format!("stop -t 60 {id}")) && log.contains(&format!("rm {id}")), "{log}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `docker run --init`: the container's first process is docker's init, and the server is its child. Both the recorded
+/// container's server and one in a container without a record run here, each a copy of `sleep` with the server's name
+/// under a `bash` in the init's place.
+#[test]
+fn a_recorded_containers_server_is_not_listed_as_unrecorded() {
+    use std::io::BufRead;
+    let d = scratch("cinit");
+    let f = fake_docker(&d);
+    let bin = d.join("dgx-serve-cuda");
+    std::fs::copy("/usr/bin/sleep", &bin).unwrap();
+    let container = || {
+        let mut init = Command::new("bash").args(["-c", "\"$0\" 60 & echo $!; wait"]).arg(&bin).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut l = String::new();
+        std::io::BufReader::new(init.stdout.take().unwrap()).read_line(&mut l).unwrap();
+        let server: u32 = l.trim().parse().unwrap();
+        // The child has the shell's executable until its exec.
+        while std::fs::read_link(format!("/proc/{server}/exe")).ok().as_deref() != Some(bin.as_path()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (init, server)
+    };
+    let ((mut init, server), (mut other_init, other)) = (container(), container());
+    let id = "c".repeat(64);
+    let dir = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("qwen4.json"),
+        format!(r#"{{"recipe":"qwen4","pid":0,"exe":"dgxer:t","host":"127.0.0.1","port":1,"log":null,"config":"/c","started":1,"container":"{id}","image_id":"sha256:aa"}}"#),
+    )
+    .unwrap();
+    std::fs::write(f.join("state"), format!("true sha256:aa qwen4 {}\n", init.id())).unwrap();
+    let (json, _) = text(&dgxer_fake(&d, &["status", "--json"]));
+    let table = text(&dgxer_fake(&d, &["status"])).0;
+    let stop = dgxer_fake(&d, &["stop", "--recipe", "qwen38"]);
+    for p in [server, other] {
+        let _ = Command::new("kill").arg(p.to_string()).status();
+    }
+    let _ = (init.wait(), other_init.wait());
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    // Real servers may run on this machine too, so only these two are looked at.
+    let listed = |p: u32| v["unrecorded"].as_array().unwrap().iter().any(|u| u["pid"] == p);
+    assert!(!listed(server), "the recorded container's server: {json}");
+    assert!(listed(other), "a server in a container without a record: {json}");
+    assert_eq!(v["servers"][0]["pid"], server, "the server's own pid, not its init's: {json}");
+    assert!(!table.contains(&format!("without a dgxer record: pid {server} ")) && table.contains(&format!("without a dgxer record: pid {other} ")), "{table}");
+    // stop of a recipe that does not run: the same list.
+    let err = text(&stop).1;
+    assert!(!stop.status.success() && err.contains(&format!("pid {other} ")) && !err.contains(&format!("pid {server} ")), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

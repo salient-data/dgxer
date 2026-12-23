@@ -5,4 +5,7 @@
 qwen4	qwen4-35b-nvidia-00b1f612.dgxw	a3ab0bd861422f602a455a45afa7a27666e2fd0ec758f807acb50fac18628928	22582132736	packed 2026-12-22
 qwen4	qwen4-35b-nvidia-8e5a3e90.dgxw	fa4e4296077ad94d836e0ddaa22dbd1fa74c9fdfefe99dace628aeaaf6b8a1d6	22582132736	v1.4 release gate, 2026-12-21
 qwen4-bf16	qwen4-35b-nvidia-8e5a3e90-bf16.dgxw	76166063ce3599e149ef5570db58e5e8771d711e7ade8de456270b7300e28918	25786580992	v1.4 release gate, 2026-12-21
+qwen4-fp4local	qwen4-35b-fp4local-fffdb878.dgxw	217e7beeffa0d411ca70cb8c63085701151cff3df26aeb7f97462aee57bbdcfb	22223519744	v1.8 release gate, 2026-12-22
+fp4local	qwen38-flash-next-fp4local.dgxw	c97e2e7e7a4a5e8c7861bdeb63395412171680a5971d133074816e518bca068e	75499569152	v1.8 release gate, 2026-12-22
 fp4local	qwen38-flash-next-fp4local.dgxw	6bb47034609b2a39a3ab299f1de1f1e0a3cbe31f3e2631cf4fdfa5078436dbac	75499569152	v1.4 release gate, 2026-12-21
+nvfp4	qwen38-flash-next-nvfp4.dgxw	a8b487d5cf0bc090f7a03e8c6ecf798d8c3f303ba82fa2507e6e51f38e1b8c8e	76620234752	v1.8 release gate, 2026-12-22

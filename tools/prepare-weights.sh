@@ -52,7 +52,7 @@
 # One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for another. A
 # --dense bf16 preparation counts as its own checkpoint (qwen4-bf16): give it its own --out.
 #
-# Every step runs inside the dgxer release image dgxer:<release> (docker/dgxer.Dockerfile: python3, NumPy, the
+# Every step runs inside the dgxer release image dgxer:<release> (docker/dgxer.Dockerfile: its own python3 and NumPy, the
 # decode and repack scripts under /opt/dgxer/tools, and each model's dgx-weights at /opt/dgxer/<model>/dgx-weights),
 # so the host needs only bash, coreutils, Docker and the NVIDIA Container Toolkit. With --native the same steps run
 # on the host instead (what `dgxer prepare --backend native` uses): the scripts under tools/ with the host's python3
@@ -392,7 +392,7 @@ if (( NATIVE )); then
 else
   log "hub snapshot $HUB; out $OUT; image $IMAGE ($IMAGE_ID)"
   # Log the image's versions of the two packages the outputs depend on (/opt/dgxer/packages.tsv, written by the image
-  # build from its snapshot-pinned apt step). --entrypoint: the image's default entrypoint prints usage and exits 64.
+  # build). --entrypoint: the image's default entrypoint prints usage and exits 64.
   (( DRY )) || log "image packages: $("${RUN[@]}" --network none --entrypoint grep "$IMAGE" -E '^python3(-numpy)?	' /opt/dgxer/packages.tsv 2>/dev/null | tr '\t\n' ' ;' || true)"
 fi
 # One checkpoint per --out directory. An fp4local preparation leaves its decode and ple markers or its decoded

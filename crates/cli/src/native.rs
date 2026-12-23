@@ -13,14 +13,20 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// A dgxer source tree: the workspace manifest and the prepare script.
+/// A dgxer source tree (the workspace manifest and the prepare script), or the release image's host files.
 pub fn is_repo(dir: &Path) -> bool {
-    dir.join("Cargo.toml").is_file() && dir.join("tools/prepare-weights.sh").is_file()
+    (dir.join("Cargo.toml").is_file() || is_host_files(dir)) && dir.join("tools/prepare-weights.sh").is_file()
 }
 
-/// The source tree the native commands use, in order: `explicit` (`--repo`), the current directory when it is a
-/// dgxer source tree, then the installer's copy beside the running `dgxer`
-/// (`versions/<tag>/<family>/bin/dgxer` -> `versions/<tag>/src`).
+/// The files the release image gives the host (`/opt/dgxer/host`, tools/build-image.sh): this command and the prepare
+/// script, laid out like a source tree. They serve the container backend; there is nothing to build.
+pub fn is_host_files(dir: &Path) -> bool {
+    dir.join("HOST_FILES").is_file()
+}
+
+/// The source tree the commands use, in order: `explicit` (`--repo`), the current directory when it is a dgxer source
+/// tree, then the one beside the running `dgxer`: the installer's copy (`versions/<tag>/<family>/bin/dgxer` ->
+/// `versions/<tag>/src`), or the image's host files (`<dir>/bin/dgxer` -> `<dir>`).
 pub fn repo_root(explicit: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if !is_repo(p) {
@@ -32,9 +38,11 @@ pub fn repo_root(explicit: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Res
     if is_repo(cwd) {
         return Ok(cwd.to_path_buf());
     }
-    if let Some(src) = exe.and_then(|e| e.parent()).map(|bin| bin.join("../../src")) {
-        if is_repo(&src) {
-            return Ok(std::fs::canonicalize(&src).unwrap_or(src));
+    if let Some(bin) = exe.and_then(|e| e.parent()) {
+        for (dir, host) in [(bin.join("../../src"), false), (bin.join(".."), true)] {
+            if is_repo(&dir) && is_host_files(&dir) == host {
+                return Ok(std::fs::canonicalize(&dir).unwrap_or(dir));
+            }
         }
     }
     bail!("no dgxer source tree: run from a checkout or pass --repo DIR (install.sh keeps one in ~/.local/share/dgxer/current/src)")
@@ -203,6 +211,22 @@ pub struct RunRecord {
     /// The directory `dgxer start` ran in, so relative paths in `args` resolve the same way on a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+}
+
+impl RunRecord {
+    /// What a message calls the server: `pid N`, or `container <short id>` for the container backend, whose record has
+    /// no pid.
+    pub fn process(&self) -> String {
+        match &self.container {
+            Some(id) => format!("container {}", short_id(id)),
+            None => format!("pid {}", self.pid),
+        }
+    }
+}
+
+/// The first 12 characters of a container id, as `docker ps` shows it.
+pub fn short_id(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
 }
 
 /// The serve settings the server treats as secret (crates/serving/src/config.rs, `.redacted()`; a test keeps the two
@@ -377,7 +401,7 @@ pub fn parse_container_state(line: &str, image_id: &str) -> (Liveness, Option<u3
     }
 }
 
-/// The host pid of a recorded container's server, while it runs (status leaves it out of the unrecorded servers).
+/// The host pid of a recorded container's first process, while it runs (its server: [`server_in_container`]).
 pub fn container_pid(rec: &RunRecord) -> Option<u32> {
     let line = inspect_container(rec.container.as_deref()?).ok()??;
     parse_container_state(&line, rec.image_id.as_deref().unwrap_or("")).1
@@ -654,6 +678,33 @@ pub fn running_servers() -> Vec<(u32, String)> {
     }
     v.sort();
     v
+}
+
+/// Whether `pid` is `ancestor` or one of its descendants.
+fn descends_from(mut pid: u32, ancestor: u32) -> bool {
+    while pid > 1 {
+        if pid == ancestor {
+            return true;
+        }
+        // /proc/<pid>/stat: "pid (command) state parent ...".
+        let parent = std::fs::read(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|b| String::from_utf8_lossy(&b).rsplit_once(") ")?.1.split_whitespace().nth(1)?.parse().ok());
+        pid = parent.unwrap_or(0);
+    }
+    false
+}
+
+/// Of `servers` ([`running_servers`]), the pid of the one that runs in the container whose first process is
+/// `container_pid`. That process is docker's init (`docker run --init`); the server is its child.
+pub fn server_in_container(servers: &[(u32, String)], container_pid: u32) -> Option<u32> {
+    servers.iter().map(|s| s.0).find(|p| descends_from(*p, container_pid))
+}
+
+/// Of `servers`, those that belong to none of the records: not a recorded process, nor one in a recorded container.
+pub fn unrecorded<'a>(servers: &[(u32, String)], recs: impl IntoIterator<Item = &'a RunRecord>) -> Vec<(u32, String)> {
+    let known: Vec<u32> = recs.into_iter().filter_map(|r| if r.container.is_some() { container_pid(r) } else { Some(r.pid) }).collect();
+    servers.iter().filter(|(p, _)| !known.iter().any(|k| descends_from(*p, *k))).cloned().collect()
 }
 
 /// The last `n` lines of a file, for a failed start.
@@ -988,6 +1039,26 @@ mod tests {
         assert_eq!(repo_root(None, &elsewhere, Some(&exe)).unwrap(), std::fs::canonicalize(inst.join("src")).unwrap());
         assert!(repo_root(None, &elsewhere, None).unwrap_err().to_string().contains("no dgxer source tree"));
         assert!(repo_root(Some(&elsewhere), &cwd, None).unwrap_err().to_string().contains("not a dgxer source tree"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_images_host_files_stand_in_for_a_source_tree() {
+        let d = tmp("hostfiles");
+        std::fs::create_dir_all(d.join("img/tools")).unwrap();
+        std::fs::create_dir_all(d.join("img/bin")).unwrap();
+        std::fs::write(d.join("img/tools/prepare-weights.sh"), "").unwrap();
+        let (exe, elsewhere) = (d.join("img/bin/dgxer"), d.join("elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert!(repo_root(None, &elsewhere, Some(&exe)).is_err());
+        std::fs::write(d.join("img/HOST_FILES"), "").unwrap();
+        let want = std::fs::canonicalize(d.join("img")).unwrap();
+        assert_eq!(repo_root(None, &elsewhere, Some(&exe)).unwrap(), want);
+        assert_eq!(repo_root(None, &want, None).unwrap(), want);
+        assert!(is_host_files(&want));
+        // A command built in a source tree (target/release/dgxer) does not take the directory above it.
+        fake_repo(&d.join("target"));
+        assert!(repo_root(None, &elsewhere, Some(&d.join("target/release/dgxer"))).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

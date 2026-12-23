@@ -3,13 +3,20 @@
 Salient Data licenses its contributions to dgxer under the Apache License 2.0 (see `LICENSE` and `NOTICE`). dgxer
 links or includes the third-party components below, each under its own license.
 
-## What a source release is
+## What a release is
 
-A dgxer release is a source tag. It contains Salient Data's source code, scripts, documentation and metadata. It
-contains no compiled binary, no container image, no CUDA Toolkit file and no model material (weights, tokenizer files
-or outputs derived from a checkpoint). `install.sh` and `dgxer build` compile the binaries on your machine, with the
-CUDA Toolkit you install yourself under NVIDIA's license. `tools/build-image.sh` builds an image on your machine, from
-the binaries you built; dgxer publishes no image.
+A dgxer release is a source tag and, for some releases, a container image with its sources image.
+
+- **The source tag** contains Salient Data's source code, scripts, documentation and metadata. It contains no compiled
+  binary, no CUDA Toolkit file and no model material (weights, tokenizer files or outputs derived from a checkpoint).
+  `install.sh` and `dgxer build` compile the binaries on your machine, with the CUDA Toolkit you install yourself under
+  NVIDIA's license.
+- **The container image** `ghcr.io/salient-data/dgxer:<release>` adds dgxer's binaries, its preparation scripts, and
+  Python with NumPy to an unchanged NVIDIA CUDA base image. `tools/build-image.sh` builds the same kind of image on your
+  machine. It contains no model material. What is in it, and under which terms, is under [The container
+  image](#the-container-image).
+- **The sources image** `ghcr.io/salient-data/dgxer:<release>-sources` holds the source code of what is in the container
+  image. It has files only; nothing in it runs.
 
 The executables a build produces, per model (`tools/install-bins.txt`):
 
@@ -23,8 +30,7 @@ The executables a build produces, per model (`tools/install-bins.txt`):
 The other programs under `crates/*/src/bin/` are development and benchmark tools that the install does not build.
 Any of them that links `dgx-kernels` embeds the same fatbin.
 
-If you build the image yourself (`tools/build-image.sh`), it carries this file, `LICENSE`, `NOTICE` and the license
-texts in `/opt/dgxer/`. Its contents are listed under [Base image and system packages](#base-image-and-system-packages).
+The container image carries this file, `LICENSE`, `NOTICE` and the license texts in `/opt/dgxer/`.
 
 ## Rust crates
 
@@ -34,7 +40,7 @@ graph for aarch64-unknown-linux-gnu. That is 151 crates on 2026-12-21, including
 `cc` and the derive macros. The same crates' closure through Cargo.lock alone has 153; the collector names the two it
 leaves out, and why, in `RECONCILE.txt`: `wit-bindgen` (WebAssembly only) and `zerocopy-derive` (a feature dgxer does not
 enable). It stops with an error on any crate it cannot account for, any license it does not know, or any license text
-it cannot find. An image you build carries the files in `/opt/dgxer/licenses/<crate>-<version>/`, with
+it cannot find. The container image carries the files in `/opt/dgxer/licenses/<crate>-<version>/`, with
 `/opt/dgxer/licenses/INDEX.tsv` listing each crate's declared and elected license.
 
 | Declared license | Crates |
@@ -69,7 +75,7 @@ Three crates contain material under terms their declared license does not state,
 Every executable links the Rust standard library of the pinned toolchain (Rust 1.95.0, `rust-toolchain.toml`). It
 is licensed under Apache-2.0 OR MIT, which Salient Data takes under MIT; `core`'s Unicode data
 (`library/core/src/unicode/unicode_data.rs`) is under Unicode-3.0. The toolchain's `share/doc/rust/COPYRIGHT-library.html`
-lists the third-party crates the standard library is built from, with their notices. An image you build carries that
+lists the third-party crates the standard library is built from, with their notices. The container image carries that
 file and the toolchain's license texts in `/opt/dgxer/licenses/rust-std-1.95.0/`.
 
 ## Docker seccomp profile
@@ -83,12 +89,15 @@ of the file is unmodified. The module's license is Apache-2.0, the same text as 
 
 dgxer's kernels in `kernels/` are compiled by the NVIDIA CUDA Toolkit's compiler into a fatbin, which is embedded
 in every binary that runs on the GPU. The kernels include these CUDA Toolkit headers: `cuda.h`, `cuda_runtime.h`,
-`cuda_bf16.h`, `cuda_fp16.h`, `cuda_fp8.h` and `cuda_fp4.h`. This repository contains no NVIDIA header or library.
-You install the CUDA Toolkit yourself, under NVIDIA's license, and build dgxer with it. The release was built and
+`cuda_bf16.h`, `cuda_fp16.h`, `cuda_fp8.h` and `cuda_fp4.h`. With `cuda_runtime.h`, the compiler includes more of the
+Toolkit's headers; the kernels use short inline functions of `sm_20_intrinsics.hpp`, `sm_30_intrinsics.hpp`,
+`sm_32_intrinsics.hpp`, `device_atomic_functions.hpp`, `sm_32_atomic_functions.hpp`, `crt/sm_70_rt.hpp` and
+`crt/math_functions.hpp`. This repository and the container image contain no NVIDIA header of these.
+To build dgxer, you install the CUDA Toolkit yourself, under NVIDIA's license. The release was built and
 tested with CUDA Toolkit 13.0.3.
 
 Salient Data licenses its contributions to dgxer under Apache License 2.0. NVIDIA retains its rights in
-incorporated CUDA Toolkit material. A binary you build from dgxer contains device code compiled from those headers,
+incorporated CUDA Toolkit material. `dgx-serve-cuda` and `dgx-weights`, in the container image or built by you, contain device code compiled from those headers,
 which may include NVIDIA implementation code; that material is NVIDIA's, under the CUDA Toolkit End User License
 Agreement, not under Apache-2.0.
 
@@ -121,13 +130,50 @@ kernel source file that includes a CUDA header carries the same text in a closin
 > U.S. Government End Users acquire the Licensed Deliverables with
 > only those rights set forth herein.
 
-## Base image and system packages
+`sm_32_atomic_functions.hpp` has the same Disclaimer and this wording of the second notice:
 
-This section applies only to an image you build yourself with `tools/build-image.sh`. The image starts from Ubuntu 24.04 (`ubuntu@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac`).
-Each Ubuntu package's license is in its `/usr/share/doc/<package>/copyright` file in the image. The image adds
-Ubuntu's `python3` (PSF-2.0) and `python3-numpy` (BSD-3-Clause) and their dependencies, installed from
-snapshot.ubuntu.com; `/opt/dgxer/packages.tsv` lists every package and version in it, with the sha256 of each package
-file installed from the snapshot.
+> U.S. Government End Users.  These Licensed Deliverables are a
+> "commercial item" as that term is defined at 48 C.F.R. 2.101 (OCT
+> 1995), consisting of "commercial computer software" and "commercial
+> computer software documentation" as such terms are used in 48
+> C.F.R. 35.235 (SEPT 1995) and is provided to the U.S. Government
+> only as a commercial end item.  Consistent with 48 C.F.R.35.235 and
+> 48 C.F.R. 227.7202-1 through 227.7202-4 (JUNE 1995), all
+> U.S. Government End Users acquire the Licensed Deliverables with
+> only those rights set forth herein.
+
+## The container image
+
+This section applies to `ghcr.io/salient-data/dgxer:<release>` and to an image you build with `tools/build-image.sh`.
+
+Salient Data licenses its DGXER contributions under Apache-2.0. By using the NVIDIA components, you agree to the
+[NVIDIA container license](https://developer.download.nvidia.com/licenses/NVIDIA_Deep_Learning_Container_License.pdf)
+and applicable [CUDA terms](https://docs.nvidia.com/cuda/archive/13.0.3/eula/index.html). Run NVIDIA proprietary
+software only on systems with NVIDIA GPUs. Other components retain their own licenses.
+
+| Part of the image | Where | License |
+|---|---|---|
+| The base image `nvidia/cuda:13.0.3-base-ubuntu24.04@sha256:56d9d8183e2181a20be6b0d3801d1f056a0e75c17706df939ba207b126e1cb9c`, unchanged | everything outside `/opt/dgxer` | NVIDIA's container license, `/NGC-DL-CONTAINER-LICENSE` in the image, for NVIDIA's parts: `cuda-cudart-13-0`, `cuda-compat-13-0`, `cuda-keyring` and the `cuda-toolkit-*-config-common` packages |
+| The Ubuntu 24.04 packages in the base image | listed in `/opt/dgxer/packages.tsv` | each package's own, in `/usr/share/doc/<package>/copyright` |
+| dgxer's executables, scripts and metadata | `/opt/dgxer` | Apache-2.0 for Salient Data's contributions; the crates, the Rust standard library and CUDA as above |
+| CPython 3.12.16, from the `python-build-standalone` build 20261215, with a smaller standard library | `/opt/dgxer/python` | PSF-2.0 (`Python-2.0`) and CNRI-Python |
+| OpenSSL 3.5.10, libffi 3.8.3 and zlib 1.4, linked into that CPython | `/opt/dgxer/python` | Apache-2.0, MIT and Zlib |
+| NumPy 1.26.4, built from its source without a BLAS library | `/opt/dgxer/python` | BSD-3-Clause, and the licenses of the parts it bundles |
+
+The texts for Python, its libraries and NumPy are in `/opt/dgxer/licenses/`, with one line each in `INDEX.tsv`.
+
+**Source code.** `/opt/dgxer/SOURCES` in the image names every source file with its sha256 and address, and the sources
+image by its digest. The sources image holds dgxer's source and build scripts, the Rust crates, the sources of CPython,
+its libraries and NumPy, and the source packages of every Ubuntu package in the base image. NVIDIA's packages have no
+public source. To copy the files out:
+
+```bash
+docker create --name dgxer-src ghcr.io/salient-data/dgxer:<release>-sources none
+docker cp dgxer-src:/ dgxer-sources && docker rm dgxer-src
+```
+
+The system's shared libraries are ordinary files in the image, so you can replace one with a compatible version of your
+own, in a container or in an image you build from this one.
 
 ## Model checkpoints (not shipped)
 
@@ -148,10 +194,11 @@ The model cards of both Qwen3.8 checkpoints also reference the Qwen Community Li
 
 ## License texts needed
 
-Every license text in the tables above has to travel with an image you build:
+Every license text in the tables above has to travel with the container image, also with one you build:
 
 - Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0 and Unicode-DFS-2016. The crates' own files
   and the Rust toolchain's texts supply them in `/opt/dgxer/licenses/`.
-- PSF-2.0 and Ubuntu's package licenses, in `/usr/share/doc/`.
+- PSF-2.0, CNRI-Python and the texts of OpenSSL, libffi, zlib and NumPy, in `/opt/dgxer/licenses/`.
+- NVIDIA's container license, in `/NGC-DL-CONTAINER-LICENSE`, and Ubuntu's package licenses, in `/usr/share/doc/`.
 - BSL-1.0, Unlicense, the LLVM exception and LGPL-2.1-or-later are only alternatives in the crates' license
   choices. They are not elected, so their texts are not needed.

@@ -4,11 +4,67 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// The `--settings-json` layout version this crate reads.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// How long the serve binary may take to answer `--settings-json` or `--print-config`. A released server answers at
+/// once; the first run after an install also reads the binary from disk. `dgxer start` holds its start lock meanwhile.
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
+/// `cmd`'s output, as [`Command::output`] gives it, or an error that names `bin` and `what` when it has not ended and
+/// closed its output within `limit`. The process is killed then; a program that it started itself is not.
+fn answer_within(cmd: &mut Command, bin: &Path, what: &str, limit: Duration) -> Result<Output> {
+    let end = Instant::now() + limit;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {} {what}", bin.display()))?;
+    let (tx, rx) = mpsc::channel();
+    // One reader for each pipe, so that a full pipe never stops the process. They are not joined: a pipe that another
+    // program still holds would keep them.
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
+    for (i, p) in pipes.into_iter().enumerate() {
+        let (tx, mut p) = (tx.clone(), p.expect("a piped stream"));
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let r = p.read_to_end(&mut b).map(|_| b);
+            let _ = tx.send((i, r));
+        });
+    }
+    let mut got = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok((i, r)) => got[i] = r.with_context(|| format!("reading the output of {} {what}", bin.display()))?,
+            Err(_) => return Err(no_answer(&mut child, bin, what, limit)),
+        }
+    }
+    // Both pipes are closed; the exit follows at once, except in a process that closed them itself and goes on.
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() >= end {
+            return Err(no_answer(&mut child, bin, what, limit));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let [stdout, stderr] = got;
+    Ok(Output { status, stdout, stderr })
+}
+
+fn no_answer(child: &mut Child, bin: &Path, what: &str, limit: Duration) -> anyhow::Error {
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow!("{} did not answer {what} within {} s: is it dgxer's serve binary?", bin.display(), limit.as_secs_f32())
+}
 
 /// A setting's value type, as `--settings-json` writes it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -62,11 +118,7 @@ impl Schema {
 
     /// Runs `bin --settings-json` and parses its output.
     pub fn from_binary(bin: &Path) -> Result<Schema> {
-        let out = Command::new(bin)
-            .env("CUDA_VISIBLE_DEVICES", "")
-            .arg("--settings-json")
-            .output()
-            .with_context(|| format!("running {} --settings-json", bin.display()))?;
+        let out = answer_within(Command::new(bin).env("CUDA_VISIBLE_DEVICES", "").arg("--settings-json"), bin, "--settings-json", ANSWER_LIMIT)?;
         if !out.status.success() {
             bail!(
                 "{} --settings-json failed ({}): {}",
@@ -275,7 +327,7 @@ pub fn print_config(bin: &Path, args: &[String], env: &[(String, String)]) -> Re
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().with_context(|| format!("running {} --print-config", bin.display()))?;
+    let out = answer_within(&mut cmd, bin, "--print-config", ANSWER_LIMIT)?;
     if !out.status.success() {
         bail!("{} rejects the settings: {}", bin.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -301,6 +353,35 @@ mod tests {
       ],
       "retired": ["qwen4_unknown_effort"]
     }"#;
+
+    /// A binary that never answers: the call ends at the limit with an error that names it, also when a program it
+    /// started still holds the pipe. One that answers late, but in time, is waited for.
+    #[test]
+    fn a_binary_that_does_not_answer_ends_the_call() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("dgxer-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        for (name, body) in [("hangs", "exec sleep 20"), ("child-hangs", "sleep 20")] {
+            let p = bin(name, body);
+            let t0 = std::time::Instant::now();
+            let e = answer_within(&mut Command::new(&p), &p, "--settings-json", Duration::from_millis(500)).unwrap_err().to_string();
+            assert!(t0.elapsed() < Duration::from_secs(10), "{name}: {:?}", t0.elapsed());
+            assert!(e.contains(&p.display().to_string()) && e.contains("--settings-json") && e.contains("did not answer"), "{e}");
+        }
+        let p = bin("late", "sleep 0.3; echo out; echo err >&2; exit 3");
+        let o = answer_within(&mut Command::new(&p), &p, "--print-config", Duration::from_secs(20)).unwrap();
+        assert_eq!((o.status.code(), o.stdout.as_slice(), o.stderr.as_slice()), (Some(3), &b"out\n"[..], &b"err\n"[..]));
+        // More output than a pipe holds: the call reads while it waits.
+        let p = bin("much", "head -c 300000 /dev/zero");
+        assert_eq!(answer_within(&mut Command::new(&p), &p, "--print-config", Duration::from_secs(20)).unwrap().stdout.len(), 300_000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn checks_types_bounds_and_names() {

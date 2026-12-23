@@ -71,6 +71,29 @@ fn the_recipe_quickstart_matches_the_recipes() {
     assert_eq!(text.matches("wait_dgxer() {").count(), 1, "one copy of wait_dgxer");
 }
 
+/// "Run the container image" pulls the published image of the release that the README names, copies the host files out of
+/// the directory that the image build fills, and downloads the revision that the recipe pins.
+#[test]
+fn the_container_image_section_matches_the_release_and_the_recipe() {
+    let text = readme();
+    let section = text.split("\n## Run the container image\n").nth(1).expect("the section").split("\n## ").next().unwrap();
+    let rel = readme_release(&text);
+    let r = Store::load(None).unwrap().resolve("qwen4").unwrap();
+    let (repo, rev) = (r.str("model", "repo").unwrap(), r.str("model", "revision").unwrap());
+    for want in [
+        format!("\nIMAGE=ghcr.io/salient-data/dgxer:{rel}\n"),
+        "\ndocker run --rm --entrypoint tar \"$IMAGE\" -C /opt/dgxer/host -ch . | tar x -C dgxer\n".to_string(),
+        format!("\nhf download {repo} --revision {rev}\n"),
+        "\nbin/dgxer prepare --backend container --image \"$IMAGE\" --recipe qwen4\n".to_string(),
+        "\nbin/dgxer start --backend container --image \"$IMAGE\" --recipe qwen4 --detach\n".to_string(),
+        format!("`ghcr.io/salient-data/dgxer:{rel}-sources`"),
+    ] {
+        assert!(section.contains(&want), "the section lacks {want:?}");
+    }
+    let build = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/build-image.sh")).unwrap();
+    assert!(build.contains("-C /opt/dgxer/host -ch . | tar x -C dgxer"), "the image's USAGE names the same command");
+}
+
 #[test]
 fn bf16_prepare_matches_the_readme() {
     let text = readme();

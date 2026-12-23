@@ -3,7 +3,7 @@ Copyright 2026 Salient Data
 
 Salient Data licenses its contributions to dgxer under the Apache License, Version 2.0 (see LICENSE).
 NVIDIA retains its rights in incorporated CUDA Toolkit material. THIRD_PARTY_NOTICES.md identifies that
-material, the Rust crates linked into the binaries, and their licenses.
+material, the Rust crates linked into the binaries, the other parts of the container image, and their licenses.
 
 dgxer contains no model material. It can serve the checkpoint nvidia/Qwen3.8-Flash-Next-NVFP4, which you download
 yourself. For that checkpoint: Built on NVIDIA Cosmos.

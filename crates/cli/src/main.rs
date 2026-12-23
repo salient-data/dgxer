@@ -500,6 +500,14 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
         (Backend::Native, _) => repo_for(a.repo.as_deref()).ok(),
         _ => None,
     };
+    if let Some(d) = repo.as_deref().filter(|d| !a.dry_run && native::is_host_files(d)) {
+        if stage == "build" {
+            bail!("{} holds the files of the container image, not dgxer's source: there is nothing to build", d.display());
+        }
+        if backend == Backend::Native {
+            bail!("{} holds the files of the container image, not an install: add --backend container --image IMAGE, the image they came from", d.display());
+        }
+    }
     let target = repo.as_deref().map(|p| native::family_target(p, &family, env("CARGO_TARGET_DIR").as_deref()));
     let ctx_repo = repo.clone().or_else(|| a.repo.clone()).unwrap_or_else(|| PathBuf::from("."));
     if backend == Backend::Native && !a.dry_run {
@@ -641,8 +649,8 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
         match native::liveness(&old) {
-            Liveness::Running => bail!("recipe {} already runs (pid {}, {}:{}): dgxer stop --recipe {} first", r.name, old.pid, old.host, old.port, r.name),
-            Liveness::Exiting => bail!("recipe {}'s server (pid {}) is still exiting and can hold its memory: dgxer stop --recipe {} waits for it", r.name, old.pid, r.name),
+            Liveness::Running => bail!("recipe {} already runs ({}, {}:{}): dgxer stop --recipe {} first", r.name, old.process(), old.host, old.port, r.name),
+            Liveness::Exiting => bail!("recipe {}'s server ({}) is still exiting and can hold its memory: dgxer stop --recipe {} waits for it", r.name, old.process(), r.name),
             _ => {}
         }
     }
@@ -912,7 +920,9 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
         }
     };
     if pick.is_empty() {
-        let unrecorded = native::running_servers();
+        // Against every record: `recs` holds only those of the recipe that was asked for.
+        let all: Vec<RunRecord> = RunRecord::all(&dir).into_iter().filter_map(|(_, r)| r.ok()).collect();
+        let unrecorded = native::unrecorded(&native::running_servers(), &all);
         if unrecorded.is_empty() {
             println!("no dgxer server is running{}", recipe.map(|n| format!(" for recipe {n}")).unwrap_or_default());
             return Ok(());
@@ -923,9 +933,9 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
     let mut failed = false;
     for (p, r) in pick {
         match native::stop(r, p, timeout, force) {
-            Ok(Stopped::Exited) => println!("stopped {} (pid {})", r.recipe, r.pid),
-            Ok(Stopped::Killed) => println!("killed {} (pid {}) after {} s", r.recipe, r.pid, timeout.as_secs()),
-            Ok(Stopped::NotRunning) => println!("{} was not running (pid {} gone); removed its record", r.recipe, r.pid),
+            Ok(Stopped::Exited) => println!("stopped {} ({})", r.recipe, r.process()),
+            Ok(Stopped::Killed) => println!("killed {} ({}) after {} s", r.recipe, r.process(), timeout.as_secs()),
+            Ok(Stopped::NotRunning) => println!("{} was not running ({} gone); removed its record", r.recipe, r.process()),
             Ok(Stopped::PidReused(e)) => {
                 println!("{} was not running: pid {} now runs {e}, not {} (nothing was signalled); removed its record", r.recipe, r.pid, r.exe)
             }
@@ -944,7 +954,8 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
 fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
     let dir = native::state_dir(&env)?;
     let mut servers = Vec::new();
-    let mut recorded_pids = Vec::new();
+    let mut recorded = Vec::new();
+    let running = native::running_servers();
     for (p, r) in RunRecord::all(&dir) {
         let Ok(r) = r else {
             servers.push(serde_json::json!({ "record": p.display().to_string(), "error": "unreadable record" }));
@@ -963,21 +974,18 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
         let kernels = probe.as_ref().and_then(|p| p.kernels.clone());
         // The server's own status lines ('waiting for KV pages: req N, S s'; a worker reset's 'degraded: ...').
         let health_text = probe.map(|p| p.text).filter(|t| !t.is_empty());
-        recorded_pids.push(r.pid);
-        if let Some(p) = (state == "running").then(|| native::container_pid(&r)).flatten() {
-            recorded_pids.push(p);
-        }
+        // A container record has pid 0: the server's pid is read from the container, while it runs.
+        let host_pid = (state == "running").then(|| native::container_pid(&r)).flatten();
+        let pid = if r.container.is_some() { host_pid.map(|p| native::server_in_container(&running, p).unwrap_or(p)) } else { Some(r.pid) };
         servers.push(serde_json::json!({
-            "recipe": r.recipe, "state": state, "pid": r.pid, "exe": r.exe, "address": format!("{}:{}", r.host, r.port),
+            "recipe": r.recipe, "state": state, "pid": pid, "exe": r.exe, "address": format!("{}:{}", r.host, r.port),
             "health": health, "health_text": health_text, "kernels": kernels, "uptime_s": native::now_secs().saturating_sub(r.started), "log": r.log, "config": r.config,
             "container": r.container,
         }));
+        recorded.push(r);
     }
-    let unrecorded: Vec<serde_json::Value> = native::running_servers()
-        .into_iter()
-        .filter(|(p, _)| !recorded_pids.contains(p))
-        .map(|(p, e)| serde_json::json!({ "pid": p, "exe": e }))
-        .collect();
+    let unrecorded: Vec<serde_json::Value> =
+        native::unrecorded(&running, &recorded).into_iter().map(|(p, e)| serde_json::json!({ "pid": p, "exe": e })).collect();
     let name = recipe.map(str::to_string).or_else(|| servers.is_empty().then(|| DEFAULT_RECIPE.to_string()));
     let stages = match &name {
         Some(n) => Some(recipe_stages(n)?),
@@ -992,12 +1000,22 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
     } else {
         let mut t = vec![["RECIPE", "STATE", "PID", "ADDRESS", "HEALTH", "UPTIME", "LOG"].map(String::from)];
         for s in &servers {
-            let g = |k: &str| s.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+            // A value that is not known shows as "-".
+            let g = |k: &str| match s.get(k) {
+                None => String::new(),
+                Some(serde_json::Value::Null) => "-".into(),
+                Some(v) => v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()),
+            };
+            // A container's log is docker's.
+            let log = match s.get("container").and_then(|v| v.as_str()) {
+                Some(id) => format!("docker logs {}", native::short_id(id)),
+                None => g("log"),
+            };
             let h = match s.get("health").and_then(|v| v.as_u64()) {
                 Some(c) => c.to_string(),
                 None => "-".into(),
             };
-            t.push([g("recipe"), g("state"), g("pid"), g("address"), h, format!("{} s", g("uptime_s")), g("log")]);
+            t.push([g("recipe"), g("state"), g("pid"), g("address"), h, format!("{} s", g("uptime_s")), log]);
         }
         print!("{}", aligned(&t));
         for s in &servers {
@@ -1246,7 +1264,7 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
         match native::liveness(&r) {
             Liveness::Running => live.push((p, r)),
             // Not one to start again: somebody stopped it, or it failed.
-            Liveness::Exiting if !a.dry_run => bail!("the {} server (pid {}) is still exiting: dgxer stop --recipe {} waits for it; then update", r.recipe, r.pid, r.recipe),
+            Liveness::Exiting if !a.dry_run => bail!("the {} server ({}) is still exiting: dgxer stop --recipe {} waits for it; then update", r.recipe, r.process(), r.recipe),
             Liveness::Other(e) if r.container.is_some() => bail!("cannot tell whether the {} container runs ({e}): fix docker, or dgxer stop --recipe {}, then update", r.recipe, r.recipe),
             _ => {}
         }
