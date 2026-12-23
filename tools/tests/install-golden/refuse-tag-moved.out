@@ -1,6 +1,6 @@
 dry run: nothing will be changed
-installing dgxer v1.8 (qwen4) into <W>/home/.local
+installing dgxer v1.9 (qwen4) into <W>/home/.local
 host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at <W>/home, 119 GiB memory
 rust: cargo found (<W>/path/cargo)
-install.sh: tag v1.8 at https://github.com/salient-data/dgxer.git points to 0000000000000000000000000000000000000000, not the pinned b4c731ed8ca311820eebd375bbfc9ca8056fdb04; refusing to build it
+install.sh: tag v1.9 at https://github.com/salient-data/dgxer.git points to 0000000000000000000000000000000000000000, not the pinned 5681f96f5155d06c219d7b0e48f93baf9984b213; refusing to build it
 rc=1
