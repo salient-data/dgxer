@@ -51,12 +51,13 @@
 repo_url_default() { echo https://github.com/salient-data/dgxer.git; }
 
 # The newest release this script installs by default.
-default_version() { echo v1.9; }
+default_version() { echo v1.10; }
 
 # The commit each release tag must point to. The script refuses a tag it does not list, and a tag whose commit
 # differs. A release adds its line here after it is tagged (the tagged tree cannot contain its own commit).
 pinned_sha() {
 	case "$1" in
+	v1.10) echo 592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f ;;
 	v1.9) echo 5681f96f5155d06c219d7b0e48f93baf9984b213 ;;
 	v1.8) echo b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;;
 	v1.7) echo 6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;;
@@ -79,6 +80,7 @@ image_repo_default() { echo ghcr.io/salient-data/dgxer; }
 # dgxer command does not know them.
 pinned_digest() {
 	case "$1" in
+	v1.10) echo sha256:002bc339c19feb5565352fca3d81f618c5bf89e5a444159cd24c292b610cf03f ;;
 	*) return 1 ;;
 	esac
 }
@@ -992,7 +994,7 @@ main() {
 	if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
 		die "--version must look like vX.Y.Z (got '$VERSION')"
 	fi
-	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1"
+	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.10 v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1"
 	if [ "$KIND" = container ]; then
 		main_container
 	else

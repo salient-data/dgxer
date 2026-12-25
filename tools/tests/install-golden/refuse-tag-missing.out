@@ -1,6 +1,6 @@
 dry run: nothing will be changed
-installing dgxer v1.9 (qwen4) into <W>/home/.local
+installing dgxer v1.10 (qwen4) into <W>/home/.local
 host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at <W>/home, 119 GiB memory
 rust: cargo found (<W>/path/cargo)
-install.sh: could not read tag v1.9 from https://github.com/salient-data/dgxer.git (offline, or no such tag)
+install.sh: could not read tag v1.10 from https://github.com/salient-data/dgxer.git (offline, or no such tag)
 rc=1
