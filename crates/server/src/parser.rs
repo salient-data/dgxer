@@ -58,6 +58,9 @@ pub struct ParseOptions {
     pub tools: Vec<Value>,
     /// Consume call markup but report no tool calls; all answer text is content.
     pub suppress_tool_calls: bool,
+    /// The request offers no tools, so nothing in the output can be a call: call markup is text like any other, in the
+    /// thinking and in the answer, and `<tool_call>` does not end the thinking.
+    pub no_tools: bool,
 }
 
 /// One tool call: the function name and its arguments as JSON text.
@@ -198,6 +201,16 @@ impl Qwen3Grammar {
         }
         let longest_tag = tag_set.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
         Qwen3Grammar { marker_ids, silent_ids, tag_set, tag_starts, longest_tag }
+    }
+
+    /// `</think>`: the last token of the thinking part.
+    pub fn is_think_close(&self, id: u32) -> bool {
+        self.marker_ids[Marker::ThinkClose as usize] == id
+    }
+
+    /// `<tool_call>`: it also ends thinking that `</think>` did not close.
+    pub fn is_call_open(&self, id: u32) -> bool {
+        self.marker_ids[Marker::CallOpen as usize] == id
     }
 
     /// `None` for an ordinary token, whose decoded text is the input.
@@ -476,6 +489,7 @@ impl StreamParser {
     fn on_marker(&mut self, m: Marker) {
         use Mode::*;
         match (m, self.mode) {
+            (Marker::CallOpen | Marker::CallClose, _) if self.opt.no_tools => self.route(m.text()),
             (Marker::ThinkOpen, Thinking) => {}
             (Marker::ThinkClose, Thinking) => self.mode = Answer,
             (Marker::ThinkClose, Answer) => {}
@@ -489,6 +503,7 @@ impl StreamParser {
         use Mode::*;
         match (tag, self.mode) {
             (Tag::FunctionOpen, Wrapper) => self.mode = Name,
+            (Tag::FunctionOpen, Answer) if self.opt.no_tools => self.route(tag.text()),
             (Tag::FunctionOpen, Answer | Name | Body | Gap) => self.open_call(Name),
             (Tag::FunctionClose, Name | Body) => self.mode = Gap,
             (Tag::NameEnd, Name) => self.mode = Body,
@@ -916,8 +931,13 @@ fn read_as(v: &str, kinds: u8) -> Option<Py> {
         }
     }
     if kinds & NUMBER != 0 {
+        // A whole number keeps every digit: a float holds only 53 bits, and clients put ids in number fields. A number
+        // with a point or an exponent stays a float (1.0 is not 1).
+        if let Some(digits) = pyjson::py_int(v) {
+            return Some(Py::Int(digits));
+        }
         if let Some(x) = pyjson::py_float(v).filter(|x| x.is_finite()) {
-            return Some(if x.fract() == 0.0 { Py::Int(pyjson::float_to_int_string(x)) } else { Py::Float(x) });
+            return Some(Py::Float(x));
         }
     }
     if kinds & BOOLEAN != 0 {
@@ -1075,7 +1095,7 @@ mod tests {
     fn stream_vectors() {
         let g = grammar();
         for v in STREAM_VECTORS {
-            let opt = ParseOptions { thinking: v.thinking, tools: v.tools.list(), suppress_tool_calls: v.suppress };
+            let opt = ParseOptions { thinking: v.thinking, tools: v.tools.list(), suppress_tool_calls: v.suppress, ..Default::default() };
             let mut sp = StreamParser::new(opt);
             let (mut reasoning, mut content, mut released_calls) = (String::new(), String::new(), Vec::new());
             for (n, (step, want)) in v.steps.iter().enumerate() {
@@ -1229,6 +1249,32 @@ mod tests {
             sp.push_text(&g, text);
             assert_eq!(sp.pending, held, "{text:?}");
         }
+    }
+
+    /// Without tools the markup of a call is text, in the thinking and in the answer, and the pieces are the whole reply.
+    #[test]
+    fn without_tools_call_markup_is_text() {
+        let g = grammar();
+        let call = [Step::Marker("<tool_call>"), Step::Text("\n<func"), Step::Text("tion=f>\n</function>\n"), Step::Marker("</tool_call>")];
+        const TEXT: &str = "<tool_call>\n<function=f>\n</function>\n</tool_call>";
+        let mut steps = vec![Step::Text("a ")];
+        steps.extend(call);
+        steps.push(Step::Marker("</think>"));
+        steps.push(Step::Text("b "));
+        steps.extend(call);
+        steps.extend([Step::Text(" c <func"), Step::Silent("<|im_end|>"), Step::Finish("")]);
+        let mut sp = StreamParser::new(ParseOptions { thinking: true, no_tools: true, ..Default::default() });
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        for step in steps {
+            let d = apply(&mut sp, &g, step);
+            assert!(d.tool_calls.is_empty());
+            reasoning.push_str(d.reasoning.as_deref().unwrap_or(""));
+            content.push_str(d.content.as_deref().unwrap_or(""));
+        }
+        assert_eq!((reasoning, content), (format!("a {TEXT}"), format!("b {TEXT} c <func")));
+        let r = sp.result();
+        assert_eq!((r.reasoning, r.content, r.tool_calls), (Some(format!("a {TEXT}")), Some(format!("b {TEXT} c <func")), None));
+        assert!(!sp.in_call());
     }
 
     #[test]
@@ -2108,9 +2154,16 @@ mod tests {
         ("T6", "{\"x\": \"abc\"}", "{\"x\": {\"type\": \"integer\"}}", "f", "{\"x\": \"abc\"}"),
         ("T7", "{\"x\":\"abc\"}", "{\"x\": {\"type\": \"integer\"}}", "f", "{\"x\":\"abc\"}"),
         ("T8", "{\"x\": \"1.5\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 1.5}"),
-        ("T9", "{\"x\": \"2.0\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 2}"),
-        ("T10", "{\"x\": \"1e3\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 1000}"),
-        ("T11", "{\"x\": \"1e20\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 100000000000000000000}"),
+        // T9 to T11 differ from the parser specification since v1.10: a number keeps the type that the model wrote.
+        ("T9", "{\"x\": \"2.0\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 2.0}"),
+        ("T10", "{\"x\": \"1e3\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 1000.0}"),
+        ("T11", "{\"x\": \"1e20\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 1e+20}"),
+        ("T9a", "{\"x\": \"-1e-3\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": -0.001}"),
+        ("T9b", "{\"x\": \"-0.0\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": -0.0}"),
+        ("T9c", "{\"x\": 1.0}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 1.0}"),
+        ("T9d", "{\"x\": \"9007199254740993\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 9007199254740993}"),
+        ("T9e", "{\"x\": \"-12345678901234567890\"}", "{\"x\": {\"type\": [\"number\", \"null\"]}}", "f", "{\"x\": -12345678901234567890}"),
+        ("T9f", "{\"x\": \"1e400\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": \"1e400\"}"),
         ("T12", "{\"x\": \"inf\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": \"inf\"}"),
         ("T13", "{\"x\": \"NaN\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": \"NaN\"}"),
         ("T14", "{\"x\": \"0.1\"}", "{\"x\": {\"type\": \"number\"}}", "f", "{\"x\": 0.1}"),

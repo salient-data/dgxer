@@ -810,6 +810,124 @@ fn nonfinite_full_logits_contained() {
     check_nonfinite(&g, "all -Inf, full logits, sampled", &base, |b| b.full.as_mut().unwrap()[3 * v..4 * v].fill(f32::NEG_INFINITY), 3, 0, Some(1));
 }
 
+// ---- early launch --------------------------------------------------------------
+
+/// The 32-bit words of a slice.
+fn words<T: Copy>(v: &[T]) -> Vec<u32> {
+    let n = std::mem::size_of_val(v);
+    assert!(n.is_multiple_of(4));
+    let mut w = vec![0u32; n / 4];
+    // SAFETY: plain-old-data types without padding; every bit pattern is a u32.
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), w.as_mut_ptr().cast::<u8>(), n) };
+    w
+}
+
+/// Each input of the sampling kernels, written late by the kernel before them: that kernel lets the next one start,
+/// spins for about a millisecond, and only then replaces the old values (zeros, read once by the same kernels before,
+/// so that a cache may hold them). The results must equal those of launches that wait for everything. The control reads
+/// the same late data without a wait and must see old values, or the test shows nothing.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn inputs_written_late_by_the_kernel_before_are_read_in_full() {
+    const CYCLES: u32 = 2_000_000;
+    const REPEATS: usize = 32;
+    const INPUTS: [&str; 5] = ["seqs", "row_seq", "cand_logit", "cand_id", "rows"];
+    const ROWS: usize = 4;
+    let ctx = Context::new(0).unwrap();
+    let module = Module::load(&ctx, FATBIN).unwrap();
+    let f = |n| module.function(n).unwrap();
+    let (prep, accept, late, early) = (f(names::SAMPLE_PREP), f(names::SAMPLE_ACCEPT), f(names::LATE_COPY_U32), f(names::EARLY_COPY_U32));
+    let stream = Stream::new(&ctx).unwrap();
+    let b = nonfinite_candidate_batch();
+    let (r, s) = (b.row_seq.len() as u32, b.seqs.len() as u32);
+    let (q_tok, q_ids, q_p, tag) = (up(&ctx, &b.draft_tok), up(&ctx, &b.q_ids), up(&ctx, &b.q_p), up(&ctx, &[9u32]));
+    let q = SampleDraft { tokens: ptr(&q_tok), q_mode: b.q_mode, q_k: b.q_k, q_ids: ptr(&q_ids), q_p: ptr(&q_p), ..Default::default() };
+    let row_words = r as usize * size_of::<SampleRow>() / 4;
+    let mut good: Vec<Vec<u32>> = vec![words(&b.seqs), words(&b.row_seq), words(&b.cand_logit), words(&b.cand_id), vec![0; row_words]];
+    let mut live: Vec<DeviceBuffer<u32>> = good.iter().map(|w| DeviceBuffer::alloc(&ctx, w.len()).unwrap()).collect();
+    let p: Vec<u64> = live.iter().map(DeviceBuffer::device_ptr).collect();
+    let (nc, vocab, null, p_tag, depth) = (b.nc, b.vocab, 0u64, ptr(&tag), 1u32);
+
+    // One launch of each kernel over the live buffers; `pdl`: it may start before the one ahead has finished.
+    let run_prep = |pdl: bool| unsafe {
+        stream.launch(&prep, &LaunchConfig::linear(r, 512).with_pdl(pdl), &mut args![p[0], p[1], p[2], p[3], nc, null, vocab, null, p[ROWS]]).unwrap();
+    };
+    let run_accept = |pdl: bool, ne: &DeviceBuffer<u32>, lt: &DeviceBuffer<i32>, ring: &HostBuffer<SampleOut>| unsafe {
+        let (p_ne, p_lt, p_ring) = (ne.device_ptr(), lt.device_ptr(), ring.device_ptr());
+        stream.launch(&accept, &LaunchConfig::linear(s, 512).with_pdl(pdl), &mut args![p[0], p[ROWS], q, null, vocab, null, p_ne, p_lt, p_ring, p_tag, depth]).unwrap();
+    };
+    type Out = (Vec<u32>, Vec<u32>, Vec<i32>, Vec<(u32, u32, i32, u32, Vec<i32>)>);
+    let outputs = || {
+        let (ne, lt) = (DeviceBuffer::<u32>::alloc(&ctx, s as usize).unwrap(), DeviceBuffer::<i32>::alloc(&ctx, s as usize).unwrap());
+        (ne, lt, HostBuffer::<SampleOut>::alloc_zeroed(&ctx, s as usize).unwrap())
+    };
+    let read = |rows: &DeviceBuffer<u32>, o: &(DeviceBuffer<u32>, DeviceBuffer<i32>, HostBuffer<SampleOut>)| -> Out {
+        let ring = o.2.as_slice().iter().map(|x| (x.tag, x.n_tokens, x.status, x.n_accepted, x.tokens[..x.n_tokens as usize].to_vec())).collect();
+        (rows.to_vec().unwrap(), o.0.to_vec().unwrap(), o.1.to_vec().unwrap(), ring)
+    };
+
+    // What the kernels give when each waits for the one before it.
+    for (l, w) in live.iter_mut().zip(&good) {
+        l.copy_from_host(w).unwrap();
+    }
+    let o = outputs();
+    run_prep(false);
+    run_accept(false, &o.0, &o.1, &o.2);
+    stream.synchronize().unwrap();
+    let want = read(&live[ROWS], &o);
+    assert!(want.1.iter().all(|&n| n > 0), "every sequence emits something");
+    good[ROWS] = want.0.clone();
+    let src: Vec<DeviceBuffer<u32>> = good.iter().map(|w| up(&ctx, w).unwrap()).collect();
+
+    for (i, name) in INPUTS.iter().enumerate() {
+        let mut control_saw_old = 0;
+        let (n, from) = (good[i].len() as u32, src[i].device_ptr());
+        let copy_late = || unsafe {
+            stream.launch(&late, &LaunchConfig::linear(48, 256), &mut args![from, p[i], n, CYCLES]).unwrap();
+        };
+        for k in 0..REPEATS {
+            let o = outputs();
+            // Input i holds old values, the others good ones. sample_prep writes only the fields its mode uses, so its rows
+            // start from zero each time.
+            let reset = |live: &mut [DeviceBuffer<u32>]| {
+                for (j, l) in live.iter_mut().enumerate() {
+                    if j == i || j == ROWS { l.memset_u8(0).unwrap() } else { l.copy_from_host(&good[j]).unwrap() }
+                }
+            };
+            // The kernels read the old values first.
+            reset(&mut live);
+            if i != ROWS {
+                run_prep(false);
+            }
+            run_accept(false, &o.0, &o.1, &o.2);
+            stream.synchronize().unwrap();
+            let old = read(&live[ROWS], &o);
+            assert!((&old.1, &old.2, &old.3) != (&want.1, &want.2, &want.3) || (i != ROWS && old.0 != want.0), "{name}: old values give the same results, so this input tests nothing");
+            // Input i keeps its old values from that read: a rewrite here could drop them from a cache.
+            if i != ROWS {
+                live[ROWS].memset_u8(0).unwrap();
+            }
+            copy_late();
+            if i != ROWS {
+                run_prep(true);
+            }
+            run_accept(true, &o.0, &o.1, &o.2);
+            stream.synchronize().unwrap();
+            assert_eq!(read(&live[ROWS], &o), want, "{name} written late, repeat {k}");
+
+            reset(&mut live);
+            let seen = DeviceBuffer::<u32>::alloc(&ctx, n as usize).unwrap();
+            let to = seen.device_ptr();
+            copy_late();
+            unsafe { stream.launch(&early, &LaunchConfig::linear(48, 256).with_pdl(true), &mut args![p[i], to, n]).unwrap() };
+            stream.synchronize().unwrap();
+            control_saw_old += usize::from(seen.to_vec().unwrap() != good[i]);
+        }
+        eprintln!("{name}: {REPEATS} repeats as without the early launch; the control read old data in {control_saw_old}");
+        assert!(control_saw_old > 0, "{name}: the control always read new data, so the late write came too early to test anything");
+    }
+}
+
 /// Times one round's sample_prep + sample_accept at R = 32 (8 sequences x 3
 /// drafts) over the real 248,320-token vocabulary, on the candidate path and
 /// on the full-logits path. Run under the GPU lock: `flock .gpu-bench.lock

@@ -43,6 +43,9 @@ NESTED = {
 }
 # Crates in Cargo.lock's closure that the target build does not compile.
 EXCLUDED = {
+    "bumpalo": "WebAssembly only (a dependency of wasm-bindgen's macros); not in the aarch64-unknown-linux-gnu resolve graph",
+    "encode_unicode": "Windows only (a dependency of console); not in the aarch64-unknown-linux-gnu resolve graph",
+    "web-time": "WebAssembly only (a dependency of indicatif); not in the aarch64-unknown-linux-gnu resolve graph",
     "wit-bindgen": "WebAssembly only (a dependency of wasi crates); not in the aarch64-unknown-linux-gnu resolve graph",
     "zerocopy-derive": "zerocopy's derive feature is not enabled; not in the aarch64-unknown-linux-gnu resolve graph",
 }

@@ -1,0 +1,6 @@
+dry run: nothing will be changed
+installing dgxer v90.2 (prebuilt container) into <W>/home/.local
+install.sh: requirement: missing tools: curl tar sha256sum. Install them, then run this script again: sudo apt-get install -y curl tar coreutils
+install.sh: to build dgxer on this machine without Docker, add --from-source
+install.sh: 1 requirement(s) not met; nothing was changed
+rc=1

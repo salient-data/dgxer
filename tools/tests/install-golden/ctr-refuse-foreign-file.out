@@ -1,0 +1,5 @@
+dry run: nothing will be changed
+installing dgxer v90.2 (prebuilt container) into <W>/home/.local
+host: Linux aarch64, NVIDIA GB10, driver 580.196.07, Docker 29.1.3, 417 GiB free at /var/lib/docker, 119 GiB memory
+install.sh: these exist and were not installed by this script; move them away, then run again: <W>/home/.local/bin/dgxer
+rc=1

@@ -255,6 +255,11 @@ pub mod names {
     pub const FILL_IOTA_U32: &CStr = c"dgx_fill_iota_u32";
     /// `dgx_affine_u32(const uint32_t* in, uint32_t* out, uint32_t mul, uint32_t add, uint32_t n)`
     pub const AFFINE_U32: &CStr = c"dgx_affine_u32";
+    /// Tests of the early launch: `dgx_late_copy_u32(const uint32_t* in, uint32_t* out, uint32_t n, uint32_t cycles)`
+    /// lets the next kernel start, spins, then writes; `dgx_early_copy_u32(const uint32_t* in, uint32_t* out,
+    /// uint32_t n)` reads without a wait, as the control.
+    pub const LATE_COPY_U32: &CStr = c"dgx_late_copy_u32";
+    pub const EARLY_COPY_U32: &CStr = c"dgx_early_copy_u32";
     /// `dgx_stream_read(const uint4* src, uint64_t n_vec, uint32_t* sink)`; sink holds one u32 per block.
     pub const STREAM_READ: &CStr = c"dgx_stream_read";
     /// Conditional-node toys (kernels/graphcond.cu): `dgx_cond_set(u64 handle, const u32* value)`;

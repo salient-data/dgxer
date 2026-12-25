@@ -246,6 +246,41 @@ async fn tool_choice_required_and_named() {
     }
 }
 
+/// Codex sends tools that this server does not run (`web_search`, and `namespace` groups) beside its functions. They are
+/// left out of the prompt, and the functions work. A choice that names a left-out tool becomes auto.
+#[tokio::test]
+async fn tools_of_other_types_are_left_out() {
+    let bare = READ_CALL.trim_start_matches("I'll read it.\n\n");
+    let Some(f) = fixture(bare) else { return };
+    let group = json!({"type": "namespace", "name": "goals", "description": "Tools in the goals namespace.", "tools": [
+        {"type": "function", "name": "create_goal", "strict": false, "parameters": {"type": "object", "properties": {}}}]});
+    let search = json!({"type": "web_search", "external_web_access": true});
+    let mut mixed = vec![search.clone(), group.clone()];
+    mixed.extend(tools().as_array().unwrap().iter().cloned());
+    let (s, _) = post(&f.app, json!({"model": "m", "tools": tools(), "input": "x"})).await;
+    assert_eq!(s, StatusCode::OK);
+    let alone = f.last_prompt();
+    for choice in [json!("auto"), json!({"type": "web_search"})] {
+        for stream in [false, true] {
+            let body = json!({"model": "m", "tools": mixed, "tool_choice": choice, "input": "x", "stream": stream});
+            let (s, raw) = post_raw(&f.app, "/v1/responses", body.to_string()).await;
+            assert_eq!(s, StatusCode::OK, "{choice}: {raw}");
+            assert_eq!(f.last_prompt(), alone, "{choice}: the prompt is the one of the functions alone");
+            let r = if stream { sse_events(&raw).last().unwrap().1["response"].clone() } else { serde_json::from_str(&raw).unwrap() };
+            assert_eq!(r["output"][0]["name"], "read_file", "{choice}: {r}");
+            assert_eq!(r["tools"].as_array().unwrap().len(), mixed.len(), "echoed as sent");
+        }
+    }
+    // No function is left: a plain answer, also when a call was required.
+    let f = fixture("ok").unwrap();
+    for choice in [json!("auto"), json!("required")] {
+        let (s, r) = post(&f.app, json!({"model": "m", "tools": [search, group], "tool_choice": choice, "input": "x"})).await;
+        assert_eq!(s, StatusCode::OK, "{choice}: {r}");
+        assert_eq!(r["output"][0]["content"][0]["text"], "ok", "{choice}: {r}");
+        assert!(!f.last_prompt().contains("goal"), "{choice}");
+    }
+}
+
 #[tokio::test]
 async fn reasoning_effort_maps_like_the_chat_api() {
     let Some(f) = fixture("ok") else { return };
@@ -439,7 +474,9 @@ async fn stateful_and_unknown_requests_are_rejected() {
         ("include", json!({"model": "m", "input": "hi", "include": ["file_search_call.results"]}).to_string(), "file_search_call.results"),
         ("unknown item", json!({"model": "m", "input": [{"type": "web_search_call", "id": "ws_1"}, {"role": "user", "content": "hi"}]}).to_string(), "web_search_call"),
         ("item_reference", json!({"model": "m", "input": [{"type": "item_reference", "id": "msg_1"}]}).to_string(), "item_reference"),
-        ("hosted tool", json!({"model": "m", "input": "hi", "tools": [{"type": "web_search"}]}).to_string(), "web_search"),
+        ("tool type", json!({"model": "m", "input": "hi", "tools": [{"type": 5}]}).to_string(), "tools.0.type"),
+        ("function under a wrong type", json!({"model": "m", "input": "hi", "tools": [{"type": "funtion", "name": "f", "parameters": {"type": "object"}}]}).to_string(), "tools.0.type"),
+        ("function without a name", json!({"model": "m", "input": "hi", "tools": [{"type": "web_search"}, {"type": "function"}]}).to_string(), "tools.1.name"),
         ("unknown part", json!({"model": "m", "input": [{"role": "user", "content": [{"type": "input_video", "url": "x"}]}]}).to_string(), "input_video"),
         ("bad role", json!({"model": "m", "input": [{"role": "tool", "content": "x"}]}).to_string(), "role"),
         ("prefill", json!({"model": "m", "input": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}).to_string(), "prefill"),

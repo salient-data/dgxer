@@ -6,7 +6,7 @@
 //! The container backend mounts what it needs and writes container paths into the serve config file, as
 //! `tools/serve-engine.sh` does with its command-line flags.
 
-use crate::recipe::{Resolved, revision_group};
+use crate::recipe::{Origin, Resolved, revision_group};
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -126,6 +126,8 @@ pub struct Context<'a> {
     pub env: &'a dyn Fn(&str) -> Option<String>,
     /// The serve binary for the native backend.
     pub serve_bin: Option<PathBuf>,
+    /// What a folder offers for prepared weights ([`look_at`]; tests give their own answers).
+    pub look: &'a dyn Fn(&Path) -> Folder,
 }
 
 /// A command to run: environment assignments, then argv.
@@ -153,11 +155,73 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-/// The prepared-weights directory, expanded.
-pub fn out_dir(r: &Resolved, ctx: &Context) -> Result<PathBuf> {
-    let out = r.str("prepare", "out").ok_or_else(|| anyhow!("recipe {}: prepare.out is not set", r.name))?;
+/// What a folder offers as the place for prepared weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    /// It holds prepared weights.
+    Ready,
+    /// It holds an unfinished preparation that this user can go on with.
+    Started,
+    /// It holds neither, and this user can create or write it.
+    Free,
+    /// It holds no prepared weights, and this user cannot write it.
+    Closed,
+}
+
+/// [`Folder`] of `dir` on this host. It creates nothing: status, doctor and the dry runs ask too.
+pub fn look_at(dir: &Path) -> Folder {
+    if dir.join("weights.env").is_file() {
+        return Folder::Ready;
+    }
+    match (dir.ancestors().find(|p| p.exists()).is_some_and(can_write), dir.join("prepare").is_dir()) {
+        (true, true) => Folder::Started,
+        (true, false) => Folder::Free,
+        (false, _) => Folder::Closed,
+    }
+}
+
+/// Whether this user can create entries in the directory `dir`.
+pub fn can_write(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `c` is a NUL-terminated string that lives until the call returns.
+    dir.is_dir() && unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// The prepared-weights directory of a recipe, and why it is another one than the recipe names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutDir {
+    pub path: PathBuf,
+    pub why: Option<String>,
+}
+
+/// Where a recipe's prepared weights are, or go. A `prepare.out` from `--set` or a user's recipe is used as it is. The
+/// built-in recipes name a folder under `/data`, which many users cannot write. Prepared weights there are used. Else,
+/// when a preparation was begun in the home folder, or this user cannot write under `/data`, it is the folder of the same
+/// name in `${XDG_DATA_HOME:-~/.local/share}`. That is beside install.sh's own `~/.local/share/dgxer`, not in it: an uninstall
+/// removes that directory. The recipe's value stays as it is, so the choice changes no fingerprint.
+pub fn out_choice(r: &Resolved, ctx: &Context) -> Result<OutDir> {
+    let (value, origin) = r.tables.get("prepare").and_then(|t| t.get("out")).ok_or_else(|| anyhow!("recipe {}: prepare.out is not set", r.name))?;
+    let out = value.as_str().ok_or_else(|| anyhow!("recipe {}: prepare.out is not a string", r.name))?;
     // Absolute, from the caller's working directory: the prepare step runs in the source tree, start reads from here.
-    Ok(std::path::absolute(expand_path(out, ctx.env)?)?)
+    let named = std::path::absolute(expand_path(out, ctx.env)?)?;
+    let built_in = matches!(origin, Origin::Recipe { from, .. } if from == "built-in");
+    let data = (ctx.env)("XDG_DATA_HOME")
+        .filter(|d| d.starts_with('/'))
+        .or_else(|| (ctx.env)("HOME").filter(|h| h.starts_with('/')).map(|h| format!("{h}/.local/share")));
+    let (true, Some(data), Some(name)) = (built_in, data, named.file_name()) else { return Ok(OutDir { path: named, why: None }) };
+    let home = Path::new(&data).join(name);
+    let why = match ((ctx.look)(&named), (ctx.look)(&home)) {
+        (Folder::Free | Folder::Started, Folder::Ready | Folder::Started) => format!("a preparation is there, and {} holds no finished one", named.display()),
+        (Folder::Closed, _) => format!("{} holds no prepared weights and this user cannot write there", named.display()),
+        _ => return Ok(OutDir { path: named, why: None }),
+    };
+    Ok(OutDir { path: home, why: Some(why) })
+}
+
+/// The prepared-weights directory ([`out_choice`]).
+pub fn out_dir(r: &Resolved, ctx: &Context) -> Result<PathBuf> {
+    Ok(out_choice(r, ctx)?.path)
 }
 
 /// The image the container backend uses when neither `--image` nor the recipe's `container.image` names one (v15
@@ -170,9 +234,65 @@ pub fn default_image(version: &str) -> String {
     if release { format!("dgxer:{version}") } else { "dgxer:dev".into() }
 }
 
-/// The image a container stage uses: `--image`, else the recipe's `container.image`, else [`default_image`].
-pub fn image_ref(r: &Resolved, flag: Option<&str>, version: &str) -> String {
-    flag.map(str::to_string).or_else(|| r.str("container", "image").filter(|v| !v.is_empty()).map(str::to_string)).unwrap_or_else(|| default_image(version))
+/// The image a container stage uses: `--image`, else the recipe's `container.image`, else `installed` (the image of the
+/// container install this dgxer belongs to), else [`default_image`].
+pub fn image_ref(r: &Resolved, flag: Option<&str>, installed: Option<&str>, version: &str) -> String {
+    let recipe = r.str("container", "image").filter(|v| !v.is_empty());
+    flag.or(recipe).or(installed).map(str::to_string).unwrap_or_else(|| default_image(version))
+}
+
+/// The backend of a command: `--backend`, else the recipe's `container.backend`, else what this dgxer was installed as:
+/// the container for a container install, native for a source install or a source tree.
+pub fn backend_for(flag: Option<Backend>, r: &Resolved, container_install: bool) -> Backend {
+    flag.unwrap_or_else(|| match r.str("container", "backend") {
+        Some("container") => Backend::Container,
+        Some("native") => Backend::Native,
+        _ if container_install => Backend::Container,
+        _ => Backend::Native,
+    })
+}
+
+/// The repository of the published release images.
+pub const IMAGE_REPO: &str = "ghcr.io/salient-data/dgxer";
+
+/// The terms that stand beside every pull of a published image; install.sh shows the same text.
+pub const PULL_NOTICE: &str = "\
+Salient Data licenses its DGXER contributions under Apache-2.0. By using the NVIDIA components, you agree to the
+NVIDIA container license (https://developer.download.nvidia.com/licenses/NVIDIA_Deep_Learning_Container_License.pdf) and
+applicable CUDA terms (https://docs.nvidia.com/cuda/archive/13.0.3/eula/index.html). Run NVIDIA proprietary software only
+on systems with NVIDIA GPUs. Other components retain their own licenses. See /opt/dgxer/THIRD_PARTY_NOTICES.md and
+/opt/dgxer/SOURCES for details.";
+
+/// True for a published release image, named by tag or by digest.
+pub fn is_published(image: &str) -> bool {
+    image.strip_prefix(IMAGE_REPO).is_some_and(|rest| rest.starts_with(':') || rest.starts_with('@'))
+}
+
+/// How to get an image that is not on this host.
+pub fn how_to_get(image: &str) -> String {
+    if image.starts_with("dgxer:") {
+        "build it (dgxer build --backend container) or pass --pull".into()
+    } else {
+        format!("get it with docker pull {image}, or pass --pull")
+    }
+}
+
+/// `docker run` of an image's own program without the GPU, network or a writable root, as the caller, removed after.
+/// `mounts` are `HOST:CONTAINER` files, read-only.
+pub fn image_tool(image: &str, bin: &str, mounts: &[String], args: &[&str]) -> Result<Cmd> {
+    let (uid, gid) = caller_ids()?;
+    let mut argv: Vec<String> = [
+        "docker", "run", "--rm", "--runtime", "runc", "-e", "NVIDIA_VISIBLE_DEVICES=void", "--network", "none", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--user", &format!("{uid}:{gid}"),
+    ]
+    .map(String::from)
+    .to_vec();
+    for m in mounts {
+        argv.extend(["-v".into(), format!("{m}:ro")]);
+    }
+    argv.extend(["--entrypoint".into(), bin.to_string(), image.to_string()]);
+    argv.extend(args.iter().map(|a| a.to_string()));
+    Ok(Cmd { env: vec![], argv })
 }
 
 /// Where the release image holds a model's binaries: `/opt/dgxer/<family>/<name>` (dgx-serve-cuda, dgx-weights,
@@ -251,8 +371,8 @@ pub fn build_plan(r: &Resolved, backend: Backend, image: &str) -> Result<Cmd> {
 /// The prepare command, as the README writes it: `--checkpoint` only when it is not the default `fp4local`,
 /// `--dense` only for bf16, `--revision` only when the recipe names another revision than the newest accepted one
 /// (without it, the script takes the revision the weights directory was prepared from, else the newest one in the Hub
-/// cache).
-pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str) -> Result<Cmd> {
+/// cache), `--redo` when a step is to run again.
+pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str, redo: Option<&str>) -> Result<Cmd> {
     r.family()?;
     let mut argv = vec!["tools/prepare-weights.sh".to_string()];
     let checkpoint = r.str("prepare", "checkpoint").unwrap_or("fp4local");
@@ -267,6 +387,9 @@ pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str) -> Result<Cmd> {
         argv.extend(["--revision".into(), rev.into()]);
     }
     argv.extend(["--image".into(), image.to_string(), "--out".into(), out_dir(r, ctx)?.display().to_string()]);
+    if let Some(s) = redo {
+        argv.extend(["--redo".into(), s.to_string()]);
+    }
     Ok(Cmd { env: vec![], argv })
 }
 
@@ -452,6 +575,102 @@ mod tests {
         }
     }
 
+    /// A host on which this user can write every folder and none holds weights.
+    fn free(_: &Path) -> Folder {
+        Folder::Free
+    }
+
+    /// The folder each state of the two folders leads to, for a built-in recipe; and a named folder is never replaced.
+    #[test]
+    fn the_weights_folder_is_datas_or_the_homes() {
+        use Folder::{Closed, Free, Ready, Started};
+        const DATA: &str = "/data/dgxer-weights-qwen4";
+        const HOME: &str = "/usr/u/.local/share/dgxer-weights-qwen4";
+        let st = Store::load(None).unwrap();
+        let choose = |r: &Resolved, data: Folder, home: Folder| {
+            let look = move |p: &Path| if p.starts_with("/data") { data } else { home };
+            out_choice(r, &Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None, look: &look }).unwrap()
+        };
+        let r = st.resolve("qwen4").unwrap();
+        for (data, home, want) in [
+            // Weights that an earlier release prepared in /data are found, whatever the home folder holds.
+            (Ready, Free, DATA),
+            (Ready, Started, DATA),
+            (Ready, Ready, DATA),
+            (Ready, Closed, DATA),
+            (Started, Free, DATA),
+            (Started, Closed, DATA),
+            (Free, Free, DATA),
+            (Free, Closed, DATA),
+            // A preparation in the home folder is found again after /data became writable.
+            (Free, Started, HOME),
+            (Free, Ready, HOME),
+            (Started, Started, HOME),
+            (Started, Ready, HOME),
+            (Closed, Free, HOME),
+            (Closed, Started, HOME),
+            (Closed, Ready, HOME),
+            (Closed, Closed, HOME),
+        ] {
+            let o = choose(&r, data, home);
+            assert_eq!(o.path, PathBuf::from(want), "{data:?} {home:?}");
+            assert_eq!(o.why.is_some(), want == HOME, "{o:?}");
+        }
+        // Recipes that share weights share the folder, and each other recipe has its own.
+        assert_eq!(choose(&st.resolve("qwen4-1m").unwrap(), Closed, Free).path, PathBuf::from(HOME));
+        let mut homes: Vec<PathBuf> = ["qwen4", "qwen4-fp4local", "qwen4-bf16", "qwen38", "qwen38-nvfp4"].map(|n| choose(&st.resolve(n).unwrap(), Closed, Free).path).to_vec();
+        homes.sort();
+        homes.dedup();
+        assert_eq!(homes.len(), 5, "{homes:?}");
+        // install.sh --uninstall removes PREFIX/share/dgxer, by default ~/.local/share/dgxer: no weights in it.
+        assert!(homes.iter().all(|h| !h.starts_with("/usr/u/.local/share/dgxer")), "{homes:?}");
+        // The choice is not written into the recipe: the same prepare fingerprint for both folders.
+        assert_eq!(r.str("prepare", "out"), Some(DATA));
+
+        // --set, also with the recipe's own value, and a user's recipe.
+        let mut set = r.clone();
+        set.set(&format!("prepare.out={DATA}")).unwrap();
+        assert_eq!(choose(&set, Closed, Ready), OutDir { path: DATA.into(), why: None });
+        let file = |out: &str| crate::recipe::RecipeFile::parse(&format!("[recipe]\nname = \"mine\"\nextends = \"qwen4\"\n{out}"), "/cfg/dgxer/recipes/mine.toml", None).unwrap();
+        let own = st.resolve_file(&file("[prepare]\nout = \"/mnt/w\"\n")).unwrap();
+        assert_eq!(choose(&own, Closed, Ready), OutDir { path: "/mnt/w".into(), why: None });
+        // A user's recipe that names no folder has the built-in one's.
+        let inherits = st.resolve_file(&file("[serve]\nport = 8101\n")).unwrap();
+        assert_eq!(choose(&inherits, Closed, Free).path, PathBuf::from(HOME));
+        assert_eq!(choose(&inherits, Ready, Ready).path, PathBuf::from(DATA));
+    }
+
+    #[test]
+    fn look_at_reads_the_folder_and_creates_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("dgxer-look-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        // A folder that does not exist, two levels down.
+        let w = d.join("data/w");
+        assert_eq!(look_at(&w), Folder::Free);
+        assert!(!d.join("data").exists());
+        std::fs::create_dir_all(w.join("prepare")).unwrap();
+        assert_eq!(look_at(&w), Folder::Started);
+        // Root can write everywhere, so the closed cases need another user.
+        if caller_ids().unwrap().0 != 0 {
+            mode(&w, 0o555);
+            assert_eq!(look_at(&w), Folder::Closed, "somebody else's unfinished preparation");
+            mode(&d.join("data"), 0o555);
+            assert_eq!(look_at(&d.join("data/other")), Folder::Closed);
+            mode(&w, 0o755);
+        }
+        std::fs::write(w.join("weights.env"), "").unwrap();
+        mode(&w, 0o555);
+        assert_eq!(look_at(&w), Folder::Ready, "finished weights count without write access");
+        mode(&w, 0o755);
+        mode(&d.join("data"), 0o755);
+        std::fs::write(d.join("file"), "").unwrap();
+        assert_eq!(look_at(&d.join("file/w")), Folder::Closed);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn expands_home_and_xdg() {
         assert_eq!(expand_path("~/.config/dgxer/api-key", &env).unwrap(), "/usr/u/.config/dgxer/api-key");
@@ -486,7 +705,7 @@ mod tests {
     fn container_plan_maps_paths() {
         let s = Store::load(None).unwrap();
         let r = s.resolve("qwen4").unwrap();
-        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None };
+        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None, look: &free };
         let we = parse_weights_env(
             "MODEL_HOST=/hub/models--nvidia--Qwen4-35B-NVFP4\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\n\
              PACKED=/w/pack/q.dgxw\nDGX_PLE_ROWS=\nTOKENIZER=/w/tok/tokenizer.json\nCHAT_TEMPLATE=/hub/t.jinja\nDENSE_PRECISION=\n",
@@ -552,7 +771,7 @@ mod tests {
     fn native_plan_uses_host_paths() {
         let s = Store::load(None).unwrap();
         let r = s.resolve("qwen38").unwrap();
-        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: Some(PathBuf::from("/bin/serve")) };
+        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: Some(PathBuf::from("/bin/serve")), look: &free };
         let we = parse_weights_env(
             "MODEL_HOST=/w/decoded\nMODEL_REV=b9ce18a6887e18c089fdea8509a33e63429a3300\nPACKED=/w/pack/q.dgxw\n\
              DGX_PLE_ROWS=/packed/rows.bin\nTOKENIZER=\nCHAT_TEMPLATE=\nDENSE_PRECISION=\n",
@@ -570,10 +789,12 @@ mod tests {
     #[test]
     fn prepare_plan_matches_readme_form() {
         let s = Store::load(None).unwrap();
-        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None };
-        let q38 = prepare_plan(&s.resolve("qwen38").unwrap(), &ctx, "dgxer:dev").unwrap();
+        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None, look: &free };
+        let q38 = prepare_plan(&s.resolve("qwen38").unwrap(), &ctx, "dgxer:dev", None).unwrap();
         assert_eq!(q38.shell(), "tools/prepare-weights.sh --image dgxer:dev --out /data/dgxer-weights");
-        let bf = prepare_plan(&s.resolve("qwen4-bf16").unwrap(), &ctx, "dgxer:dev").unwrap();
+        let redo = prepare_plan(&s.resolve("qwen38").unwrap(), &ctx, "dgxer:dev", Some("pack")).unwrap();
+        assert_eq!(redo.shell(), "tools/prepare-weights.sh --image dgxer:dev --out /data/dgxer-weights --redo pack");
+        let bf = prepare_plan(&s.resolve("qwen4-bf16").unwrap(), &ctx, "dgxer:dev", None).unwrap();
         assert_eq!(
             bf.shell(),
             "tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:dev --out /data/dgxer-weights-qwen4-bf16"
@@ -582,7 +803,7 @@ mod tests {
         let mut old = s.resolve("qwen4").unwrap();
         old.set("model.revision=8e5a3e908c39c939720386f56dccabdcc4da79d1").unwrap();
         assert_eq!(
-            prepare_plan(&old, &ctx, "dgxer:dev").unwrap().shell(),
+            prepare_plan(&old, &ctx, "dgxer:dev", None).unwrap().shell(),
             "tools/prepare-weights.sh --checkpoint qwen4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1 --image dgxer:dev \
              --out /data/dgxer-weights-qwen4"
         );
@@ -621,11 +842,41 @@ mod tests {
         }
         let s = Store::load(None).unwrap();
         let r = s.resolve("qwen4").unwrap();
-        assert_eq!(image_ref(&r, None, "v1.5"), "dgxer:v1.5");
-        assert_eq!(image_ref(&r, Some("ghcr.io/x/dgxer:v1.5"), "v1.5"), "ghcr.io/x/dgxer:v1.5");
+        assert_eq!(image_ref(&r, None, None, "v1.5"), "dgxer:v1.5");
+        assert_eq!(image_ref(&r, Some("ghcr.io/x/dgxer:v1.5"), None, "v1.5"), "ghcr.io/x/dgxer:v1.5");
+        // The order: --image, the recipe, the install's own image, the default.
+        assert_eq!(image_ref(&r, None, Some("i@sha256:1"), "v1.5"), "i@sha256:1");
         let mut r = s.resolve("qwen4").unwrap();
         r.set("container.image=dgxer:mine").unwrap();
-        assert_eq!(image_ref(&r, None, "v1.5"), "dgxer:mine");
+        assert_eq!(image_ref(&r, None, None, "v1.5"), "dgxer:mine");
+        assert_eq!(image_ref(&r, None, Some("i@sha256:1"), "v1.5"), "dgxer:mine");
+        assert_eq!(image_ref(&r, Some("dgxer:flag"), Some("i@sha256:1"), "v1.5"), "dgxer:flag");
+    }
+
+    #[test]
+    fn the_backend_comes_from_the_flag_the_recipe_or_the_install() {
+        let s = Store::load(None).unwrap();
+        let mut r = s.resolve("qwen4").unwrap();
+        assert_eq!(backend_for(None, &r, false), Backend::Native);
+        assert_eq!(backend_for(None, &r, true), Backend::Container);
+        assert_eq!(backend_for(Some(Backend::Native), &r, true), Backend::Native);
+        r.set("container.backend=native").unwrap();
+        assert_eq!(backend_for(None, &r, true), Backend::Native);
+        r.set("container.backend=container").unwrap();
+        assert_eq!(backend_for(None, &r, false), Backend::Container);
+        assert_eq!(backend_for(Some(Backend::Native), &r, false), Backend::Native);
+        assert!(r.set("container.backend=podman").is_err());
+    }
+
+    #[test]
+    fn the_pull_notice_is_the_installers_and_stands_beside_published_images() {
+        let sh = include_str!("../../../install.sh");
+        assert!(sh.contains(PULL_NOTICE), "install.sh shows another notice");
+        assert!(sh.contains(&format!("image_repo_default() {{ echo {IMAGE_REPO}; }}")));
+        assert!(is_published("ghcr.io/salient-data/dgxer:v1.10") && is_published("ghcr.io/salient-data/dgxer@sha256:1"));
+        assert!(!is_published("dgxer:dev") && !is_published("ghcr.io/salient-data/dgxer-other:v1"));
+        assert!(how_to_get("dgxer:dev").starts_with("build it"));
+        assert!(how_to_get("ghcr.io/x/y@sha256:1").starts_with("get it with docker pull ghcr.io/x/y@sha256:1"));
     }
 
     /// The start-time check compares the image's build_fp label, which tools/build-image.sh takes from `dgxer recipe

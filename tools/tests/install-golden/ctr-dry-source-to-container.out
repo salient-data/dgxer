@@ -1,0 +1,33 @@
+dry run: nothing will be changed
+installing dgxer v90.2 (prebuilt container) into <W>/home/.local
+host: Linux aarch64, NVIDIA GB10, driver 580.196.07, Docker 29.1.3, 417 GiB free at /var/lib/docker, 119 GiB memory
+This will: pull the image (under 1 GB), copy the dgxer command to <W>/home/.local/share/dgxer/versions/v90.2-container and link it in <W>/home/.local/bin.
+It uses no sudo. Models come later, and only after dgxer setup has shown you what it will do.
+
+Salient Data licenses its DGXER contributions under Apache-2.0. By using the NVIDIA components, you agree to the
+NVIDIA container license (https://developer.download.nvidia.com/licenses/NVIDIA_Deep_Learning_Container_License.pdf) and
+applicable CUDA terms (https://docs.nvidia.com/cuda/archive/13.0.3/eula/index.html). Run NVIDIA proprietary software only
+on systems with NVIDIA GPUs. Other components retain their own licenses. See /opt/dgxer/THIRD_PARTY_NOTICES.md and
+/opt/dgxer/SOURCES for details.
+The source code of what is in the image: ghcr.io/salient-data/dgxer:v90.2-sources
+
+would run: docker pull ghcr.io/salient-data/dgxer@sha256:2222222222222222222222222222222222222222222222222222222222222222
+would run: docker tag ghcr.io/salient-data/dgxer@sha256:2222222222222222222222222222222222222222222222222222222222222222 ghcr.io/salient-data/dgxer:v90.2
+would check: a container started with --gpus all sees the GB10 GPU (nvidia-smi)
+would run: rm -rf <W>/home/.local/share/dgxer/versions/.stage-v90.2-container
+would run: mkdir -p <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/src <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/qwen4/bin
+would copy: /opt/dgxer/host of the image to <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/src
+would check: the dgxer command's sha256 is the one the image's label states
+would write: <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/KIND, <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/IMAGE and <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/qwen4/COMPLETE
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v90.2-container
+would run: mv <W>/home/.local/share/dgxer/versions/.stage-v90.2-container <W>/home/.local/share/dgxer/versions/v90.2-container
+would run: ln -sfn versions/v1.1 <W>/home/.local/share/dgxer/.previous.tmp
+would run: mv -Tf <W>/home/.local/share/dgxer/.previous.tmp <W>/home/.local/share/dgxer/previous
+would run: ln -sfn versions/v90.2-container <W>/home/.local/share/dgxer/.current.tmp
+would run: mv -Tf <W>/home/.local/share/dgxer/.current.tmp <W>/home/.local/share/dgxer/current
+would run: mkdir -p <W>/home/.local/bin
+would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgxer <W>/home/.local/bin/dgxer
+
+Dry run finished; nothing was changed. Without --dry-run this installs dgxer v90.2 (container) in <W>/home/.local/share/dgxer/versions/v90.2-container, linked from <W>/home/.local/bin.
+From v1.10 on it then starts dgxer setup, when there is a terminal to ask on.
+rc=0

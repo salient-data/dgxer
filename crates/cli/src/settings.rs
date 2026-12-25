@@ -2,6 +2,7 @@
 //! to that binary: the table itself, and `--config FILE --print-config` to check a resolved `[serve]` table with
 //! the binary's own rules.
 
+use crate::plan;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::io::Read;
@@ -118,7 +119,17 @@ impl Schema {
 
     /// Runs `bin --settings-json` and parses its output.
     pub fn from_binary(bin: &Path) -> Result<Schema> {
-        let out = answer_within(Command::new(bin).env("CUDA_VISIBLE_DEVICES", "").arg("--settings-json"), bin, "--settings-json", ANSWER_LIMIT)?;
+        Schema::from_command(Command::new(bin).env("CUDA_VISIBLE_DEVICES", "").arg("--settings-json"), bin)
+    }
+
+    /// Runs `--settings-json` of `family`'s server in `image`, without the GPU, and parses its output.
+    pub fn from_image(image: &str, family: &str) -> Result<Schema> {
+        let c = plan::image_tool(image, &plan::image_bin(family, "dgx-serve-cuda"), &[], &["--settings-json"])?;
+        Schema::from_command(Command::new(&c.argv[0]).args(&c.argv[1..]), Path::new(image))
+    }
+
+    fn from_command(cmd: &mut Command, bin: &Path) -> Result<Schema> {
+        let out = answer_within(cmd, bin, "--settings-json", ANSWER_LIMIT)?;
         if !out.status.success() {
             bail!(
                 "{} --settings-json failed ({}): {}",
@@ -327,7 +338,19 @@ pub fn print_config(bin: &Path, args: &[String], env: &[(String, String)]) -> Re
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = answer_within(&mut cmd, bin, "--print-config", ANSWER_LIMIT)?;
+    printed_by(&mut cmd, bin)
+}
+
+/// [`print_config`] by `family`'s server in `image`, without the GPU: it reads the config file `file` and no variable of
+/// this environment.
+pub fn print_config_in_image(image: &str, family: &str, file: &Path) -> Result<Vec<Printed>> {
+    let mount = format!("{}:{}", file.display(), plan::C_SERVE_TOML);
+    let c = plan::image_tool(image, &plan::image_bin(family, "dgx-serve-cuda"), &[mount], &["--config", plan::C_SERVE_TOML, "--print-config"])?;
+    printed_by(Command::new(&c.argv[0]).args(&c.argv[1..]), Path::new(image))
+}
+
+fn printed_by(cmd: &mut Command, bin: &Path) -> Result<Vec<Printed>> {
+    let out = answer_within(cmd, bin, "--print-config", ANSWER_LIMIT)?;
     if !out.status.success() {
         bail!("{} rejects the settings: {}", bin.display(), String::from_utf8_lossy(&out.stderr).trim());
     }

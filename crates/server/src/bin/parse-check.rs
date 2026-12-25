@@ -28,7 +28,7 @@ fn main() -> anyhow::Result<()> {
         let r: Value = serde_json::from_str(&l?)?;
         let ids: Vec<u32> = serde_json::from_value(r["token_ids"].clone())?;
         let tools: Vec<Value> = r["tools"].as_array().cloned().unwrap_or_default();
-        let opt = ParseOptions { thinking: r["thinking"].as_bool().unwrap_or(false), tools: tools.clone(), suppress_tool_calls: false };
+        let opt = ParseOptions { thinking: r["thinking"].as_bool().unwrap_or(false), tools: tools.clone(), suppress_tool_calls: false, ..Default::default() };
         let p = parse(&g, &tok, &ids, &opt);
         let calls: Vec<Value> = if tools.is_empty() {
             vec![]

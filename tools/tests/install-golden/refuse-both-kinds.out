@@ -1,0 +1,2 @@
+install.sh: --container and --from-source exclude each other
+rc=1

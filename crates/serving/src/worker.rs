@@ -550,6 +550,12 @@ fn called_away(inbox: &std_mpsc::Receiver<Msg>, early: &mut Vec<Msg>, busy: bool
     client_gone || !early.is_empty()
 }
 
+/// Whether the request that has waited longest is past the queue timeout. Requests wait in submission order and share one
+/// timeout, so the front of the queue expires first. Without a timeout this reads no clock and is false.
+fn front_expired(waiting: &VecDeque<Req>) -> bool {
+    waiting.front().is_some_and(|r| r.ticket.as_ref().is_some_and(WaitTicket::expired))
+}
+
 /// Whether an open prompt's client has gone, or has cancelled it and still holds the handle (`cancels`:
 /// [`Counts::cancels`]), and the prompt is not yet marked cancelled. A prompt cancelled inside a packed pass stays open
 /// until the pass ends; it counts once, or the pass would never go on.
@@ -873,6 +879,7 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
     };
     // Warm-up done: /health answers 200 from here on (while this thread runs).
     counts.ready.store(true, Ordering::Release);
+    let mut pool = dgx_sched::PoolUse::default();
     let loop_trace = dgx_ple::trace::ple_trace();
     if loop_trace || admit_trace() {
         dgx_ple::trace::init();
@@ -897,9 +904,10 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
                 }
             }
         }
-        // The front request waits for pages and nothing decodes: what frees them is an insert check's answer, polled
-        // below. A short sleep on the channel; a new message ends it.
-        if w.only_waits_for_pages()
+        // The front request is held and nothing decodes: what it waits for (pages, or the answer of its last turn's
+        // insert check) comes with an insert check's answer, polled below. A short sleep on the channel; a new message
+        // ends it.
+        if w.only_waits()
             && let Some(m) = park(&w.inbox, PARK)
         {
             msgs.push(m);
@@ -949,6 +957,12 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         let running = w.lanes.iter().flatten().filter(|r| !matches!(r.kind, Kind::Round { stopping: Some(_) })).count() + w.pf.iter().filter(|p| !p.cancelled).count();
         counts.running.store(running, Ordering::Relaxed);
         counts.waiting.store(w.waiting.len(), Ordering::Relaxed);
+        let now = w.sched.pool_use();
+        if now != pool {
+            pool = now;
+            let (total, free, evictable, promised) = (now.total, now.free, now.evictable, now.promised);
+            *counts.kv_pool.lock().unwrap() = Some(dgx_server::engine::KvPool { total, free, evictable, promised, unreserved: now.unreserved() });
+        }
         if let Some(mr) = &w.mr
             && mr.driver.next_round != w.counted_round
         {
@@ -1099,7 +1113,7 @@ impl Worker {
     /// [`EngineEvent::Unavailable`]. Requests wait in submission order, so the
     /// oldest is first; without a timeout this reads no clock.
     fn expire_waiting(&mut self) {
-        while self.waiting.front().is_some_and(|r| r.ticket.as_ref().is_some_and(WaitTicket::expired)) {
+        while front_expired(&self.waiting) {
             let mut r = self.waiting.pop_front().unwrap();
             dbg_line!("req {} timed out waiting", r.id);
             // Out of the count before the client hears of it.
@@ -1256,9 +1270,9 @@ impl Worker {
         }
     }
 
-    /// Whether the front request is held for pages while no lane decodes, no pass is open and no round is in flight, so
-    /// that nothing needs prompt polls.
-    fn only_waits_for_pages(&self) -> bool {
+    /// Whether the front request is held (for pages, or for an insert check's answer) while no lane decodes, no pass is
+    /// open and no round is in flight, so that nothing needs prompt polls.
+    fn only_waits(&self) -> bool {
         !self.waiting.is_empty()
             && self.pf.is_empty()
             && self.lanes.iter().all(Option::is_none)
@@ -1289,8 +1303,8 @@ impl Worker {
             self.note_skip("first round wait", 0);
             return Ok(());
         }
-        // A front request refused for pages is tried again when the scheduler or the queue has changed, not at every
-        // pass of the loop.
+        // A front request refused for pages, or held for its last turn's insert check, is tried again when the scheduler,
+        // the queue or the open checks have changed, not at every pass of the loop.
         let now = std::time::Instant::now();
         let Some(wake) = self.gate.wake(self.admit_mark(), now) else { return Ok(()) };
         self.gate.open();
@@ -1326,6 +1340,9 @@ impl Worker {
             if waits_for_pending(&req.prompt, &self.pending) {
                 dbg_line!("admit req {}: waits for a pending insert check", req.id);
                 self.note_skip("pending insert", rows);
+                // The answer changes the mark, and so opens the gate.
+                let mark = self.admit_mark();
+                self.gate.refused(mark, now, None);
                 break;
             }
             let busy = self.pages_in_use();
@@ -1629,10 +1646,14 @@ impl Worker {
         let lane = p.lane;
         loop {
             // Between pieces (between layers without the quantum), once the pass has joined its PLE round: a cancelled
-            // prompt must not run on to its end, which can take minutes and holds every other request back.
+            // prompt must not run on to its end, which can take minutes and holds every other request back. A waiting
+            // request past the queue timeout is answered then too, not only when the prompt ends. For that, a server
+            // with a queue timeout also takes new messages beside decoding lanes: a request still in the channel is not
+            // in the queue. Without a timeout both parts change nothing.
             if self.quantum.as_ref().is_none_or(|q| q.left == 0)
                 && self.eng.prefill_can_interleave()
-                && called_away(&self.inbox, &mut self.early, busy, client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))
+                && (called_away(&self.inbox, &mut self.early, busy && self.cfg.queue.timeout.is_none(), client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))
+                    || front_expired(&self.waiting))
             {
                 return Ok(());
             }
@@ -3047,6 +3068,15 @@ mod release_guard_tests {
         let a = SRC.find("        w.fail_if_reader_failed();\n        w.drop_closed()?;").is_some();
         assert!(a, "the worker loop must run fail_if_reader_failed before drop_closed every pass");
     }
+
+    /// A follow-up that waits for an open insert check closes the admission gate, so the loop does not try it at every
+    /// pass (admit_gate.rs has the gate's side of it).
+    #[test]
+    fn a_wait_for_an_insert_check_closes_the_admission_gate() {
+        let from = SRC.find("            if waits_for_pending(&req.prompt, &self.pending) {").expect("admit's branch");
+        let branch = SRC[from..].split("break;").next().unwrap();
+        assert!(branch.contains("self.gate.refused(mark, now, None);"), "{branch}");
+    }
 }
 
 #[cfg(test)]
@@ -3181,6 +3211,37 @@ mod cancel_in_prefill_tests {
         assert!(!ask(&mut early, &pf));
     }
 
+    /// A waiting request with the queue timeout `t`.
+    fn waits(id: RequestId, t: Option<std::time::Duration>) -> Req {
+        let (tx, _) = mpsc::unbounded_channel();
+        let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None };
+        let ticket = WaitQueue::new(QueueLimits { timeout: t, ..QueueLimits::default() }).enter().unwrap();
+        Req::new(id, req, tx, Arc::new(AtomicUsize::new(0)), ticket)
+    }
+
+    #[test]
+    fn a_waiting_request_past_its_timeout_stops_the_open_prompt() {
+        use std::time::Duration;
+        let mut waiting = VecDeque::new();
+        assert!(!front_expired(&waiting), "nobody waits");
+        waiting.push_back(waits(1, Some(Duration::from_millis(20))));
+        waiting.push_back(waits(2, Some(Duration::from_secs(3600))));
+        assert!(!front_expired(&waiting), "not yet");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(front_expired(&waiting));
+        waiting.pop_front(); // the loop ended it
+        assert!(!front_expired(&waiting), "one return, then the prompt goes on");
+    }
+
+    #[test]
+    fn without_a_queue_timeout_no_waiting_request_stops_the_open_prompt() {
+        assert_eq!(QueueLimits::default().timeout, None, "no timeout by default");
+        let waiting = VecDeque::from([waits(1, None)]);
+        assert!(waiting[0].ticket.as_ref().unwrap().deadline.is_none(), "no deadline, so no clock is read");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!front_expired(&waiting));
+    }
+
     #[test]
     fn a_failure_also_fails_the_messages_an_open_pass_has_read() {
         let (m, mut rx) = submit(1);
@@ -3200,7 +3261,13 @@ mod cancel_in_prefill_tests {
             &SRC[at..at + SRC[at..].find("\n    }\n").unwrap()]
         };
         let prefill = body("prefill");
-        let ask = prefill.find("called_away(&self.inbox, &mut self.early, busy, client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))").expect("prefill never asks whether it is called away");
+        // Beside decoding lanes the channel is read only with a queue timeout set, so a server without one keeps its schedule.
+        let ask = prefill.find("called_away(&self.inbox, &mut self.early, busy && self.cfg.queue.timeout.is_none(), client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))").expect("prefill never asks whether it is called away");
+        let expired = prefill.find("|| front_expired(&self.waiting))").expect("prefill never asks whether a waiting request has timed out");
+        assert!(ask < expired && expired < prefill.find("q.pacer.next(cur)").unwrap(), "asked at the same place, before a piece is planned");
+        let turn = &SRC[SRC.find("pub(crate) fn run(").unwrap()..];
+        let at = |s: &str| turn.find(s).unwrap_or_else(|| panic!("not in the loop: {s}"));
+        assert!(at("w.waiting.push_back(") < at("w.expire_waiting();") && at("w.expire_waiting();") < at("w.prefill()"), "the loop queues the messages, ends the expired requests, then goes on with the prompt");
         assert!(prefill.find("        loop {\n").unwrap() < ask, "asked in the loop, not once before it");
         assert!(ask < prefill.find("q.pacer.next(cur)").unwrap(), "asked before a piece is planned");
         assert!(ask < prefill.find("self.eng.prefill_layer()?").unwrap(), "asked before a layer is enqueued");

@@ -35,8 +35,9 @@
 //!   (prefill is not supported).
 //! * `tools` of type `function` (the flat Responses shape: `name`,
 //!   `description`, `parameters`) become chat function tools; `strict` is
-//!   accepted and not enforced (a forced `tool_choice` is). Any other tool
-//!   type is rejected. `tool_choice` `auto`, `none`, `required` and
+//!   accepted and not enforced (a forced `tool_choice` is). A tool of any
+//!   other type is left out of the prompt, with a warning in the log, as on
+//!   `/v1/messages`. `tool_choice` `auto`, `none`, `required` and
 //!   `{"type": "function", "name": ...}` map to their chat forms.
 //!   `parallel_tool_calls` passes through to the chat body.
 //! * `reasoning.effort` maps through [`crate::api::template_effort`], as the
@@ -397,18 +398,30 @@ fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// The function tools in chat form.
-fn chat_tools(req: &Map<String, Value>) -> Result<Vec<Value>> {
+/// The function tools in chat form, and the tools left out because this server does not run them: the type and the name
+/// of each (`web_search`, `namespace` and the like; Codex sends both beside its functions).
+fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<(String, String)>)> {
     let tools = match req.get("tools") {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None | Some(Value::Null) => return Ok((Vec::new(), Vec::new())),
         Some(Value::Array(t)) => t,
         Some(_) => return Err(bad("tools must be a list", "tools")),
     };
     let mut out = Vec::with_capacity(tools.len());
+    let mut dropped = Vec::new();
     for (i, t) in tools.iter().enumerate() {
-        let ty = t.get("type").and_then(Value::as_str).unwrap_or("function");
+        let ty = match t.get("type") {
+            None | Some(Value::Null) => "function",
+            Some(Value::String(s)) => s.as_str(),
+            Some(v) => return Err(bad(format!("tools.{i}.type: must be a string, got {v}"), "tools")),
+        };
         if ty != "function" {
-            return Err(bad(format!("tools.{i}.type: only function tools are supported, got '{ty}'"), "tools"));
+            // A function under a wrong type is a mistake to report, not a tool to leave out.
+            if t.get("parameters").is_some() || t.get("function").is_some() {
+                return Err(bad(format!("tools.{i}.type: a function tool has the type 'function', got '{ty}'"), "tools"));
+            }
+            let name = t.get("name").and_then(Value::as_str).unwrap_or(ty);
+            dropped.push((ty.to_string(), name.to_string()));
+            continue;
         }
         // The flat Responses shape; the nested chat shape is accepted too.
         let f = match t.get("function") {
@@ -427,14 +440,17 @@ fn chat_tools(req: &Map<String, Value>) -> Result<Vec<Value>> {
         }
         out.push(json!({"type": "function", "function": func}));
     }
-    Ok(out)
+    Ok((out, dropped))
 }
 
-/// `tool_choice` in chat form.
-fn chat_tool_choice(tc: &Value) -> Result<Option<Value>> {
+/// `tool_choice` in chat form. A choice that only left-out tools could satisfy (one of them by its type or name, or
+/// `required` with no function tool left) becomes auto, as on `/v1/messages`.
+fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[(String, String)]) -> Result<Option<Value>> {
     match tc {
         Value::Null => Ok(None),
+        Value::String(s) if s == "required" && tools.is_empty() && !dropped.is_empty() => Ok(Some(json!("auto"))),
         Value::String(s) if matches!(s.as_str(), "auto" | "none" | "required") => Ok(Some(json!(s))),
+        Value::Object(o) if o.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "function" && dropped.iter().any(|(t, _)| t == ty)) => Ok(Some(json!("auto"))),
         Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => {
             let name = o
                 .get("name")
@@ -452,14 +468,18 @@ fn chat_tool_choice(tc: &Value) -> Result<Option<Value>> {
 fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value> {
     let mut body = Map::new();
     body.insert("messages".into(), Value::Array(chat_messages(req, images)?));
-    let tools = chat_tools(req)?;
+    let (tools, dropped) = chat_tools(req)?;
+    if !dropped.is_empty() {
+        let names: Vec<&str> = dropped.iter().map(|(_, n)| n.as_str()).collect();
+        eprintln!("dgx-server: warning: left out of the prompt, a tool this server does not run: {}", names.join(", "));
+    }
+    if let Some(tc) = req.get("tool_choice")
+        && let Some(c) = chat_tool_choice(tc, &tools, &dropped)? {
+            body.insert("tool_choice".into(), c);
+        }
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
     }
-    if let Some(tc) = req.get("tool_choice")
-        && let Some(c) = chat_tool_choice(tc)? {
-            body.insert("tool_choice".into(), c);
-        }
     if let Some(p) = req.get("parallel_tool_calls").filter(|v| !v.is_null()) {
         body.insert("parallel_tool_calls".into(), p.clone());
     }
@@ -699,8 +719,10 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             let s = if calls.is_empty() { last_status } else { "completed" };
             output.push(message_item(&item_id("msg"), text.as_deref().unwrap_or(""), s));
         }
-        for c in &calls {
-            output.push(call_item(&item_id("fc"), &item_id("call"), c, "completed"));
+        let cut = out.cut_a_call(&sp);
+        for (i, c) in calls.iter().enumerate() {
+            let s = if cut && i + 1 == calls.len() { "incomplete" } else { "completed" };
+            output.push(call_item(&item_id("fc"), &item_id("call"), c, s));
         }
         let u = usage(prompt_len, out.cached_tokens, out.completion_tokens, reasoning_tokens(&st, thinking, &out));
         return Ok(Json(response_obj(&base, status, output, u, incomplete, Value::Null)).into_response());
@@ -726,6 +748,7 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         encrypted,
         calls_sent: 0,
         message_sent: false,
+        last_call_cut: false,
     };
     let started = response_obj(&base, "in_progress", Vec::new(), Value::Null, Value::Null, Value::Null);
     w.send("response.created", json!({"response": started}));
@@ -759,6 +782,7 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             return;
         }
         let d = sp.finish(&st2.qwen3, "");
+        w.last_call_cut = out.cut_a_call(&sp);
         if !w.delta(d) {
             return;
         }
@@ -803,6 +827,8 @@ struct ItemWriter {
     encrypted: bool,
     calls_sent: usize,
     message_sent: bool,
+    /// The output ended inside its last call, whose item is then `incomplete`. (All calls come in the last delta.)
+    last_call_cut: bool,
 }
 
 impl ItemWriter {
@@ -885,12 +911,12 @@ impl ItemWriter {
         self.send(name, data)
     }
 
-    fn call(&mut self, c: &ParsedCall) -> bool {
+    fn call(&mut self, c: &ParsedCall, status: &str) -> bool {
         let index = self.output.len();
         let id = item_id("fc");
         let call_id = item_id("call");
         let added = json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": "", "status": "in_progress"});
-        let item = call_item(&id, &call_id, c, "completed");
+        let item = call_item(&id, &call_id, c, status);
         self.calls_sent += 1;
         let ok = self.send("response.output_item.added", json!({"output_index": index, "item": added}))
             && self.send("response.function_call_arguments.delta", json!({"item_id": id, "output_index": index, "delta": c.arguments}))
@@ -915,8 +941,9 @@ impl ItemWriter {
         if !self.close("completed") {
             return false;
         }
-        for c in &d.tool_calls {
-            if !self.call(c) {
+        for (i, c) in d.tool_calls.iter().enumerate() {
+            let cut = self.last_call_cut && i + 1 == d.tool_calls.len();
+            if !self.call(c, if cut { "incomplete" } else { "completed" }) {
                 return false;
             }
         }

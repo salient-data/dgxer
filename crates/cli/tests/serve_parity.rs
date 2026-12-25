@@ -204,7 +204,7 @@ fn run_case(recipe: &str, readme_repo: &str, dense: &str, extra: Option<&str>, s
     // dgxer, from the recipe and the same weights.env.
     let home = fx.home.display().to_string();
     let lookup = move |k: &str| (k == "HOME").then(|| home.clone());
-    let ctx = Context { repo: repo_root(), env: &lookup, serve_bin: None };
+    let ctx = Context { repo: repo_root(), env: &lookup, serve_bin: None, look: &plan::look_at };
     let p = plan::start_plan(&r, &ctx, Backend::Container, Some(&we), &image).unwrap();
     std::fs::write(&p.serve_toml_path, &p.serve_toml).unwrap();
     let (mut c_docker, c_args) = split_docker(&p.cmd.argv, &image);

@@ -20,8 +20,8 @@ pub struct GrammarCompiler {
     factory: Arc<ParserFactory>,
     pub tool_call_start: u32,
     pub tool_call_end: u32,
-    /// `</think>`'s id, if the tokenizer has it as one token: a forced tool
-    /// call can then follow thinking ([`compile_after_thinking`](Self::compile_after_thinking)).
+    /// `</think>`'s id, if the tokenizer has it as one token: a constrained
+    /// answer can then follow thinking ([`compile_after_thinking`](Self::compile_after_thinking)).
     pub think_end: Option<u32>,
 }
 
@@ -64,21 +64,31 @@ impl GrammarCompiler {
         self.compile_inner(spec, false)
     }
 
-    /// A forced tool call (NamedTool, AnyTools, OneOfTools) that may follow
-    /// thinking: the matcher starts in its thinking phase, where every token
-    /// but `no_end` (the request's stop token ids) is allowed, and applies the
-    /// tool grammar from `</think>` (or from a `<tool_call>` that ends thinking
-    /// without it, as the response parser reads one). After `budget` thinking
-    /// tokens only `</think>` is allowed. The grammar then also accepts the
-    /// whitespace the model writes after `</think>`. Without a `</think>` token,
-    /// or for any other spec, this is [`compile`](Self::compile).
-    pub fn compile_after_thinking(&self, spec: &GrammarSpec, budget: u32, no_end: Vec<u32>) -> anyhow::Result<GrammarMatcher> {
-        let tool = matches!(spec, GrammarSpec::NamedTool { .. } | GrammarSpec::AnyTools(_) | GrammarSpec::OneOfTools(_));
-        let Some(end) = self.think_end.filter(|_| tool) else {
+    /// A constrained answer that follows thinking: the matcher starts in its
+    /// thinking phase, where every token but `no_end` (the request's stop token
+    /// ids) is allowed, and applies the grammar from the token after
+    /// `</think>`. After `budget` thinking tokens only `</think>` is allowed.
+    ///
+    /// - A forced tool call (NamedTool, AnyTools, OneOfTools): a `<tool_call>`
+    ///   also ends thinking, as the response parser reads one, and the grammar
+    ///   accepts the blank line that the model writes after `</think>`.
+    /// - Any other spec (JSON, regex, choice, Lark): the text after `</think>`
+    ///   is exactly what the grammar describes, with no blank line before it.
+    ///   `<tool_call>` is not allowed while thinking: the response parser would
+    ///   end the thinking there, and the grammar has no such token.
+    ///
+    /// Without a `</think>` token this is [`compile`](Self::compile).
+    pub fn compile_after_thinking(&self, spec: &GrammarSpec, budget: u32, mut no_end: Vec<u32>) -> anyhow::Result<GrammarMatcher> {
+        let Some(end) = self.think_end else {
             return self.compile(spec);
         };
-        let mut m = self.compile_inner(spec, true)?;
-        m.think = Some(Thinking { end, call: self.tool_call_start, left: budget, no_end });
+        let tool = matches!(spec, GrammarSpec::NamedTool { .. } | GrammarSpec::AnyTools(_) | GrammarSpec::OneOfTools(_));
+        let mut m = self.compile_inner(spec, tool)?;
+        let call = if tool { self.tool_call_start } else { end };
+        if !tool {
+            no_end.push(self.tool_call_start);
+        }
+        m.think = Some(Thinking { end, call, left: budget, no_end });
         Ok(m)
     }
 
@@ -100,8 +110,8 @@ impl GrammarCompiler {
     /// [`compile_inner`](Self::compile_inner) without the limits (tests measure what they guard against).
     fn compile_unchecked(&self, spec: &GrammarSpec, lead_ws: bool) -> anyhow::Result<GrammarMatcher> {
         let g = match spec {
-            GrammarSpec::JsonSchema(s) => TopLevelGrammar::from_json_schema(s.clone()),
-            GrammarSpec::JsonObject => TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"})),
+            GrammarSpec::JsonSchema(s) => TopLevelGrammar::from_json_schema(bounded_blanks(s)),
+            GrammarSpec::JsonObject => TopLevelGrammar::from_json_schema(bounded_blanks(&serde_json::json!({"type": "object"}))),
             GrammarSpec::Regex(r) => TopLevelGrammar::from_regex(r),
             GrammarSpec::Lark(l) => TopLevelGrammar::from_lark(l.clone()),
             GrammarSpec::Choice(c) => {
@@ -168,7 +178,7 @@ impl GrammarCompiler {
                 } else if types.is_empty() || types.iter().any(|t| t == "string") {
                     "STRBODY".to_string()
                 } else {
-                    format!("%json {} {closer}", serde_json::to_string(schema).unwrap_or_else(|_| "{}".into()))
+                    format!("%json {} {closer}", serde_json::to_string(&bounded_blanks(schema)).unwrap_or_else(|_| "{}".into()))
                 };
                 let rule = format!("p{ti}_{pi}");
                 rules.push(format!("{rule}: {} {value}", lark_string(&format!("<parameter={k}>\n"))));
@@ -1064,6 +1074,29 @@ fn schema_types(schema: &Json) -> Vec<String> {
     out
 }
 
+/// The most blank characters in a row between two parts of constrained JSON: enough to indent the deepest schema that
+/// `limits` accepts (64 levels) by two spaces. Without a limit, a model that starts to write line breaks where the grammar
+/// allows them can go on until the token limit, and the reply never closes.
+const MAX_BLANKS: usize = 130;
+
+/// `schema` with the blank space between JSON parts limited to [`MAX_BLANKS`] characters, by llguidance's own option
+/// (`x-guidance`). A schema that sets its blank space itself keeps its rule; a schema that is not an object (`true`) has no
+/// place for the option, and `true` means `{}`.
+fn bounded_blanks(schema: &Json) -> Json {
+    let mut s = match schema {
+        Json::Bool(true) => serde_json::json!({}),
+        s => s.clone(),
+    };
+    if let Some(o) = s.as_object_mut()
+        && let Some(g) = o.entry("x-guidance").or_insert_with(|| serde_json::json!({})).as_object_mut()
+        && !g.contains_key("whitespace_pattern")
+        && g.get("whitespace_flexible") != Some(&Json::Bool(false))
+    {
+        g.insert("whitespace_pattern".into(), Json::String(format!("[ \n\r\t]{{1,{MAX_BLANKS}}}")));
+    }
+    s
+}
+
 fn lark_string(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
@@ -1076,19 +1109,19 @@ fn lead(lark: String, lead_ws: bool) -> String {
     }
     let (start, rest) = lark.split_once('\n').expect("tool_calls_lark starts with its start rule");
     let body = start.strip_prefix("start: ").expect("tool_calls_lark's first rule is start");
-    format!("start: LEADWS? ({body})\nLEADWS: /[ \\n]+/\n{rest}")
+    format!("start: LEADWS? ({body})\nLEADWS: /[ \\n]{{1,16}}/\n{rest}")
 }
 
-/// The thinking phase of a forced tool call ([`GrammarCompiler::compile_after_thinking`]).
+/// The thinking phase before a constrained answer ([`GrammarCompiler::compile_after_thinking`]).
 struct Thinking {
     /// `</think>`: ends thinking; the grammar applies from the next token.
     end: u32,
-    /// `<tool_call>`: also ends thinking, and is the grammar's first token.
+    /// `<tool_call>` before a forced call: also ends thinking, and is the grammar's first token. Else `end` again.
     call: u32,
     /// Thinking tokens left before only `</think>` is allowed.
     left: u32,
     /// Not allowed while thinking (the request's stop token ids): the request
-    /// must reach its call.
+    /// must reach its answer.
     no_end: Vec<u32>,
 }
 
@@ -1101,7 +1134,7 @@ pub struct GrammarMatcher {
     ban: Vec<u32>,
     /// Tokens still to consume before the ban lifts.
     ban_left: u32,
-    /// Some while a forced tool call's thinking phase lasts; the grammar
+    /// Some while the thinking phase before the answer lasts; the grammar
     /// applies once it ends.
     think: Option<Thinking>,
 }
@@ -1113,7 +1146,7 @@ impl GrammarMatcher {
         Self { m: None, ban: Vec::new(), ban_left: 0, think: None }
     }
 
-    /// Whether the matcher is still in a forced tool call's thinking phase.
+    /// Whether the matcher is still in the thinking phase before its answer.
     pub fn thinking(&self) -> bool {
         self.think.is_some()
     }

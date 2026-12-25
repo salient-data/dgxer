@@ -1,4 +1,5 @@
 dry run: nothing will be changed
+<W>/home/.local holds a source install, so this builds from source (--container switches to the prebuilt container)
 installing dgxer v1.1 (qwen4) into <W>/home/.local
 host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at <W>/home/.local/share/dgxer, 119 GiB memory
 rust: cargo found (<W>/path/cargo)
@@ -15,4 +16,5 @@ would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-weights <W>
 would run: ln -sfn <W>/home/.local/share/dgxer/current/qwen4/bin/dgx-weights <W>/home/.local/bin/dgx-weights
 
 Dry run finished; nothing was changed. Without --dry-run this installs dgxer v1.1 in <W>/home/.local/share/dgxer/versions/v1.1, linked from <W>/home/.local/bin.
+From v1.10 on it then starts dgxer setup, when there is a terminal to ask on.
 rc=0

@@ -36,17 +36,18 @@ The container image carries this file, `LICENSE`, `NOTICE` and the license texts
 
 `tools/collect-licenses.py` lists the crates.io crates the executables are built from: the closure of the normal and
 build dependencies of `dgx-server`, `dgx-serving`, `dgx-loader` and `dgx-cli` (the `dgxer` command) in Cargo's resolve
-graph for aarch64-unknown-linux-gnu. That is 151 crates on 2026-12-21, including build-time-only crates such as `syn`,
-`cc` and the derive macros. The same crates' closure through Cargo.lock alone has 153; the collector names the two it
-leaves out, and why, in `RECONCILE.txt`: `wit-bindgen` (WebAssembly only) and `zerocopy-derive` (a feature dgxer does not
-enable). It stops with an error on any crate it cannot account for, any license it does not know, or any license text
-it cannot find. The container image carries the files in `/opt/dgxer/licenses/<crate>-<version>/`, with
-`/opt/dgxer/licenses/INDEX.tsv` listing each crate's declared and elected license.
+graph for aarch64-unknown-linux-gnu. That is 161 crates on 2026-12-24, including build-time-only crates such as `syn`,
+`cc` and the derive macros. The same crates' closure through Cargo.lock alone has 166; the collector names the five it
+leaves out, and why, in `RECONCILE.txt`: `bumpalo`, `web-time` and `wit-bindgen` (WebAssembly only), `encode_unicode`
+(Windows only) and `zerocopy-derive` (a feature dgxer does not enable). It stops with an error on any crate it cannot
+account for, any license it does not know, or any license text it cannot find. The container image carries the files
+in `/opt/dgxer/licenses/<crate>-<version>/`, with `/opt/dgxer/licenses/INDEX.tsv` listing each crate's declared and
+elected license.
 
 | Declared license | Crates |
 |---|---|
-| MIT OR Apache-2.0 (and the same pair written `MIT/Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`) | 98, among them `anyhow`, `clap`, `cudarc`, `io-uring`, `libc`, `memmap2`, `rayon`, `regex`, `serde`, `serde_json`, `thiserror`, `toml` |
-| MIT | 32, among them `axum`, `winnow`, `hyper`, `tokio`, `tower`, and `llguidance`, `toktrie` and `derivre` (Copyright (c) Microsoft Corporation) |
+| MIT OR Apache-2.0 (and the same pair written `MIT/Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`) | 102, among them `anyhow`, `clap`, `cudarc`, `io-uring`, `libc`, `memmap2`, `rayon`, `regex`, `serde`, `serde_json`, `thiserror`, `toml` |
+| MIT | 38, among them `axum`, `cliclack`, `console`, `indicatif`, `winnow`, `hyper`, `tokio`, `tower`, and `llguidance`, `toktrie` and `derivre` (Copyright (c) Microsoft Corporation) |
 | Apache-2.0 | 7: `tokenizers`, `safetensors`, `spm_precompiled` (Hugging Face), `minijinja`, `minijinja-contrib`, `esaxx-rs`, `sync_wrapper` |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 2: `rustix`, `linux-raw-sys` |
 | Zlib OR Apache-2.0 OR MIT | 4: `bytemuck`, `bytemuck_derive`, `macro_rules_attribute`, `macro_rules_attribute-proc_macro` |

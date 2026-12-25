@@ -6,7 +6,7 @@
 //! - `[model]`: `family` (`qwen4` or `qwen38`, the build's model), `repo` and `revision` (the checkpoint);
 //! - `[build]`: `kernels_gencode`;
 //! - `[prepare]`: `checkpoint` (the `prepare-weights.sh --checkpoint` value), `dense` (`fp8` or `bf16`), `out` (the
-//!   prepared-weights directory);
+//!   prepared-weights directory; for a built-in recipe's `/data` folder see `plan::out_choice`);
 //! - `[serve]`: settings of the serve binary, named as in its settings table (`dgx-serve-cuda --print-config`);
 //! - `[requires]`: `gpu_arch`, `mem_available_gib`, `prepare_disk_gib` (free space for a whole preparation).
 //!
@@ -46,6 +46,7 @@ const KEYS: &[(&str, &str, Allowed)] = &[
     ("requires", "gpu_arch", Allowed::Str),
     ("requires", "mem_available_gib", Allowed::Int),
     ("requires", "prepare_disk_gib", Allowed::Int),
+    ("container", "backend", Allowed::OneOf(&["native", "container"])),
     ("container", "image", Allowed::Str),
 ];
 

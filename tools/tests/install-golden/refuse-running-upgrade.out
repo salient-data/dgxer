@@ -1,3 +1,4 @@
 dry run: nothing will be changed
+<W>/home/.local holds a source install, so this builds from source (--container switches to the prebuilt container)
 install.sh: stop the dgxer processes running from <W>/home/.local/share/dgxer first, then run again: pid <PID>: <W>/home/.local/share/dgxer/versions/v1.1/qwen4/bin/dgx-serve-cuda
 rc=1

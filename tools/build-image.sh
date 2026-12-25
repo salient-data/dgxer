@@ -98,7 +98,11 @@ ln -s ../../tools/prepare-weights.sh "$O/host/tools/prepare-weights.sh"
 ln -s ../../tools/weights "$O/host/tools/weights"
 ln -s ../../seccomp-io-uring.json "$O/host/docker/seccomp-io-uring.json"
 for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do ln -s "../$f" "$O/host/$f"; done
-echo "The files of $TAG that the host needs: the dgxer command and the weight preparation script. There is no source here." > "$O/host/HOST_FILES"
+# What a container install keeps beside the command: the recipes (dgxer update compares two releases'), the installer
+# (dgxer update --rollback runs the installed copy) and the texts it points people to.
+cp -r recipes "$O/host/recipes"
+cp install.sh README.md SETTINGS.md "$O/host/"
+echo "The files of $TAG that the host needs: the dgxer command, the weight preparation script, the recipes and the installer. There is no source here." > "$O/host/HOST_FILES"
 COMMIT="$(git rev-parse HEAD 2>/dev/null || echo uncommitted)"
 if git diff --quiet HEAD 2>/dev/null; then TREE="$(git rev-parse --short HEAD)"
 else TREE="$(git rev-parse --short HEAD 2>/dev/null || echo uncommitted)+dirty-$(git diff HEAD | sha256sum | cut -c1-12)"; fi

@@ -230,6 +230,421 @@ async fn a_stop_string_inside_a_tool_call_is_not_a_tool_call_ending() {
     }
 }
 
+/// One chat reply, put together from its chunks when streamed.
+#[derive(Debug, Default, PartialEq)]
+struct Whole {
+    reasoning: String,
+    content: String,
+    /// Name and arguments of each call.
+    calls: Vec<(String, String)>,
+    finish: String,
+    stop: Value,
+}
+
+async fn whole_reply(app: &axum::Router, mut body: Value, stream: bool) -> Whole {
+    body["stream"] = json!(stream);
+    let (s, r) = post(app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let parts: Vec<Value> = match r["raw"].as_str() {
+        Some(raw) => raw.lines().filter_map(|l| l.strip_prefix("data: ").filter(|j| *j != "[DONE]")).map(|j| serde_json::from_str(j).unwrap()).collect(),
+        None => vec![r],
+    };
+    let mut w = Whole::default();
+    for c in parts.iter().filter_map(|p| p["choices"].get(0)) {
+        let m = if stream { &c["delta"] } else { &c["message"] };
+        w.reasoning.push_str(m["reasoning"].as_str().unwrap_or(""));
+        w.content.push_str(m["content"].as_str().unwrap_or(""));
+        for t in m["tool_calls"].as_array().into_iter().flatten() {
+            let f = &t["function"];
+            w.calls.push((f["name"].as_str().unwrap().into(), f["arguments"].as_str().unwrap().into()));
+        }
+        if let Some(f) = c["finish_reason"].as_str() {
+            w.finish = f.into();
+            w.stop = c["stop_reason"].clone();
+        }
+    }
+    w
+}
+
+fn thinking(mut body: Value) -> Value {
+    body["chat_template_kwargs"] = json!({"enable_thinking": true});
+    body
+}
+
+/// A reply that ends while the model still thinks has its reasoning, no answer and the true reason for its end: at every
+/// token limit inside thinking, and by the end token. With the reasoning hidden, no part of it is in the reply.
+#[tokio::test]
+async fn a_reply_that_ends_inside_thinking_has_no_answer() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    const PLAN: &str = "First I add 2 < 3, then <function=x> naïve 😀 done.\n";
+    let whole = tok.encode(PLAN).len();
+    let f = fixture_script(&format!("{PLAN}</think>\n\n5")).unwrap();
+    let ask = thinking(json!({"messages": user("x")}));
+    for stream in [false, true] {
+        for n in 1..=whole {
+            let mut body = ask.clone();
+            body["max_tokens"] = json!(n);
+            let w = whole_reply(&f.app, body.clone(), stream).await;
+            assert_eq!((w.content.as_str(), w.finish.as_str(), w.calls.len()), ("", "length", 0), "limit {n}, stream {stream}: {w:?}");
+            // A character that the limit cuts in the middle ends in U+FFFD; everything before it is the model's text.
+            let kept = w.reasoning.trim_end_matches('\u{fffd}');
+            assert!(!w.reasoning.is_empty() && PLAN.starts_with(kept), "limit {n}, stream {stream}: {w:?}");
+            body["include_reasoning"] = json!(false);
+            let w = whole_reply(&f.app, body, stream).await;
+            assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), ("", "", "length"), "limit {n}, stream {stream}");
+        }
+        let ended = fixture_script(PLAN).unwrap();
+        let w = whole_reply(&ended.app, ask.clone(), stream).await;
+        assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), (PLAN, "", "stop"), "stream {stream}: {w:?}");
+    }
+    // The other routes: a thinking part, no text, and the limit as the reason.
+    let body = json!({"model": "m", "max_tokens": 5, "messages": user("x"), "thinking": {"type": "enabled"}});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let kinds: Vec<&str> = r["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!((kinds, &r["stop_reason"]), (vec!["thinking"], &json!("max_tokens")), "{r}");
+}
+
+/// A stop string applies to the answer. The model may write it while it thinks, whole or across `</think>`, and the reply
+/// still comes; in the answer it ends the reply as before.
+#[tokio::test]
+async fn a_stop_string_applies_to_the_answer_not_to_the_thinking() {
+    const REPLY: &str = "I count: END of plan. En</think>\n\nOne two END three";
+    let Some(f) = fixture_script(REPLY) else { return eprintln!("no checkpoint; skipped") };
+    let ask = |stop: &str| thinking(json!({"messages": user("x"), "max_tokens": 200, "stop": [stop]}));
+    for stream in [false, true] {
+        let w = whole_reply(&f.app, ask("END"), stream).await;
+        assert_eq!(w.reasoning, "I count: END of plan. En", "stream {stream}");
+        assert_eq!((w.content.trim(), w.finish.as_str(), &w.stop), ("One two", "stop", &json!("END")), "stream {stream}: {w:?}");
+        // "plan" is in the thinking only; "En\n" would match only if the thinking's last letters counted.
+        for absent in ["plan", "En\n"] {
+            let w = whole_reply(&f.app, ask(absent), stream).await;
+            assert_eq!(w.content.trim(), "One two END three", "stop {absent:?}, stream {stream}");
+            assert!(!w.stop.is_string(), "stop {absent:?}, stream {stream}: {w:?}");
+        }
+        // Without thinking, the first text counts.
+        let mut plain = ask("One");
+        plain["chat_template_kwargs"] = json!({"enable_thinking": false});
+        let g = fixture_script("One two").unwrap();
+        let w = whole_reply(&g.app, plain, stream).await;
+        assert_eq!((w.content.as_str(), &w.stop), ("", &json!("One")), "stream {stream}");
+    }
+    let body = json!({"model": "m", "max_tokens": 200, "messages": user("x"), "thinking": {"type": "enabled"}, "stop_sequences": ["END"]});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!((&r["stop_reason"], &r["stop_sequence"]), (&json!("stop_sequence"), &json!("END")), "{r}");
+    assert!(r["content"].as_array().unwrap().iter().any(|b| b["type"] == "text" && b["text"].as_str().unwrap().contains("One two")), "{r}");
+    // /v1/completions returns raw text: a stop string counts from the first token.
+    let (_, r) = post(&f.app, "/v1/completions", json!({"prompt": "x", "max_tokens": 200, "stop": ["END"]})).await;
+    assert_eq!(r["choices"][0]["text"], "I count: ", "{r}");
+}
+
+/// The thinking, the text and the reason for the end of a reply to a request without tools, on each of the three routes.
+/// `more` goes into the chat request. No reply may hold a call.
+async fn without_tools(app: &axum::Router, thinks: bool, stops: &[&str], stream: bool, more: &Value) -> Vec<(&'static str, String, String, Value)> {
+    let mut out = Vec::new();
+    let mut body = json!({"messages": user("x"), "max_tokens": 900, "stop": stops, "chat_template_kwargs": {"enable_thinking": thinks}});
+    body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let w = whole_reply(app, body, stream).await;
+    assert_eq!((w.calls.len(), w.finish.as_str()), (0, "stop"), "chat, stream {stream}: {w:?}");
+    out.push(("chat", w.reasoning, w.content, if w.stop.is_string() { w.stop } else { Value::Null }));
+
+    let body = json!({"model": "m", "max_tokens": 900, "messages": user("x"), "stream": stream, "stop_sequences": stops,
+                      "thinking": {"type": if thinks { "enabled" } else { "disabled" }}});
+    let (s, r) = post(app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(!r.to_string().contains("tool_use"), "messages, stream {stream}: {r}");
+    let (mut think, mut text, mut stop) = (String::new(), String::new(), Value::Null);
+    match r["raw"].as_str() {
+        Some(raw) => {
+            for e in raw.lines().filter_map(|l| l.strip_prefix("data: ")).map(|j| serde_json::from_str::<Value>(j).unwrap()) {
+                think.push_str(e["delta"]["thinking"].as_str().unwrap_or(""));
+                text.push_str(e["delta"]["text"].as_str().unwrap_or(""));
+                if e["type"] == "message_delta" {
+                    stop = e["delta"]["stop_sequence"].clone();
+                }
+            }
+        }
+        None => {
+            for b in r["content"].as_array().unwrap() {
+                think.push_str(b["thinking"].as_str().unwrap_or(""));
+                text.push_str(b["text"].as_str().unwrap_or(""));
+            }
+            stop = r["stop_sequence"].clone();
+        }
+    }
+    out.push(("messages", think, text, stop));
+
+    // This route has no stop strings.
+    if stops.is_empty() {
+        let body = json!({"model": "m", "max_output_tokens": 900, "input": "x", "stream": stream, "reasoning": {"effort": if thinks { "low" } else { "none" }}});
+        let (s, r) = post(app, "/v1/responses", body).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert!(!r.to_string().contains("function_call\""), "responses, stream {stream}: {r}");
+        let mut streamed = String::new();
+        let r = match r["raw"].as_str() {
+            Some(raw) => {
+                let events: Vec<Value> = raw.lines().filter_map(|l| l.strip_prefix("data: ")).map(|j| serde_json::from_str(j).unwrap()).collect();
+                streamed = events.iter().filter(|e| e["type"] == "response.output_text.delta").map(|e| e["delta"].as_str().unwrap()).collect();
+                events.last().unwrap()["response"].clone()
+            }
+            None => r,
+        };
+        let items = r["output"].as_array().unwrap();
+        let of = |kind: &str| items.iter().filter(|o| o["type"] == kind).map(|o| o["content"][0]["text"].as_str().unwrap()).collect::<String>();
+        if stream {
+            assert_eq!(streamed, of("message"), "the deltas are the whole text");
+        }
+        out.push(("responses", of("reasoning"), of("message"), Value::Null));
+    }
+    out
+}
+
+/// Without tools nothing in a reply can be a call: the markup of one, as text or as the `<tool_call>` token, is text like any
+/// other, in the thinking and in the answer, and nothing after it is lost. On every route, streamed or not.
+#[tokio::test]
+async fn call_markup_without_tools_is_text() {
+    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+    let plan = format!("I show {CALL} and explain it.");
+    let answers = [
+        format!("A call looks like this:\n\n{CALL}\n\nThat is all."),
+        CALL.to_string(),
+        "Write <function=NAME> first.".to_string(),
+        "It ends in <tool_call>".to_string(),
+        "It ends in <function=".to_string(),
+        "It ends in </tool_call> or </function> or <func".to_string(),
+    ];
+    for answer in &answers {
+        let Some(bare) = fixture_script(answer) else { return eprintln!("no checkpoint; skipped") };
+        let thought = fixture_script(&format!("{plan}</think>\n\n{answer}")).unwrap();
+        for stream in [false, true] {
+            // `tool_choice` says nothing without tools, and a history with calls does not bring them back.
+            let history = json!([{"role": "user", "content": "x"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "4 degrees"}]);
+            for more in [json!({}), json!({"tool_choice": "auto"}), json!({"tool_choice": "none"}), json!({"tools": []}), json!({"messages": history})] {
+                for (route, think, text, _) in without_tools(&bare.app, false, &[], stream, &more).await {
+                    assert_eq!((think.as_str(), &text), ("", answer), "{route}, stream {stream}, {more}");
+                }
+                for (route, think, text, _) in without_tools(&thought.app, true, &[], stream, &more).await {
+                    assert_eq!((&think, text.trim_start()), (&plan, answer.as_str()), "{route}, thinking, stream {stream}, {more}");
+                }
+            }
+            // `<tool_call>` does not end the thinking for the stop strings either.
+            for (route, think, text, stop) in without_tools(&thought.app, true, &["explain"], stream, &json!({})).await {
+                assert_eq!((&think, text.trim_start(), stop), (&plan, answer.as_str(), Value::Null), "{route}, stream {stream}");
+            }
+        }
+    }
+    // A JSON answer may hold the markup in a string.
+    let json_answer = "{\"s\": \"<function=x> </function>\"}";
+    let f = fixture_script(json_answer).unwrap();
+    for stream in [false, true] {
+        let body = json!({"messages": user("x"), "max_tokens": 200, "response_format": {"type": "json_object"}});
+        let w = whole_reply(&f.app, body, stream).await;
+        assert_eq!((w.content.as_str(), w.calls.len()), (json_answer, 0), "stream {stream}");
+    }
+}
+
+/// The model writes a blank line between its thinking and its answer. A stop string of blanks does not end the reply there;
+/// from the answer's first character on it does, and it is not in the text.
+#[tokio::test]
+async fn a_stop_string_of_blanks_does_not_match_before_the_answer() {
+    let Some(f) = fixture_script("I plan.\n\nI see.\n</think>\n\nOne\ntwo\n\nthree") else { return eprintln!("no checkpoint; skipped") };
+    let bare = fixture_script("\n\nOne").unwrap();
+    for stream in [false, true] {
+        for (stop, answer) in [("\n\n", "One\ntwo"), ("\n", "One")] {
+            // `min_tokens` 1 changes nothing; at 13 or later the first blanks and some text have passed unread.
+            for min in [0, 1, 13] {
+                let more = if min == 0 { json!({}) } else { json!({"min_tokens": min}) };
+                for (route, think, text, got) in without_tools(&f.app, true, &[stop], stream, &more).await {
+                    let at = format!("{route}, stop {stop:?}, min_tokens {min}, stream {stream}");
+                    assert_eq!(think, "I plan.\n\nI see.\n", "{at}");
+                    if min < 13 {
+                        assert_eq!((text.trim_start(), got), (answer, json!(stop)), "{at}");
+                    } else {
+                        assert!(text.trim_start().starts_with("One"), "{at}: {text:?}");
+                    }
+                }
+            }
+            // Without thinking the first character counts, blank or not.
+            for (route, _, text, got) in without_tools(&bare.app, false, &[stop], stream, &json!({})).await {
+                assert_eq!((text.as_str(), got), ("", json!(stop)), "{route}, stop {stop:?}, stream {stream}");
+            }
+        }
+    }
+}
+
+/// A model that writes line breaks wherever constrained JSON allows them reaches the end of the reply all the same.
+#[tokio::test]
+async fn blank_space_in_constrained_json_is_bounded() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let newline = tok.encode("\n");
+    assert_eq!(newline.len(), 1, "one token per line break");
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer", "enum": [1]}}, "required": ["n"], "additionalProperties": false});
+    let format = json!({"type": "json_schema", "json_schema": {"name": "s", "schema": schema}});
+    let mode = |ids: Vec<u32>| MockMode::Script(Arc::new(move |_: &[u32]| ids.clone()));
+    let only_breaks = fixture(&d, &tok, mode(newline.repeat(3000)), 0).unwrap();
+    let body = json!({"messages": user("x"), "max_tokens": 2500, "response_format": format});
+    for stream in [false, true] {
+        let w = whole_reply(&only_breaks.app, body.clone(), stream).await;
+        assert_eq!(w.finish, "stop", "stream {stream}: {} characters", w.content.len());
+        assert_eq!(serde_json::from_str::<Value>(&w.content).unwrap(), json!({"n": 1}), "stream {stream}");
+    }
+    // JSON written over several lines, with indentation, passes unchanged.
+    let pretty = "{\n    \"n\": 1\n}";
+    let f = fixture_script(pretty).unwrap();
+    assert_eq!(whole_reply(&f.app, body, false).await.content, pretty);
+}
+
+/// With thinking on, a constraint of any kind applies to the answer: the thinking comes back as reasoning, free of the
+/// constraint, and the answer is exactly the constrained text. With thinking off it applies from the first token.
+#[tokio::test]
+async fn a_constraint_applies_to_the_answer_not_to_the_thinking() {
+    const PLAN: &str = "Is {n: 1} right? <|im_start|> \"Yes\".\n";
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer", "enum": [1]}}, "required": ["n"], "additionalProperties": false});
+    let format = json!({"type": "json_schema", "json_schema": {"name": "s", "schema": schema}});
+    let cases = [
+        (json!({"response_format": format}), "{\"n\": 1}"),
+        (json!({"response_format": {"type": "json_object"}}), "{\"n\": 1}"),
+        (json!({"structured_outputs": {"json": schema}}), "{\"n\": 1}"),
+        (json!({"guided_regex": "[a-c]{3} [0-9]"}), "abc 7"),
+        (json!({"guided_choice": ["red", "green"]}), "green"),
+        (json!({"structured_outputs": {"grammar": "start: \"x\" \"y\"+"}}), "xy"),
+    ];
+    for (constraint, answer) in cases {
+        let Some(f) = fixture_script(&format!("{PLAN}</think>{answer}")) else { return eprintln!("no checkpoint; skipped") };
+        let bare = fixture_script(answer).unwrap();
+        for cached in [0, 5] {
+            f.engine.set_cached_tokens(cached);
+            for stream in [false, true] {
+                let mut body = constraint.clone();
+                body["messages"] = user("x");
+                body["max_tokens"] = json!(700);
+                let w = whole_reply(&bare.app, body.clone(), stream).await;
+                assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), ("", answer, "stop"), "thinking off, {constraint}, stream {stream}");
+                let w = whole_reply(&f.app, thinking(body), stream).await;
+                assert_eq!((w.content.as_str(), w.finish.as_str(), w.calls.len()), (answer, "stop", 0), "{constraint}, stream {stream}: {w:?}");
+                assert!(w.reasoning.starts_with("Is {n: 1} right?") && w.reasoning.ends_with("\"Yes\".\n"), "{constraint}, stream {stream}: {w:?}");
+            }
+        }
+    }
+    // Log probabilities: one entry for each token, in the order they were written.
+    let f = fixture_script(&format!("{PLAN}</think>{{\"n\": 1}}")).unwrap();
+    let body = thinking(json!({"messages": user("x"), "max_tokens": 700, "response_format": format, "logprobs": true}));
+    let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let lp: String = r["choices"][0]["logprobs"]["content"].as_array().unwrap().iter().map(|e| e["token"].as_str().unwrap()).collect();
+    assert!(lp.contains(&format!("{PLAN}</think>{{\"n\": 1}}")), "{lp}");
+    // The other two routes.
+    let body = json!({"model": "m", "max_tokens": 700, "messages": user("x"), "thinking": {"type": "enabled"},
+                      "output_config": {"format": {"type": "json_schema", "schema": schema}}});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let c = r["content"].as_array().unwrap();
+    assert_eq!((&c[0]["type"], &c[1]["text"], c.len()), (&json!("thinking"), &json!("{\"n\": 1}"), 2), "{r}");
+    let body = json!({"model": "m", "max_output_tokens": 700, "input": "x", "reasoning": {"effort": "low"},
+                      "text": {"format": {"type": "json_schema", "name": "s", "schema": schema}}});
+    let (s, r) = post(&f.app, "/v1/responses", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let out = r["output"].as_array().unwrap();
+    assert_eq!((&out[0]["type"], &out.last().unwrap()["content"][0]["text"]), (&json!("reasoning"), &json!("{\"n\": 1}")), "{r}");
+    // The thinking is counted as such, and the answer is not in that count.
+    let (all, think) = (r["usage"]["output_tokens"].as_u64().unwrap(), r["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap());
+    let answer = Tokenizer::from_file(&ckpt().unwrap().join("tokenizer.json")).unwrap().encode("{\"n\": 1}").len() as u64;
+    assert!(think > 5 && think + answer <= all && all <= think + answer + 2, "{r}");
+}
+
+/// Thinking that would not end by itself: it stops where 512 tokens are left, and the constrained answer follows. The end
+/// token does not end the reply inside the thinking, and `<tool_call>` does not either. With 512 tokens or fewer there is no
+/// thinking, and the answer comes all the same.
+#[tokio::test]
+async fn a_constrained_request_reaches_its_answer_when_the_thinking_does_not_end() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let word = tok.encode(" on");
+    assert_eq!(word.len(), 1, "one token a word");
+    let long: MockMode = MockMode::Script(Arc::new(move |_: &[u32]| word.repeat(3000)));
+    let f = fixture(&d, &tok, long, 0).unwrap();
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer", "enum": [1]}}, "required": ["n"], "additionalProperties": false});
+    let format = json!({"type": "json_schema", "json_schema": {"name": "s", "schema": schema}});
+    for stream in [false, true] {
+        for (max, words) in [(600u32, 88usize), (513, 1), (512, 0), (100, 0)] {
+            let body = thinking(json!({"messages": user("x"), "max_tokens": max, "response_format": format}));
+            let w = whole_reply(&f.app, body, stream).await;
+            assert_eq!((w.reasoning.as_str(), w.finish.as_str()), (" on".repeat(words).as_str(), "stop"), "max_tokens {max}, stream {stream}");
+            assert_eq!(serde_json::from_str::<Value>(&w.content).unwrap(), json!({"n": 1}), "max_tokens {max}, stream {stream}");
+        }
+        for early in ["Done.", "I call <tool_call>"] {
+            let f = fixture_script(early).unwrap();
+            let body = thinking(json!({"messages": user("x"), "max_tokens": 600, "response_format": format}));
+            let w = whole_reply(&f.app, body, stream).await;
+            assert_eq!((w.finish.as_str(), w.calls.len()), ("stop", 0), "{early}, stream {stream}: {w:?}");
+            assert_eq!(serde_json::from_str::<Value>(&w.content).unwrap(), json!({"n": 1}), "{early}, stream {stream}");
+        }
+    }
+}
+
+/// Each number reaches the client with the value and the type that the model wrote, free or forced, streamed or not.
+#[tokio::test]
+async fn number_fields_of_a_tool_call_keep_value_and_type() {
+    let tools = json!([{"type": "function", "function": {"name": "set", "parameters": {"type": "object",
+        "properties": {"x": {"type": "number"}, "n": {"type": "integer"}}, "required": ["x", "n"]}}}]);
+    // What the model writes for x, and the argument text.
+    let cases = [("0.5", "0.5"), ("-1e-3", "-0.001"), ("1.0", "1.0"), ("3", "3"), ("-7.25", "-7.25"), ("2.5E+2", "250.0"), ("9007199254740993", "9007199254740993")];
+    for (wrote, want) in cases {
+        let call = format!("<tool_call>\n<function=set>\n<parameter=x>\n{wrote}\n</parameter>\n<parameter=n>\n-20\n</parameter>\n</function>\n</tool_call>");
+        let Some(f) = fixture_script(&call) else { return eprintln!("no checkpoint; skipped") };
+        for choice in [json!("auto"), json!("required"), json!({"type": "function", "function": {"name": "set"}})] {
+            for stream in [false, true] {
+                let body = json!({"messages": user("x"), "tools": tools, "tool_choice": choice, "max_tokens": 200});
+                let w = whole_reply(&f.app, body, stream).await;
+                assert_eq!(w.calls, [("set".to_string(), format!("{{\"x\": {want}, \"n\": -20}}"))], "{wrote}, {choice}, stream {stream}");
+            }
+        }
+    }
+}
+
+/// A call that the token limit cuts, at every token: its arguments hold only whole parameters, and no route calls it
+/// complete. Once `</function>` is there, the call is whole.
+#[tokio::test]
+async fn a_call_cut_by_the_token_limit_is_never_complete() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let total = tok.encode(READ_CALL).len();
+    let f = fixture_script(READ_CALL).unwrap();
+    let read = &weather_tools()[1]["function"];
+    let mut seen = std::collections::BTreeSet::new();
+    for n in 1..=total {
+        let written = tok.decode(&tok.encode(READ_CALL)[..n]);
+        let closed = written.contains("</function>");
+        for stream in [false, true] {
+            let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "max_tokens": n}), stream).await;
+            assert_eq!(w.finish, "length", "limit {n}, stream {stream}");
+            for (_, args) in &w.calls {
+                let ok = ["{}", r#"{"path": "src/main.py"}"#, r#"{"path": "src/main.py", "max_lines": 20}"#];
+                assert!(ok.contains(&args.as_str()), "limit {n}, stream {stream}: {args}");
+                seen.insert(args.clone());
+            }
+            let body = json!({"input": "x", "max_output_tokens": n, "stream": stream,
+                              "tools": [{"type": "function", "name": "read_file", "parameters": read["parameters"]}]});
+            let (s, r) = post(&f.app, "/v1/responses", body).await;
+            assert_eq!(s, StatusCode::OK, "{r}");
+            let end = match r["raw"].as_str() {
+                Some(raw) => raw.lines().filter_map(|l| l.strip_prefix("data: ")).map(|j| serde_json::from_str::<Value>(j).unwrap()).last().unwrap()["response"].clone(),
+                None => r,
+            };
+            assert_eq!(end["status"], "incomplete", "limit {n}, stream {stream}");
+            for item in end["output"].as_array().unwrap().iter().filter(|i| i["type"] == "function_call") {
+                assert_eq!(item["status"], if closed { "completed" } else { "incomplete" }, "limit {n}, stream {stream}: {item}");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3, "the limits reach a call without, with one and with both parameters: {seen:?}");
+}
+
 #[tokio::test]
 async fn named_tool_choice_is_forced_by_the_grammar() {
     // The script says something else entirely; the grammar overrides every

@@ -11,7 +11,7 @@ pub mod sched;
 pub use lane::{DEFAULT_LANES, LaneOp, LaneParams, LaneResources, LaneState, LaneTable, MAX_LANES, Mailbox};
 pub use pool::{RefPool, SlotPool};
 pub use prefix::{BLOCK, Hit, PrefixCache, SNAP_EVERY};
-pub use sched::{AdmitError, Admission, Config, Scheduler};
+pub use sched::{AdmitError, Admission, Config, PoolUse, Scheduler};
 
 /// A `usize` setting from environment variable `name`, else `default` when unset or empty (the same rule as
 /// `dgx_model::env_setting`; this crate has no dependencies). dgx-serve-cuda writes its config file and

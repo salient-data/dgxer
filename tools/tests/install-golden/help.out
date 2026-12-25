@@ -1,26 +1,46 @@
-dgxer installer: builds dgxer from source on an NVIDIA DGX Spark (GB10) and installs it under a prefix.
+dgxer installer: installs dgxer on an NVIDIA DGX Spark (GB10) under a prefix, from the prebuilt container image or
+from source.
 
   sh install.sh [options]
   curl -fsSL <url of this file> | sh -s -- [options]
 
 Options:
+  --container        install the prebuilt container image and the dgxer command (the default)
+  --from-source      build dgxer on this machine instead (for developers; needs CUDA's nvcc and Rust)
   --version vX.Y.Z   the release to install (default: the newest release this script pins, see pinned_sha)
   --prefix DIR       install root, an absolute path (default: ~/.local)
-  --model M          qwen4, qwen38 or both (default: qwen4); a build serves one model
-  --yes              answer yes to every question (installing Rust, uninstalling)
+  --model M          with --from-source: qwen4, qwen38 or both (default: qwen4); a build serves one model, the
+                     container image serves all of them
+  --recipe NAME      what dgxer setup downloads, prepares and starts afterwards (several: repeat it)
+  --no-setup         install only; dgxer setup does the rest at any time
+  --yes              answer yes to every question (installing Rust, uninstalling); with --recipe, setup asks nothing
+                     either. It never agrees to a change of the system
   --dry-run          check the host and print every step; change nothing and fetch nothing
-                     (it reads the release tag's commit with git ls-remote)
-  --uninstall        remove what this script installed under the prefix
+                     (from source, it reads the release tag's commit with git ls-remote)
+  --uninstall        remove what this script installed under the prefix; container images and prepared weights stay,
+                     and are listed
   --rollback         switch back to the previously installed version, without a rebuild
   -h, --help         print this help
 
-What it does: checks the host (Linux aarch64, a GB10 GPU, the NVIDIA driver and nvcc at their minimum versions,
-free disk, memory, git, curl and a C compiler); installs Rust with rustup only if cargo is missing and you agree;
-clones the release tag and checks its commit against the one pinned here; builds each model with cargo; and links
-the binaries into PREFIX/bin. Each version is kept side by side in PREFIX/share/dgxer/versions/<tag>; the links
-switch to a new version only after its build succeeds, and the previous version stays for --rollback. Running
-the script again with a newer --version upgrades in place.
+Without --container or --from-source, a prefix that holds an install keeps its kind: a source install is updated
+from source. A new prefix gets the container.
 
-What it never does: run sudo (it prints the apt-get line instead), download a model, ask for or store a token,
-or send telemetry.
+A container install checks the host (Linux aarch64, a GB10 GPU, the NVIDIA driver, memory, Docker with the NVIDIA
+Container Toolkit, free disk); shows the license notice; pulls the image by the digest pinned here; checks that a
+container sees the GPU; and copies the dgxer command and its text files out of the image.
+
+A source install checks the host (also nvcc, git and a C compiler); installs Rust with rustup only if cargo is
+missing and you agree; clones the release tag and checks its commit against the one pinned here; and builds each
+model with cargo.
+
+Both link their commands into PREFIX/bin and keep each version side by side in PREFIX/share/dgxer/versions; the
+links switch to a new version only after everything before succeeded, and the previous version stays for --rollback.
+Running the script again with a newer --version upgrades in place.
+
+On a terminal it then starts `dgxer setup`, which asks which models to run and shows everything it will do before it
+downloads, prepares and starts them.
+
+It uses sudo for one thing only: to add you to Docker's group when Docker does not answer you. It shows the command
+first and asks; --yes does not agree to it. What it never does: change Docker's configuration, download a model by
+itself, ask for or store a token, or send telemetry.
 rc=0

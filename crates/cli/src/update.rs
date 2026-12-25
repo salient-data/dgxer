@@ -1,16 +1,21 @@
 //! `dgxer update`: the pieces that need no process, network or install. The command itself
-//! (main.rs, update_cmd) runs git and the installer.
+//! (main.rs, update_cmd) runs git or curl, and the installer.
 //!
 //! An install made by install.sh looks like this:
-//! - `PREFIX/share/dgxer/versions/<tag>/`: one release, with `src/` (its source tree) and one directory per model,
-//!   `<model>/bin/` plus `<model>/COMPLETE`;
-//! - `PREFIX/share/dgxer/current` and `previous`: symlinks to `versions/<tag>`;
+//! - `PREFIX/share/dgxer/versions/<tag>/`: one release built from source, with `src/` (its source tree) and one
+//!   directory per model, `<model>/bin/` plus `<model>/COMPLETE`;
+//! - `PREFIX/share/dgxer/versions/<tag>-container/`: one release that runs from its container image: `KIND`
+//!   ("container"), `IMAGE` (repository@digest), `src/` (the files the host needs, copied out of the image) and
+//!   `qwen4/` with the dgxer command alone. The image serves every model; `qwen4/` is there so that an older release's
+//!   install.sh can switch to this directory;
+//! - `PREFIX/share/dgxer/current` and `previous`: symlinks to one of these directories each;
 //! - `PREFIX/bin/<name>[-<model>]`: symlinks into `current`.
 //!
 //! An update runs the published installer: install.sh from the repository's main branch, which pins every published
-//! release tag. A tagged tree's own install.sh cannot pin its own tag (its commit is not known until it is tagged), so
-//! the target release's copy would refuse it. The installer builds the new release beside the old one and switches
-//! `current` only after the build succeeds; `--rollback` switches back without a rebuild.
+//! release's commit and image digest. A tagged tree's own install.sh cannot pin its own release (neither is known until
+//! it is tagged and its image uploaded), so the target release's copy would refuse it. The installer puts the new release
+//! beside the old one and switches `current` only after everything else succeeded; `--rollback` switches back without a
+//! rebuild.
 
 use crate::lock;
 use crate::store::Store;
@@ -23,22 +28,62 @@ pub const REPO_URL_DEFAULT: &str = "https://github.com/salient-data/dgxer.git";
 /// The models install.sh builds, in its order (the first one held is the default).
 pub const MODELS: &[&str] = &["qwen4", "qwen38"];
 
+/// The published installer, which a container install reads with curl (it does not ask for git on the host);
+/// `DGXER_INSTALLER_URL` replaces it.
+pub const INSTALLER_URL_DEFAULT: &str = "https://raw.githubusercontent.com/salient-data/dgxer/main/install.sh";
+
+/// What install.sh adds to a release's tag for the directory of its container install.
+const CONTAINER_SUFFIX: &str = "-container";
+
+/// The release tag of a directory under `versions/`: `v1.10` for `v1.10` and for `v1.10-container`.
+pub fn tag_of(dir: &str) -> &str {
+    dir.strip_suffix(CONTAINER_SUFFIX).unwrap_or(dir)
+}
+
+/// A directory under `versions/` as people read it: `v1.10`, or `v1.10 (container)`, as install.sh writes it.
+pub fn shown(dir: &str) -> String {
+    if tag_of(dir) == dir { dir.to_string() } else { format!("{} (container)", tag_of(dir)) }
+}
+
+/// The image (repository@digest) of the container install at `vdir`, or None when `vdir` is not one.
+pub fn image_of(vdir: &Path) -> Result<Option<String>> {
+    if !std::fs::read_to_string(vdir.join("KIND")).is_ok_and(|k| k.trim() == "container") {
+        return Ok(None);
+    }
+    let p = vdir.join("IMAGE");
+    let image = std::fs::read_to_string(&p).map_err(|e| anyhow!("{}: {e}: install this release again", p.display()))?;
+    let image = image.trim();
+    let digest = image.split_once("@sha256:").map(|(_, d)| d).unwrap_or("");
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{} names no image by its digest: install this release again", p.display());
+    }
+    Ok(Some(image.to_string()))
+}
+
 /// What is installed under one prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Install {
     pub prefix: PathBuf,
     /// `PREFIX/share/dgxer`.
     pub share: PathBuf,
-    /// The tag `current` points to.
+    /// The directory under `versions/` that `current` points to ([`tag_of`] gives its release).
     pub current: String,
-    /// The tag `previous` points to, if any.
+    /// The directory `previous` points to, if any.
     pub previous: Option<String>,
     /// The models the current release holds (a `COMPLETE` file each).
     pub models: Vec<String>,
+    /// The image the current release runs from; None for a release built from source.
+    pub image: Option<String>,
+}
+
+/// The release directory (`PREFIX/share/dgxer/versions/<dir>`) of an installed dgxer binary.
+pub fn version_dir_of_exe(exe: &Path) -> Option<PathBuf> {
+    prefix_of_exe(exe)?;
+    exe.ancestors().nth(3).map(Path::to_path_buf)
 }
 
 /// The prefix of an installed dgxer binary: `exe` as the kernel reports it (symlinks resolved), when it lies at
-/// `PREFIX/share/dgxer/versions/<tag>/<model>/bin/<name>`.
+/// `PREFIX/share/dgxer/versions/<dir>/<model>/bin/<name>`.
 pub fn prefix_of_exe(exe: &Path) -> Option<PathBuf> {
     let parts: Vec<&std::ffi::OsStr> = exe.iter().collect();
     let n = parts.len();
@@ -51,8 +96,8 @@ pub fn prefix_of_exe(exe: &Path) -> Option<PathBuf> {
     Some(parts[..n - 7].iter().collect())
 }
 
-/// The tag a `current`/`previous` link names: its target is `versions/<tag>`.
-fn link_tag(link: &Path) -> Option<String> {
+/// The directory a `current`/`previous` link names: its target is `versions/<dir>`.
+fn link_dir(link: &Path) -> Option<String> {
     let t = std::fs::read_link(link).ok()?;
     let t = t.to_str()?;
     t.strip_prefix("versions/").filter(|s| !s.is_empty() && !s.contains('/')).map(String::from)
@@ -61,7 +106,7 @@ fn link_tag(link: &Path) -> Option<String> {
 /// Reads the install under `prefix`.
 pub fn read_install(prefix: &Path) -> Result<Install> {
     let share = prefix.join("share/dgxer");
-    let current = link_tag(&share.join("current")).ok_or_else(|| {
+    let current = link_dir(&share.join("current")).ok_or_else(|| {
         anyhow!("{} names no installed release: install.sh installs dgxer there (or pass the --prefix it used)", share.join("current").display())
     })?;
     let vdir = share.join("versions").join(&current);
@@ -69,13 +114,14 @@ pub fn read_install(prefix: &Path) -> Result<Install> {
     if models.is_empty() {
         bail!("{} holds no built model", vdir.display());
     }
-    Ok(Install { prefix: prefix.to_path_buf(), share: share.clone(), current, previous: link_tag(&share.join("previous")), models })
+    let image = image_of(&vdir)?;
+    Ok(Install { prefix: prefix.to_path_buf(), share: share.clone(), current, previous: link_dir(&share.join("previous")), models, image })
 }
 
 impl Install {
-    /// A release's source tree.
-    pub fn src(&self, tag: &str) -> PathBuf {
-        self.share.join("versions").join(tag).join("src")
+    /// The source tree of the release at `versions/<dir>`, or a container install's host files.
+    pub fn src(&self, dir: &str) -> PathBuf {
+        self.share.join("versions").join(dir).join("src")
     }
     /// install.sh's --model value for the models the current release holds.
     pub fn model_arg(&self) -> &'static str {
@@ -137,6 +183,23 @@ pub fn installer_pin(install_sh: &str, tag: &str) -> Option<String> {
     })
 }
 
+/// The image digest install.sh's `pinned_digest` lists for `tag`, read from the script's text. None: that release has no
+/// container install.
+pub fn installer_digest(install_sh: &str, tag: &str) -> Option<String> {
+    let body = install_sh.split("pinned_digest() {").nth(1)?.split("\n}").next()?;
+    body.lines().find_map(|l| {
+        let (t, rest) = l.trim().split_once(") echo ")?;
+        let d = rest.trim_end_matches(";;").trim();
+        let hex = d.strip_prefix("sha256:")?;
+        (t == tag && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| d.to_string())
+    })
+}
+
+/// True when `text` is a whole install.sh: its last line, the only one that runs anything, is there.
+pub fn installer_is_whole(text: &str) -> bool {
+    text.starts_with("#!/bin/sh\n") && text.ends_with("\nmain \"$@\"\n")
+}
+
 /// install.sh's `default_version` (the newest release it installs by default), read from its text.
 pub fn installer_default(install_sh: &str) -> Option<String> {
     let l = install_sh.lines().find(|l| l.trim_start().starts_with("default_version()"))?;
@@ -169,7 +232,13 @@ pub fn no_builds_flag(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf> {
 
 /// The installer's arguments for an update to `tag`.
 pub fn installer_args(inst: &Install, tag: &str, yes: bool, dry_run: bool) -> Vec<String> {
-    let mut a = vec!["--version".to_string(), tag.to_string(), "--prefix".into(), inst.prefix.display().to_string(), "--model".into(), inst.model_arg().into()];
+    let mut a = vec!["--version".to_string(), tag.to_string(), "--prefix".into(), inst.prefix.display().to_string()];
+    match inst.image {
+        // The image serves every model.
+        Some(_) => a.push("--container".into()),
+        // Nothing says "from source": install.sh keeps the kind of the install it finds.
+        None => a.extend(["--model".into(), inst.model_arg().into()]),
+    }
     if yes {
         a.push("--yes".into());
     }
@@ -217,6 +286,59 @@ mod tests {
         assert_eq!(p, Some(PathBuf::from("/opt/x")));
         assert_eq!(prefix_of_exe(Path::new("/home/u/repo/target/release/dgxer")), None);
         assert_eq!(prefix_of_exe(Path::new("/opt/x/share/dgxer/versions/v1.5/other/bin/dgxer")), None);
+    }
+
+    /// A container install's directory has a suffix; its release, its text and its image do not come from the name alone.
+    #[test]
+    fn a_container_install_is_read_from_its_files() {
+        assert_eq!((tag_of("v1.10-container"), tag_of("v1.10")), ("v1.10", "v1.10"));
+        assert_eq!((shown("v1.10-container"), shown("v1.10")), ("v1.10 (container)".into(), "v1.10".into()));
+        assert_eq!(version_key(tag_of("v1.10-container")), Some((1, 10, 0)));
+        let exe = Path::new("/opt/x/share/dgxer/versions/v1.10-container/qwen4/bin/dgxer");
+        assert_eq!(version_dir_of_exe(exe), Some(PathBuf::from("/opt/x/share/dgxer/versions/v1.10-container")));
+        assert_eq!(prefix_of_exe(exe), Some(PathBuf::from("/opt/x")));
+        assert_eq!(version_dir_of_exe(Path::new("/home/u/repo/target/release/dgxer")), None);
+
+        let p = std::env::temp_dir().join(format!("dgxer-install-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        let v = p.join("share/dgxer/versions");
+        for (dir, image) in [("v1.10-container", Some(format!("ghcr.io/x/dgxer@sha256:{}\n", "a".repeat(64)))), ("v1.10", None)] {
+            std::fs::create_dir_all(v.join(dir).join("qwen4")).unwrap();
+            std::fs::write(v.join(dir).join("qwen4/COMPLETE"), "v1.10 c\n").unwrap();
+            if let Some(i) = &image {
+                std::fs::write(v.join(dir).join("KIND"), "container\n").unwrap();
+                std::fs::write(v.join(dir).join("IMAGE"), i).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink("versions/v1.10-container", p.join("share/dgxer/current")).unwrap();
+        std::os::unix::fs::symlink("versions/v1.10", p.join("share/dgxer/previous")).unwrap();
+        let i = read_install(&p).unwrap();
+        assert_eq!((i.current.as_str(), i.previous.as_deref()), ("v1.10-container", Some("v1.10")));
+        assert_eq!(i.image, Some(format!("ghcr.io/x/dgxer@sha256:{}", "a".repeat(64))));
+        let px = p.display().to_string();
+        assert_eq!(installer_args(&i, "v1.11", true, false), ["--version", "v1.11", "--prefix", &px, "--container", "--yes"]);
+        let source = Install { image: None, current: "v1.10".into(), ..i };
+        assert_eq!(installer_args(&source, "v1.11", false, true), ["--version", "v1.11", "--prefix", &px, "--model", "qwen4", "--dry-run"]);
+        assert_eq!(image_of(&v.join("v1.10")).unwrap(), None);
+        // An IMAGE file that names a tag is refused: a tag can move.
+        std::fs::write(v.join("v1.10-container/IMAGE"), "ghcr.io/x/dgxer:v1.10\n").unwrap();
+        assert!(image_of(&v.join("v1.10-container")).unwrap_err().to_string().contains("by its digest"));
+        std::fs::remove_dir_all(&p).unwrap();
+    }
+
+    #[test]
+    fn the_installer_digest_comes_from_its_own_table() {
+        let d = format!("sha256:{}", "b".repeat(64));
+        let s = format!(
+            "#!/bin/sh\npinned_sha() {{\n\tcase \"$1\" in\n\tv1.10) echo {} ;;\n\t*) return 1 ;;\n\tesac\n}}\npinned_digest() {{\n\tcase \"$1\" in\n\tv1.10) echo {d} ;;\n\t*) return 1 ;;\n\tesac\n}}\nmain \"$@\"\n",
+            "1".repeat(40)
+        );
+        assert_eq!(installer_digest(&s, "v1.10"), Some(d));
+        assert_eq!(installer_digest(&s, "v1.9"), None);
+        assert_eq!(installer_pin(&s, "v1.10"), Some("1".repeat(40)));
+        assert!(installer_is_whole(&s) && !installer_is_whole(&s[..s.len() - 5]) && !installer_is_whole("<html></html>\n"));
+        let ours = include_str!("../../../install.sh");
+        assert!(installer_is_whole(ours) && ours.contains("pinned_digest() {"));
     }
 
     #[test]

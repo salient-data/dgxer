@@ -16,7 +16,12 @@ fn env(k: &str) -> Option<String> {
 }
 
 fn ctx() -> Context<'static> {
-    Context { repo: PathBuf::from("."), env: &env, serve_bin: None }
+    Context { repo: PathBuf::from("."), env: &env, serve_bin: None, look: &free }
+}
+
+/// A host on which the reader can write under `/data`, as the README's commands do.
+fn free(_: &std::path::Path) -> plan::Folder {
+    plan::Folder::Free
 }
 
 /// The release that the README's image names carry (`dgxer:v1.7` -> `v1.7`): the same one everywhere. No test repeats it.
@@ -48,7 +53,7 @@ fn checkpoint_and_prepare_match_the_readme() {
         assert_eq!(r.str("model", "revision"), Some(q.revision.as_str()), "{name}: revision");
         assert_eq!(r.str("prepare", "out"), Some(q.weights_dir.as_str()), "{name}: weights directory");
         let image = q.prepare_args.iter().skip_while(|a| *a != "--image").nth(1).expect("README passes --image").clone();
-        let p = plan::prepare_plan(&r, &ctx(), &image).unwrap();
+        let p = plan::prepare_plan(&r, &ctx(), &image, None).unwrap();
         assert_eq!(p.argv[0], "tools/prepare-weights.sh");
         // One image for every model (v1.5): prepare and serve name the same one.
         let serve = q.serve_env.iter().find(|(k, _)| k == "IMAGE").map(|(_, v)| v.as_str());
@@ -71,12 +76,32 @@ fn the_recipe_quickstart_matches_the_recipes() {
     assert_eq!(text.matches("wait_dgxer() {").count(), 1, "one copy of wait_dgxer");
 }
 
-/// "Run the container image" pulls the published image of the release that the README names, copies the host files out of
-/// the directory that the image build fills, and downloads the revision that the recipe pins.
+/// The Quickstart installs without a kind (install.sh's default, the container) and shows the terms that install.sh and
+/// `--pull` print; building from source comes after it and is asked for by name.
+#[test]
+fn the_quickstart_installs_the_container_and_shows_its_terms() {
+    let text = readme();
+    let section = |h: &str| text.split(&format!("\n## {h}\n")).nth(1).unwrap_or_else(|| panic!("no section {h}")).split("\n## ").next().unwrap();
+    let quick = section("Quickstart");
+    assert!(quick.contains("\ncurl -fsSL https://dgxer.com/install.sh | sh\n"));
+    assert!(!quick.contains("--from-source") && !quick.contains("nvcc") && !quick.contains("NumPy"));
+    assert!(section("Build from source").contains("| sh -s -- --from-source --model both\n"));
+    assert!(text.find("\n## Quickstart\n") < text.find("\n## Build from source\n"));
+    // The same words, without Markdown's links and line breaks.
+    let words = |s: &str| {
+        let plain: String = s.lines().map(|l| l.trim_start_matches("> ")).collect::<Vec<_>>().join(" ").replace(['[', ']', '`'], "").replace("(https", " (https");
+        plain.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let terms: String = quick.lines().filter(|l| l.starts_with("> ")).collect::<Vec<_>>().join("\n");
+    assert_eq!(words(&terms), words(plan::PULL_NOTICE));
+}
+
+/// "The image without the installer" pulls the published image of the release that the README names, copies the host files
+/// out of the directory that the image build fills, and downloads the revision that the recipe pins.
 #[test]
 fn the_container_image_section_matches_the_release_and_the_recipe() {
     let text = readme();
-    let section = text.split("\n## Run the container image\n").nth(1).expect("the section").split("\n## ").next().unwrap();
+    let section = text.split("\n## The image without the installer\n").nth(1).expect("the section").split("\n## ").next().unwrap();
     let rel = readme_release(&text);
     let r = Store::load(None).unwrap().resolve("qwen4").unwrap();
     let (repo, rev) = (r.str("model", "repo").unwrap(), r.str("model", "revision").unwrap());
@@ -102,7 +127,7 @@ fn bf16_prepare_matches_the_readme() {
     let cmd = &rest[..rest.find('`').unwrap()];
     let st = Store::load(None).unwrap();
     let image = cmd.split(" --image ").nth(1).and_then(|r| r.split(' ').next()).expect("the command passes --image");
-    let p = plan::prepare_plan(&st.resolve("qwen4-bf16").unwrap(), &ctx(), image).unwrap();
+    let p = plan::prepare_plan(&st.resolve("qwen4-bf16").unwrap(), &ctx(), image, None).unwrap();
     assert_eq!(p.shell(), cmd);
 }
 

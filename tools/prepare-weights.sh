@@ -164,7 +164,8 @@ done
 #   - a running container has the v1.2 name SERVER_NAME (default dgxer-engine);
 #   - a dgxer run record (${XDG_STATE_HOME:-~/.local/state}/dgxer/run/*.json) names a pid that is alive and still runs
 #     the recorded executable (a native server from dgxer start, whatever its file name);
-#   - a process's executable is named dgx-serve-cuda or dgx-serve-cuda-* (a native server started some other way).
+#   - a process's executable is named dgx-serve-cuda or dgx-serve-cuda-* (a server started some other way; the process of
+#     a container's server is seen here too).
 # --check-servers runs only this check: exit 0 with none live, 2 otherwise (tools/tests/test_prepare_weights.sh T9).
 live_servers() {
   local found=0 running e x p rec rpid rexe
@@ -187,7 +188,7 @@ live_servers() {
   for e in /proc/[0-9]*/exe; do
     x="$(readlink "$e" 2>/dev/null)" || continue
     case "${x##*/}" in dgx-serve-cuda|dgx-serve-cuda-*)
-      p="${e#/proc/}"; echo "a dgxer server runs natively (pid ${p%/exe}, $x); stop it first (dgxer stop)"; found=1 ;;
+      p="${e#/proc/}"; echo "a dgxer server process is running (pid ${p%/exe}, $x); stop it first (dgxer stop)"; found=1 ;;
     esac
   done
   return "$found"
@@ -376,10 +377,10 @@ else
   command -v docker >/dev/null || { echo "prepare-weights: docker is not installed (or use --native)" >&2; exit 3; }
   # IMAGE_ID names the packer: the image's label for this model's dgx-weights (tools/build-image.sh writes it).
   if WSHA="$(docker image inspect -f "{{index .Config.Labels \"dgxer.$MODEL.dgx-weights.sha256\"}}" "$IMAGE" 2>/dev/null)"; then
-    [[ "$WSHA" =~ ^[0-9a-f]{64}$ ]] || { echo "prepare-weights: image $IMAGE has no dgxer.$MODEL.dgx-weights.sha256 label: it is not a dgxer release image holding $MODEL (build one: dgxer build --backend container)" >&2; exit 3; }
+    [[ "$WSHA" =~ ^[0-9a-f]{64}$ ]] || { echo "prepare-weights: image $IMAGE has no dgxer.$MODEL.dgx-weights.sha256 label: it is not a dgxer release image holding $MODEL (dgxer update installs the newest one)" >&2; exit 3; }
     IMAGE_ID="dgx-weights sha256:$WSHA"
   else
-    (( DRY )) || { echo "prepare-weights: image $IMAGE is not present (build it: dgxer build --backend container)" >&2; exit 3; }
+    (( DRY )) || { echo "prepare-weights: image $IMAGE is not on this host (docker pull $IMAGE, or build your own: dgxer build --backend container)" >&2; exit 3; }
     IMAGE_ID="(not present)"
   fi
 fi

@@ -1,14 +1,24 @@
 //! The `dgxer` command's library: recipes (named TOML files that hold every choice needed to build, prepare and
 //! serve a model), their resolver and lock file, and the commands a recipe turns into.
 
+pub mod clients;
+pub mod fetch;
+pub mod fixes;
 pub mod lock;
 pub mod native;
 pub mod plan;
 pub mod readme;
 pub mod recipe;
+pub mod report;
+pub mod service;
 pub mod settings;
+pub mod setup;
 pub mod sha256;
 pub mod store;
+pub mod syscheck;
+pub mod rich;
+pub mod screen;
+pub mod term;
 pub mod update;
 
 /// Rows of text as columns: each column as wide as its widest cell (in characters), one space between columns, the

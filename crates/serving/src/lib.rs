@@ -137,6 +137,8 @@ pub(crate) struct Counts {
     pub ple: std::sync::OnceLock<Arc<dgx_ple::ReaderFailure>>,
     /// The front request admission has deferred for KV pages, and since when (None: no deferral).
     pub kv_wait: Mutex<Option<(RequestId, std::time::Instant)>>,
+    /// The KV page pool, as of the worker's last pass (None before its first).
+    pub kv_pool: Mutex<Option<dgx_server::engine::KvPool>>,
     /// The requests whose [`Msg::Cancel`] is on its way to the worker's loop: an open prompt reads this between two
     /// pieces, where the channel is not read while lanes decode.
     pub cancels: Mutex<Vec<RequestId>>,
@@ -306,6 +308,10 @@ impl Engine for CudaEngine {
 
     fn kv_wait(&self) -> Option<(RequestId, u64)> {
         self.counts.kv_wait.lock().unwrap().map(|(id, t)| (id, t.elapsed().as_secs()))
+    }
+
+    fn kv_pool(&self) -> Option<dgx_server::engine::KvPool> {
+        *self.counts.kv_pool.lock().unwrap()
     }
 
     fn kernels(&self) -> Option<String> {

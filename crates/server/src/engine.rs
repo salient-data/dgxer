@@ -351,4 +351,23 @@ pub trait Engine: Send + Sync + 'static {
     fn kv_wait(&self) -> Option<(RequestId, u64)> {
         None
     }
+    /// How the KV page pool is used (`/metrics`). None: the engine has no such pool, or has not started.
+    fn kv_pool(&self) -> Option<KvPool> {
+        None
+    }
+}
+
+/// The KV page pool in pages of 64 tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvPool {
+    /// The whole pool.
+    pub total: usize,
+    /// Held by nothing.
+    pub free: usize,
+    /// Held only by the prefix cache.
+    pub evictable: usize,
+    /// Reserved for the running answers and not used yet.
+    pub promised: usize,
+    /// What a new request can still take: free and evictable pages above every promise.
+    pub unreserved: usize,
 }

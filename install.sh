@@ -1,29 +1,49 @@
 #!/bin/sh
-# dgxer installer: builds dgxer from source on an NVIDIA DGX Spark (GB10) and installs it under a prefix.
+# dgxer installer: installs dgxer on an NVIDIA DGX Spark (GB10) under a prefix, from the prebuilt container image or
+# from source.
 #
 #   sh install.sh [options]
 #   curl -fsSL <url of this file> | sh -s -- [options]
 #
 # Options:
+#   --container        install the prebuilt container image and the dgxer command (the default)
+#   --from-source      build dgxer on this machine instead (for developers; needs CUDA's nvcc and Rust)
 #   --version vX.Y.Z   the release to install (default: the newest release this script pins, see pinned_sha)
 #   --prefix DIR       install root, an absolute path (default: ~/.local)
-#   --model M          qwen4, qwen38 or both (default: qwen4); a build serves one model
-#   --yes              answer yes to every question (installing Rust, uninstalling)
+#   --model M          with --from-source: qwen4, qwen38 or both (default: qwen4); a build serves one model, the
+#                      container image serves all of them
+#   --recipe NAME      what dgxer setup downloads, prepares and starts afterwards (several: repeat it)
+#   --no-setup         install only; dgxer setup does the rest at any time
+#   --yes              answer yes to every question (installing Rust, uninstalling); with --recipe, setup asks nothing
+#                      either. It never agrees to a change of the system
 #   --dry-run          check the host and print every step; change nothing and fetch nothing
-#                      (it reads the release tag's commit with git ls-remote)
-#   --uninstall        remove what this script installed under the prefix
+#                      (from source, it reads the release tag's commit with git ls-remote)
+#   --uninstall        remove what this script installed under the prefix; container images and prepared weights stay,
+#                      and are listed
 #   --rollback         switch back to the previously installed version, without a rebuild
 #   -h, --help         print this help
 #
-# What it does: checks the host (Linux aarch64, a GB10 GPU, the NVIDIA driver and nvcc at their minimum versions,
-# free disk, memory, git, curl and a C compiler); installs Rust with rustup only if cargo is missing and you agree;
-# clones the release tag and checks its commit against the one pinned here; builds each model with cargo; and links
-# the binaries into PREFIX/bin. Each version is kept side by side in PREFIX/share/dgxer/versions/<tag>; the links
-# switch to a new version only after its build succeeds, and the previous version stays for --rollback. Running
-# the script again with a newer --version upgrades in place.
+# Without --container or --from-source, a prefix that holds an install keeps its kind: a source install is updated
+# from source. A new prefix gets the container.
 #
-# What it never does: run sudo (it prints the apt-get line instead), download a model, ask for or store a token,
-# or send telemetry.
+# A container install checks the host (Linux aarch64, a GB10 GPU, the NVIDIA driver, memory, Docker with the NVIDIA
+# Container Toolkit, free disk); shows the license notice; pulls the image by the digest pinned here; checks that a
+# container sees the GPU; and copies the dgxer command and its text files out of the image.
+#
+# A source install checks the host (also nvcc, git and a C compiler); installs Rust with rustup only if cargo is
+# missing and you agree; clones the release tag and checks its commit against the one pinned here; and builds each
+# model with cargo.
+#
+# Both link their commands into PREFIX/bin and keep each version side by side in PREFIX/share/dgxer/versions; the
+# links switch to a new version only after everything before succeeded, and the previous version stays for --rollback.
+# Running the script again with a newer --version upgrades in place.
+#
+# On a terminal it then starts `dgxer setup`, which asks which models to run and shows everything it will do before it
+# downloads, prepares and starts them.
+#
+# It uses sudo for one thing only: to add you to Docker's group when Docker does not answer you. It shows the command
+# first and asks; --yes does not agree to it. What it never does: change Docker's configuration, download a model by
+# itself, ask for or store a token, or send telemetry.
 #
 # Every line of this file before the last one only defines functions: a download cut off part-way runs nothing.
 
@@ -51,14 +71,28 @@ pinned_sha() {
 	esac
 }
 
+# The image repository. DGXER_IMAGE_REPO replaces it (a mirror); the pinned digests are checked either way.
+image_repo_default() { echo ghcr.io/salient-data/dgxer; }
+
+# The digest of each release's container image. A release adds its line here after its image is uploaded (the image
+# holds this script, so it cannot contain its own digest). Container installs start with v1.10: an older release's
+# dgxer command does not know them.
+pinned_digest() {
+	case "$1" in
+	*) return 1 ;;
+	esac
+}
+
 # Minimums: the toolchain dgxer releases are built and verified with (nvcc 13.0 compiles the sm_121a kernels; the
 # 580 driver runs them), the disk a release build needs (one model's release target directory measured 2.1-3.2 GB;
-# the floor leaves room for the sources, Rust's crates and the binaries) and a GB10's memory.
+# the floor leaves room for the sources, Rust's crates and the binaries), the disk the image needs (under 1 GB
+# unpacked, and its layers while they are unpacked) and a GB10's memory.
 minimums() {
 	DRIVER_MIN=580
 	NVCC_MIN=13.0
 	DISK_MIN_GIB_ONE=20
 	DISK_MIN_GIB_BOTH=25
+	DISK_MIN_GIB_IMAGE=3
 	MEM_MIN_GIB=100
 }
 
@@ -73,9 +107,12 @@ usage() {
 	if [ -f "$1" ] && grep -q '^# dgxer installer' "$1"; then
 		sed -n '2,/^# Every line/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'
 	else
-		say "usage: install.sh [--version vX.Y.Z] [--prefix DIR] [--model qwen4|qwen38|both] [--yes] [--dry-run] [--uninstall] [--rollback]"
+		say "usage: install.sh [--container | --from-source] [--version vX.Y.Z] [--prefix DIR] [--model qwen4|qwen38|both] [--recipe NAME] [--no-setup] [--yes] [--dry-run] [--uninstall] [--rollback]"
 	fi
 }
+
+# Removes what this run has not finished: the directory in $CLEAN, never an installed version.
+cleanup() { [ -z "$CLEAN" ] || rm -rf "$CLEAN"; }
 
 # Runs a command, or prints it in a dry run. Every change to the host goes through here.
 run() {
@@ -131,13 +168,13 @@ existing_parent() {
 	echo "$d"
 }
 
-# Checks the host and lists every failed requirement at once. Read-only.
-preflight() {
-	fails=0
-	fail() {
-		err "requirement: $*"
-		fails=$((fails + 1))
-	}
+fail() {
+	err "requirement: $*"
+	fails=$((fails + 1))
+}
+
+# The checks below list every failed requirement at once, count them in $fails and change nothing.
+check_platform() {
 	os=$(uname -s 2>/dev/null || echo unknown)
 	arch=$(uname -m 2>/dev/null || echo unknown)
 	if [ "$os" != Linux ]; then
@@ -158,6 +195,120 @@ preflight() {
 	else
 		fail "nvidia-smi was not found: the NVIDIA driver is required, with a GB10 GPU"
 	fi
+}
+
+check_memory() {
+	mem_kib=$(awk '/^MemTotal:/ { print $2 }' "${DGXER_INSTALL_MEMINFO:-/proc/meminfo}" 2>/dev/null) || mem_kib=
+	if [ -z "$mem_kib" ]; then
+		fail "could not read the memory size"
+	elif [ "$mem_kib" -lt $((MEM_MIN_GIB * 1048576)) ]; then
+		fail "$MEM_MIN_GIB GiB of memory is required (this host has $((mem_kib / 1048576)) GiB)"
+	fi
+}
+
+# What a container install needs beyond the platform: the tools, a Docker daemon that answers without sudo, the NVIDIA
+# Container Toolkit, and room for the image where Docker keeps its data.
+check_docker() {
+	missing=
+	for t in curl tar sha256sum; do
+		command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+	done
+	[ -z "$missing" ] ||
+		fail "missing tools:$missing. Install them, then run this script again: sudo apt-get install -y curl tar coreutils"
+	docker_v= docker_free_kib=
+	if ! command -v docker >/dev/null 2>&1; then
+		fail "docker was not found: Docker with the NVIDIA Container Toolkit is required (https://docs.docker.com/engine/install/)"
+		return 0
+	fi
+	docker_v=$(docker info --format '{{.ServerVersion}}' 2>/dev/null) || docker_v=
+	if [ -z "$docker_v" ]; then
+		fail "the Docker daemon does not answer without sudo. If it runs, add yourself to its group and log in again: sudo usermod -aG docker \"\$USER\""
+		return 0
+	fi
+	case "$(docker info --format '{{json .Runtimes}}' 2>/dev/null)" in
+	*'"nvidia"'*) ;;
+	*) fail "Docker does not know the NVIDIA runtime. Install the NVIDIA Container Toolkit, then: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker" ;;
+	esac
+	docker_dir=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) || docker_dir=
+	docker_free_kib=$(df -Pk "${docker_dir:-/}" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	if [ -z "$docker_free_kib" ]; then
+		fail "could not read the free disk space at ${docker_dir:-Docker's directory}"
+	elif [ "$docker_free_kib" -lt $((DISK_MIN_GIB_IMAGE * 1048576)) ]; then
+		fail "$DISK_MIN_GIB_IMAGE GiB of free disk is required for the image at $docker_dir, which has $((docker_free_kib / 1048576)) GiB free"
+	fi
+}
+
+# $1 as one word for a shell.
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# From here on, docker runs with the docker group. A shell that was open before the user joined the group does not have
+# it, and sg gives it to one command at a time.
+use_docker_group() {
+	NEW_GROUP=1
+	docker() {
+		dk=docker
+		for dk_arg in "$@"; do dk="$dk $(quote "$dk_arg")"; done
+		sg docker -c "$dk"
+	}
+}
+
+# True when only the group keeps Docker from answering the user $me, who is not in it. A user who joined it after this
+# shell was opened gets it here.
+needs_docker_group() {
+	sock=${DGXER_INSTALL_DOCKER_SOCK:-/var/run/docker.sock}
+	command -v docker >/dev/null 2>&1 && command -v sg >/dev/null 2>&1 || return 1
+	[ -S "$sock" ] && [ ! -w "$sock" ] && [ "$(stat -c %G "$sock" 2>/dev/null)" = docker ] || return 1
+	# It answers already, perhaps on another socket.
+	! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 || return 1
+	me=$(id -un 2>/dev/null) || return 1
+	case "$me" in '' | -* | .* | *[!A-Za-z0-9._@-]*) return 1 ;; esac
+	case " $(id -nG "$me" 2>/dev/null) " in
+	*" docker "*)
+		say "docker: you are in Docker's group since your last login; using it now"
+		use_docker_group
+		return 1
+		;;
+	esac
+}
+
+# When only the group keeps Docker from answering: joins it, if the user agrees. This is the one use of sudo.
+docker_group() {
+	needs_docker_group || return 0
+	# --yes is no consent to this, and without a terminal nobody can give it: check_docker prints the command.
+	[ "$YES" = 0 ] && [ "$DRY_RUN" = 0 ] && (: </dev/tty) 2>/dev/null || return 0
+	say ""
+	say "Docker runs, but it does not answer you: you are not in its group. This command adds you:"
+	say "  sudo usermod -aG docker $me"
+	say "Who is in this group can become root on this machine. dgxer setup --undo takes you out again."
+	confirm "Run it now?" || return 0
+	run sudo usermod -aG docker "$me" || return 0
+	JOINED=1
+	case "${XDG_STATE_HOME:-}" in
+	/*) state=$XDG_STATE_HOME/dgxer ;;
+	*) state=$HOME/.local/state/dgxer ;;
+	esac
+	{ mkdir -p "$state" && printf '{"time":%s,"change":"docker-group","user":"%s"}\n' "$(date +%s)" "$me" >>"$state/system-changes.jsonl"; } ||
+		say "note: the change could not be recorded. To undo it: sudo gpasswd -d $me docker"
+	use_docker_group
+}
+
+preflight_container() {
+	fails=0
+	check_platform
+	check_memory
+	[ "$fails" -gt 0 ] || docker_group
+	check_docker
+	if [ "$fails" -gt 0 ]; then
+		err "to build dgxer on this machine without Docker, add --from-source"
+		[ "$JOINED" = 0 ] || die "$fails requirement(s) not met; nothing was installed (you are in Docker's group now)"
+		die "$fails requirement(s) not met; nothing was changed"
+	fi
+	say "host: $os $arch, $gpu, driver $drv, Docker $docker_v, $((docker_free_kib / 1048576)) GiB free at $docker_dir, $((mem_kib / 1048576)) GiB memory"
+}
+
+preflight_source() {
+	fails=0
+	check_platform
 	nvcc=$(find_nvcc) || nvcc=
 	if [ -n "$nvcc" ]; then
 		# The kernel build reads CUDA_HOME (default /usr/local/cuda): point it at the nvcc found.
@@ -179,12 +330,7 @@ preflight() {
 	elif [ "$free_kib" -lt $((need * 1048576)) ]; then
 		fail "$need GiB of free disk is required at $where, which has $((free_kib / 1048576)) GiB free (--model $MODEL). Why: a model's release build directory measured 2.1-3.2 GB while it builds, and the floor adds room for the sources, Rust's crates, the binaries and the previous version kept for --rollback"
 	fi
-	mem_kib=$(awk '/^MemTotal:/ { print $2 }' "${DGXER_INSTALL_MEMINFO:-/proc/meminfo}" 2>/dev/null) || mem_kib=
-	if [ -z "$mem_kib" ]; then
-		fail "could not read the memory size"
-	elif [ "$mem_kib" -lt $((MEM_MIN_GIB * 1048576)) ]; then
-		fail "$MEM_MIN_GIB GiB of memory is required (this host has $((mem_kib / 1048576)) GiB)"
-	fi
+	check_memory
 	missing=
 	for t in git curl cc; do
 		command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
@@ -241,17 +387,18 @@ fetch_source() {
 	fi
 	run mkdir -p "$VDIR"
 	run rm -rf "$src" "$src.tmp"
+	[ "$DRY_RUN" = 1 ] || CLEAN=$src.tmp
 	run git clone --quiet --depth 1 --branch "$VERSION" "$REPO_URL" "$src.tmp"
 	if [ "$DRY_RUN" = 1 ]; then
 		say "would check: the clone's HEAD is $SHA"
 	else
 		head=$(git -C "$src.tmp" rev-parse HEAD)
 		if [ "$head" != "$SHA" ]; then
-			rm -rf "$src.tmp"
 			die "the clone of $VERSION is at $head, not the pinned $SHA; removed it"
 		fi
 	fi
 	run mv "$src.tmp" "$src"
+	CLEAN=
 }
 
 # The binaries a release builds: lines of "bin|example PACKAGE TARGET INSTALLED-NAME". A source tree may list its
@@ -306,6 +453,8 @@ build_model() {
 	stage=$VDIR/.stage-$m
 	target=$VDIR/.target-$m
 	run rm -rf "$stage" "$target"
+	# The target directory is not cleaned up after a broken-off run: it is large, and the next run removes it.
+	[ "$DRY_RUN" = 1 ] || CLEAN=$stage
 	run mkdir -p "$stage/bin"
 	if [ "$DRY_RUN" = 1 ] && [ ! -d "$VDIR/src" ]; then
 		say "note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below"
@@ -340,7 +489,110 @@ EOF
 	fi
 	run rm -rf "$VDIR/$m"
 	run mv "$stage" "$VDIR/$m"
+	CLEAN=
 	run rm -rf "$target"
+}
+
+# The kind of the version directory $1 (as SHARE/current names it: versions/<name>): container, source, or nothing
+# when there is none.
+kind_of() {
+	[ -n "$1" ] && [ -d "$SHARE/$1" ] || return 0
+	if [ "$(cat "$SHARE/$1/KIND" 2>/dev/null)" = container ]; then echo container; else echo source; fi
+}
+
+# A version directory's name as people read it: v1.10-container is "v1.10 (container)".
+shown() {
+	case "$1" in
+	*-container) echo "${1%-container} (container)" ;;
+	*) echo "$1" ;;
+	esac
+}
+
+# The terms beside every pull of the image; the text is the one published with the image.
+license_notice() {
+	cat <<EOF
+
+Salient Data licenses its DGXER contributions under Apache-2.0. By using the NVIDIA components, you agree to the
+NVIDIA container license (https://developer.download.nvidia.com/licenses/NVIDIA_Deep_Learning_Container_License.pdf) and
+applicable CUDA terms (https://docs.nvidia.com/cuda/archive/13.0.3/eula/index.html). Run NVIDIA proprietary software only
+on systems with NVIDIA GPUs. Other components retain their own licenses. See /opt/dgxer/THIRD_PARTY_NOTICES.md and
+/opt/dgxer/SOURCES for details.
+The source code of what is in the image: ${IMAGE%@*}:$1-sources
+
+EOF
+}
+
+# Makes the image $IMAGE (repository@digest) of release $1 present: pulls it unless it is, and names it
+# REPOSITORY:<release>, so that Docker's cleanup of unnamed images does not take it.
+get_image() {
+	if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+		say "image: $IMAGE is already here"
+	else
+		license_notice "$1"
+		run docker pull "$IMAGE" ||
+			die "could not pull $IMAGE (offline, or the registry does not have it); the installed version is unchanged"
+	fi
+	run docker tag "$IMAGE" "${IMAGE%@*}:$1" || die "could not name the image; the installed version is unchanged"
+}
+
+# Checks that a container started from $IMAGE sees the GPU.
+check_gpu_in_container() {
+	if [ "$DRY_RUN" = 1 ]; then
+		say "would check: a container started with --gpus all sees the GB10 GPU (nvidia-smi)"
+		return 0
+	fi
+	seen=$(docker run --rm --gpus all --network none --entrypoint nvidia-smi "$IMAGE" --query-gpu=name --format=csv,noheader 2>&1) || :
+	case "$seen" in
+	*GB10*) say "gpu: a container sees the $seen" ;;
+	*) die "a container started with --gpus all does not see the GPU; the installed version is unchanged. Check the NVIDIA Container Toolkit. Docker said: $seen" ;;
+	esac
+}
+
+# Stops a container install; cleanup removes its unfinished stage directory.
+stage_die() { die "$*; the installed version is unchanged"; }
+
+# VDIR holds this release's whole container install, of this image.
+container_complete() {
+	[ -f "$VDIR/qwen4/COMPLETE" ] && [ -x "$VDIR/qwen4/bin/dgxer" ] && [ "$(cat "$VDIR/IMAGE" 2>/dev/null)" = "$IMAGE" ]
+}
+
+# Copies the host's files out of the image into a stage directory, checks the dgxer command against the image's own
+# label, and moves the stage to VDIR. The layout below VDIR is a source install's: src/ (the image's host files),
+# qwen4/bin/dgxer and qwen4/COMPLETE, so that the install.sh of an older release can roll back to it. KIND and IMAGE
+# tell the dgxer command what it is.
+install_container() {
+	if container_complete; then
+		say "install: $VERSION is already installed ($VDIR)"
+		return 0
+	fi
+	stage=$SHARE/versions/.stage-$VERSION-container
+	run rm -rf "$stage"
+	[ "$DRY_RUN" = 1 ] || CLEAN=$stage
+	run mkdir -p "$stage/src" "$stage/qwen4/bin"
+	if [ "$DRY_RUN" = 1 ]; then
+		say "would copy: /opt/dgxer/host of the image to $stage/src"
+		say "would check: the dgxer command's sha256 is the one the image's label states"
+		say "would write: $stage/KIND, $stage/IMAGE and $stage/qwen4/COMPLETE"
+	else
+		# To a file first: a pipe would hide a copy that stops part-way. The files need no GPU.
+		docker run --rm --runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --entrypoint tar "$IMAGE" \
+			-C /opt/dgxer/host -ch . >"$stage/host.tar" || stage_die "could not copy the host files out of the image"
+		tar -x -f "$stage/host.tar" -C "$stage/src" || stage_die "could not unpack the image's host files"
+		rm -f "$stage/host.tar"
+		want=$(docker image inspect -f '{{index .Config.Labels "dgxer.bin.dgxer.sha256"}}' "$IMAGE" 2>/dev/null) || want=
+		got=$(sha256sum "$stage/src/bin/dgxer" 2>/dev/null | awk '{ print $1 }')
+		[ -n "$got" ] && [ "$got" = "$want" ] ||
+			stage_die "the dgxer command copied out of the image has sha256 ${got:-none}, and the image's label states ${want:-none}"
+		is=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$IMAGE" 2>/dev/null) || is=
+		[ "$is" = "$VERSION" ] || stage_die "the image is release ${is:-unknown}, not $VERSION"
+		cp "$stage/src/bin/dgxer" "$stage/qwen4/bin/dgxer" && chmod 755 "$stage/qwen4/bin/dgxer" ||
+			stage_die "could not copy the dgxer command"
+		{ echo container >"$stage/KIND" && printf '%s\n' "$IMAGE" >"$stage/IMAGE" &&
+			printf '%s %s\n' "$VERSION" "$SHA" >"$stage/qwen4/COMPLETE"; } || stage_die "could not write $stage"
+	fi
+	run rm -rf "$VDIR"
+	run mv "$stage" "$VDIR"
+	CLEAN=
 }
 
 # Points SHARE/current at VDIR (and SHARE/previous at the old current) with atomic renames.
@@ -348,7 +600,7 @@ switch_to() {
 	new=versions/$1
 	old=$(readlink "$SHARE/current" 2>/dev/null || true)
 	if [ "$old" = "$new" ]; then
-		say "switch: $1 is already the current version"
+		say "switch: $(shown "$1") is already the current version"
 		return 0
 	fi
 	if [ -n "$old" ]; then
@@ -360,12 +612,26 @@ switch_to() {
 }
 
 # Links PREFIX/bin/NAME-MODEL to every binary of every model the version holds, and PREFIX/bin/NAME to the default
-# model's (qwen4 when the version holds it). Removes links into SHARE that point at nothing. Never replaces a file
-# that is not one of these links.
+# model's (qwen4 when the version holds it); of a container install ($2) only PREFIX/bin/dgxer. Then removes the links
+# into SHARE that point at nothing. Never replaces a file that is not one of these links.
 link_bins() {
 	vdir=$SHARE/versions/$1
 	VDIR=$vdir
 	run mkdir -p "$BIN"
+	if [ "$2" = container ]; then
+		link "$SHARE/current/qwen4/bin/dgxer" "$BIN/dgxer"
+	else
+		link_models
+	fi
+	for f in "$BIN"/*; do
+		[ -L "$f" ] || continue
+		case "$(readlink "$f")" in
+		"$SHARE"/*) [ -e "$f" ] || run rm -f "$f" ;;
+		esac
+	done
+}
+
+link_models() {
 	# The models the version holds; a dry run adds the ones it would have built.
 	models=
 	for m in qwen4 qwen38; do
@@ -387,12 +653,6 @@ link_bins() {
 			if [ "$m" = "$default" ]; then link "$SHARE/current/$m/bin/$n" "$BIN/$n"; fi
 		done
 	done
-	for f in "$BIN"/*; do
-		[ -L "$f" ] || continue
-		case "$(readlink "$f")" in
-		"$SHARE"/*) [ -e "$f" ] || run rm -f "$f" ;;
-		esac
-	done
 }
 
 # True when $1 is free for a link: absent, or one of this script's links into SHARE.
@@ -405,15 +665,20 @@ ours_or_free() {
 	fi
 }
 
-# Before any build or switch: every link this install will make must be free, so a run never stops half-switched.
+# Before any build, pull or switch: every link this install ($1: its kind) will make must be free, so a run never
+# stops half-switched.
 check_bin_conflicts() {
-	names=$(bin_list | awk '{ print $4 }')
 	taken=
-	for n in $names; do
-		for f in "$BIN/$n" "$BIN/$n-qwen4" "$BIN/$n-qwen38"; do
-			ours_or_free "$f" || taken="$taken $f"
+	if [ "$1" = container ]; then
+		ours_or_free "$BIN/dgxer" || taken=" $BIN/dgxer"
+	else
+		names=$(bin_list | awk '{ print $4 }')
+		for n in $names; do
+			for f in "$BIN/$n" "$BIN/$n-qwen4" "$BIN/$n-qwen38"; do
+				ours_or_free "$f" || taken="$taken $f"
+			done
 		done
-	done
+	fi
 	[ -z "$taken" ] || die "these exist and were not installed by this script; move them away, then run again:$taken"
 }
 
@@ -426,15 +691,23 @@ next_steps() {
 	vdir=$SHARE/versions/$1
 	say ""
 	if [ "$DRY_RUN" = 1 ]; then
-		say "Dry run finished; nothing was changed. Without --dry-run this installs dgxer $1 in $vdir, linked from $BIN."
+		say "Dry run finished; nothing was changed. Without --dry-run this installs dgxer $(shown "$1") in $vdir, linked from $BIN."
 		return 0
 	fi
-	say "dgxer $1 is installed in $vdir, linked from $BIN."
+	say "dgxer $(shown "$1") is installed in $vdir, linked from $BIN."
 	case ":$PATH:" in
 	*":$BIN:"*) ;;
 	*) say "Add $BIN to PATH, for example: export PATH=\"$BIN:\$PATH\"" ;;
 	esac
-	if [ -e "$BIN/dgxer" ] || grep -qs '[[:space:]]dgxer$' "$vdir/src/tools/install-bins.txt"; then
+	if [ "$2" = container ]; then
+		say "The servers run in the container image $IMAGE."
+	fi
+	if has_setup; then
+		say "Next, on a terminal: it asks which models to run, then downloads, prepares and starts them:"
+		say "  dgxer setup"
+		say "Or without a question:"
+		say "  dgxer setup --yes --recipe qwen4"
+	elif [ -e "$BIN/dgxer" ] || grep -qs '[[:space:]]dgxer$' "$vdir/src/tools/install-bins.txt"; then
 		say "Next: prepare the weights and serve them as the README's quickstart shows ($vdir/src/README.md)."
 		say "To see the settings each configuration uses:"
 		say "  dgxer recipe list"
@@ -445,6 +718,53 @@ next_steps() {
 	fi
 	say "Give each request \"max_tokens\": 2048 or more: at the default reasoning effort, thinking counts toward max_tokens."
 	say "This script downloaded no model."
+}
+
+# The installed release has dgxer setup (from v1.10 on).
+has_setup() { [ -x "$BIN/dgxer" ] && "$BIN/dgxer" setup --help >/dev/null 2>&1; }
+
+# This script's parent is this install's dgxer command: dgxer update runs it.
+run_by_dgxer() {
+	real=$(cd -P "$SHARE" 2>/dev/null && pwd) || return 1
+	case "$(readlink "/proc/$PPID/exe" 2>/dev/null)" in
+	"$real"/versions/*/*/bin/dgxer*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# The last step of an install: dgxer setup in place of this script, when somebody can answer it or --yes and --recipe
+# answer everything. Else it prints what to do next. An update never starts it.
+finish() {
+	if [ "$DRY_RUN" = 1 ]; then
+		next_steps "$1" "$2"
+		[ "$NO_SETUP" = 1 ] || say "From v1.10 on it then starts dgxer setup, when there is a terminal to ask on."
+		return 0
+	fi
+	if [ "$NO_SETUP" = 1 ] || run_by_dgxer || ! has_setup; then
+		next_steps "$1" "$2"
+		return 0
+	fi
+	if [ "$YES" = 1 ] && [ -n "$RECIPES" ]; then
+		in=/dev/null
+	elif [ "$YES" = 0 ] && [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+		in=/dev/tty
+	else
+		next_steps "$1" "$2"
+		# The return code is 0, because the install is complete. So the last line says what is not.
+		say "This run set up no model and started no server. Next, on a terminal: dgxer setup"
+		return 0
+	fi
+	say "dgxer $(shown "$1") is installed in $SHARE/versions/$1, linked from $BIN."
+	say ""
+	set -- setup
+	[ "$YES" = 0 ] || set -- "$@" --yes
+	for r in $RECIPES; do set -- "$@" --recipe "$r"; done
+	if [ "$NEW_GROUP" = 1 ]; then
+		cmd="exec env DGXER_SETUP_NEW_GROUP=1 $(quote "$BIN/dgxer")"
+		for a in "$@"; do cmd="$cmd $(quote "$a")"; done
+		exec sg docker -c "$cmd" <"$in"
+	fi
+	exec "$BIN/dgxer" "$@" <"$in"
 }
 
 # The processes running a binary from this install (pid and path), read from /proc. The one exception is this
@@ -461,10 +781,51 @@ running_servers() {
 	done
 }
 
-# Installing, rolling back and uninstalling all refuse while a binary from this install is running.
+# The images of this prefix's container installs, one repository@digest a line.
+installed_images() {
+	for f in "$SHARE"/versions/*-container/IMAGE; do
+		if [ -f "$f" ]; then cat "$f"; fi
+	done | sort -u
+}
+
+# The running dgxer containers of those images. A container keeps running whatever this script does to the files, but
+# the command that started it would be gone or changed.
+running_containers() {
+	images=$(installed_images)
+	[ -n "$images" ] && command -v docker >/dev/null 2>&1 || return 0
+	docker ps --no-trunc --filter label=dgxer.run --format '{{.Image}} {{.Names}}' 2>/dev/null | while read -r image name; do
+		case "
+$images
+" in
+		*"
+$image
+"*) say "container $name: $image" ;;
+		esac
+	done
+}
+
+# Installing, rolling back and uninstalling all refuse while a server from this install is running.
 refuse_if_running() {
 	busy=$(running_servers)
 	[ -z "$busy" ] || die "stop the dgxer processes running from $SHARE first, then run again: $busy"
+	# Without the group, docker ps fails and shows no server.
+	[ -z "$(installed_images)" ] || needs_docker_group || :
+	busy=$(running_containers)
+	[ -z "$busy" ] || die "stop the dgxer servers of this install first (dgxer stop), then run again: $busy"
+}
+
+# The folders under /data and the home that dgxer prepare filled, one "SIZE PATH" a line.
+weights_folders() {
+	case "${XDG_DATA_HOME:-}" in
+	/*) data=$XDG_DATA_HOME ;;
+	*) data=$HOME/.local/share ;;
+	esac
+	for d in "${DGXER_INSTALL_DATA:-/data}"/dgxer-weights* "$data"/dgxer-weights*; do
+		if [ -f "$d/weights.env" ] || [ -d "$d/prepare" ]; then
+			size=$(du -sh "$d" 2>/dev/null | awk 'NR == 1 { print $1 }') || size=
+			say "${size:-?} $d"
+		fi
+	done
 }
 
 do_uninstall() {
@@ -477,6 +838,7 @@ do_uninstall() {
 		return 0
 	fi
 	confirm "Remove $SHARE and its links in $BIN?" || die "not uninstalled"
+	images=$(installed_images)
 	for f in "$BIN"/*; do
 		[ -L "$f" ] || continue
 		case "$(readlink "$f")" in
@@ -484,6 +846,15 @@ do_uninstall() {
 		esac
 	done
 	run rm -rf "$SHARE"
+	if [ -n "$images" ]; then
+		say "These container images stay; docker image ls --digests ${images%%@*} shows their names, and docker image rm removes them:"
+		say "$images"
+	fi
+	weights=$(weights_folders)
+	if [ -n "$weights" ]; then
+		say "These prepared weights stay (a folder that you chose yourself is not listed); delete them when you no longer need them:"
+		say "$weights"
+	fi
 	if [ "$DRY_RUN" = 1 ]; then
 		say "Dry run finished; nothing was removed."
 		return 0
@@ -494,6 +865,17 @@ do_uninstall() {
 do_rollback() {
 	prev=$(readlink "$SHARE/previous" 2>/dev/null) || die "no previous version to roll back to"
 	[ -d "$SHARE/$prev" ] || die "the previous version $SHARE/$prev is gone"
+	# Everything that can be missing is checked before the switch.
+	[ -f "$SHARE/$prev/qwen4/COMPLETE" ] || [ -f "$SHARE/$prev/qwen38/COMPLETE" ] ||
+		die "the previous version $SHARE/$prev is not complete; nothing was changed"
+	kind=$(kind_of "$prev")
+	if [ "$kind" = container ]; then
+		IMAGE=$(cat "$SHARE/$prev/IMAGE" 2>/dev/null) || IMAGE=
+		[ -n "$IMAGE" ] || die "$SHARE/$prev/IMAGE names no image; nothing was changed"
+		command -v docker >/dev/null 2>&1 || die "docker was not found, and $(shown "${prev#versions/}") needs it; nothing was changed"
+		rel=${prev#versions/}
+		get_image "${rel%-container}"
+	fi
 	cur=$(readlink "$SHARE/current" 2>/dev/null || true)
 	run ln -sfn "$prev" "$SHARE/.current.tmp"
 	run mv -Tf "$SHARE/.current.tmp" "$SHARE/current"
@@ -501,33 +883,63 @@ do_rollback() {
 		run ln -sfn "$cur" "$SHARE/.previous.tmp"
 		run mv -Tf "$SHARE/.previous.tmp" "$SHARE/previous"
 	fi
-	link_bins "${prev#versions/}"
+	link_bins "${prev#versions/}" "$kind"
+	to=$(shown "${prev#versions/}") from=$(shown "${cur#versions/}")
 	if [ "$DRY_RUN" = 1 ]; then
-		say "Dry run finished; nothing was changed. Without --dry-run this switches to ${prev#versions/}${cur:+ (from ${cur#versions/})}."
+		say "Dry run finished; nothing was changed. Without --dry-run this switches to $to${cur:+ (from $from)}."
 		return 0
 	fi
-	say "Rolled back to ${prev#versions/}${cur:+ (from ${cur#versions/})}."
+	say "Rolled back to $to${cur:+ (from $from)}."
 }
 
 main() {
 	set -eu
+	CLEAN=
+	# A signal ends the script through exit, so that cleanup runs in every shell.
+	trap cleanup EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 	minimums
 	REPO_URL_DEFAULT=$(repo_url_default)
 	VERSION=
 	PREFIX=${HOME:?HOME is not set}/.local
-	MODEL=qwen4
+	MODEL=
+	KIND=
 	YES=0
 	DRY_RUN=0
+	NO_SETUP=0
+	RECIPES=
+	NEW_GROUP=0
+	JOINED=0
 	ACTION=install
 	REPO_URL=${DGXER_REPO_URL:-$REPO_URL_DEFAULT}
+	# The line that repeats this run, with its options: without them it could install where an uninstall was meant.
+	again="curl -fsSL https://dgxer.com/install.sh | sh"
+	[ $# = 0 ] || again="$again -s --"
+	for a in "$@"; do
+		case "$a" in
+		'' | *[!A-Za-z0-9._=/-]*) a=$(quote "$a") ;;
+		esac
+		again="$again $a"
+	done
 	while [ $# -gt 0 ]; do
 		case "$1" in
+		--container | --from-source)
+			case "$KIND" in
+			'' | "${1#--}") KIND=${1#--} ;;
+			*) die "--container and --from-source exclude each other" ;;
+			esac
+			;;
 		--version=*) VERSION=${1#*=} ;;
 		--version) VERSION=${2:?--version needs a value}; shift ;;
 		--prefix=*) PREFIX=${1#*=} ;;
 		--prefix) PREFIX=${2:?--prefix needs a value}; shift ;;
 		--model=*) MODEL=${1#*=} ;;
 		--model) MODEL=${2:?--model needs a value}; shift ;;
+		--recipe=*) RECIPES="$RECIPES ${1#*=}" ;;
+		--recipe) RECIPES="$RECIPES ${2:?--recipe needs a value}"; shift ;;
+		--no-setup) NO_SETUP=1 ;;
 		--yes | -y) YES=1 ;;
 		--dry-run) DRY_RUN=1 ;;
 		--uninstall) ACTION=uninstall ;;
@@ -537,6 +949,10 @@ main() {
 		esac
 		shift
 	done
+	# Under sudo, HOME is root's, and so would be everything installed. SUDO_USER first: id runs only when it is set.
+	if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [ "$(id -u)" = 0 ]; then
+		die "do not run this with sudo: it would install into root's home. Run it as $SUDO_USER: $again"
+	fi
 	case "$PREFIX" in
 	/*) PREFIX=${PREFIX%/} ;;
 	*) die "--prefix must be an absolute path (got '$PREFIX')" ;;
@@ -544,12 +960,30 @@ main() {
 	BIN=$PREFIX/bin
 	SHARE=$PREFIX/share/dgxer
 	[ "$DRY_RUN" = 1 ] && say "dry run: nothing will be changed"
-	refuse_if_running
-	case "$ACTION" in
-	uninstall) do_uninstall; exit 0 ;;
-	rollback) do_rollback; exit 0 ;;
+	[ -z "$KIND" ] || [ "$ACTION" = install ] || die "--$KIND chooses what to install; it does not go with --$ACTION"
+	case "$RECIPES" in
+	*[!A-Za-z0-9._\ -]*) die "--recipe takes a recipe's name (got '$RECIPES')" ;;
 	esac
-	case "$MODEL" in
+	[ -z "$RECIPES" ] || [ "$NO_SETUP" = 0 ] || die "--recipe is for dgxer setup, and --no-setup leaves that out"
+	case "$ACTION" in
+	uninstall) refuse_if_running; do_uninstall; exit 0 ;;
+	rollback) refuse_if_running; do_rollback; exit 0 ;;
+	esac
+	case "$KIND" in
+	container) ;;
+	from-source) KIND=source ;;
+	*)
+		KIND=$(kind_of "$(readlink "$SHARE/current" 2>/dev/null)")
+		if [ "$KIND" = source ]; then
+			say "$PREFIX holds a source install, so this builds from source (--container switches to the prebuilt container)"
+		fi
+		KIND=${KIND:-container}
+		;;
+	esac
+	if [ "$KIND" = container ] && [ -n "$MODEL" ]; then
+		say "note: --model $MODEL has no effect on a container install: the image serves every model"
+	fi
+	case "${MODEL:=qwen4}" in
 	qwen4 | qwen38) MODELS=$MODEL ;;
 	both) MODELS="qwen4 qwen38" ;;
 	*) die "--model must be qwen4, qwen38 or both (got '$MODEL')" ;;
@@ -559,19 +993,57 @@ main() {
 		die "--version must look like vX.Y.Z (got '$VERSION')"
 	fi
 	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1"
+	if [ "$KIND" = container ]; then
+		main_container
+	else
+		main_source
+	fi
+}
+
+# The release that runs already is not touched, so its servers may go on.
+refuse_unless_current() {
+	[ "$(readlink "$SHARE/current" 2>/dev/null)" = "versions/$name" ] && container_complete || refuse_if_running
+}
+
+main_container() {
+	digest=$(pinned_digest "$VERSION") ||
+		die "release $VERSION has no container install in this script (they start with v1.10); add --from-source to build it on this machine"
+	IMAGE=${DGXER_IMAGE_REPO:-$(image_repo_default)}@$digest
+	name=$VERSION-container
+	VDIR=$SHARE/versions/$name
+	refuse_unless_current
+	say "installing dgxer $VERSION (prebuilt container) into $PREFIX"
+	preflight_container
+	# Docker answers only now, so only now it shows the servers that run.
+	[ "$JOINED" = 0 ] || refuse_unless_current
+	check_bin_conflicts container
+	say "This will: pull the image (under 1 GB), copy the dgxer command to $VDIR and link it in $BIN."
+	sudo_line="It uses no sudo."
+	[ "$JOINED" = 0 ] || sudo_line="Nothing more needs sudo."
+	say "$sudo_line Models come later, and only after dgxer setup has shown you what it will do."
+	get_image "$VERSION"
+	check_gpu_in_container
+	install_container
+	switch_to "$name"
+	link_bins "$name" container
+	finish "$name" container
+}
+
+main_source() {
 	VDIR=$SHARE/versions/$VERSION
+	refuse_if_running
 	say "installing dgxer $VERSION ($MODELS) into $PREFIX"
-	preflight
+	preflight_source
 	ensure_rust
 	check_remote_tag
 	fetch_source
-	check_bin_conflicts
+	check_bin_conflicts source
 	for m in $MODELS; do
 		build_model "$m"
 	done
 	switch_to "$VERSION"
-	link_bins "$VERSION"
-	next_steps "$VERSION"
+	link_bins "$VERSION" source
+	finish "$VERSION" source
 }
 
 main "$@"

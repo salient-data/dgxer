@@ -32,4 +32,5 @@ would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-weights <W>/
 would run: ln -sfn <W>/opt/dgxer/share/dgxer/current/qwen38/bin/dgx-weights <W>/opt/dgxer/bin/dgx-weights
 
 Dry run finished; nothing was changed. Without --dry-run this installs dgxer v1.9 in <W>/opt/dgxer/share/dgxer/versions/v1.9, linked from <W>/opt/dgxer/bin.
+From v1.10 on it then starts dgxer setup, when there is a terminal to ask on.
 rc=0

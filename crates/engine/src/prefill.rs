@@ -25,15 +25,20 @@
 //!    next mixer's norm in one pass, so y_moe never reaches DRAM; DGX_HC_FUSE=0 splits them)
 //! final mixer + lm_head               the last row only, decode kernels
 //! ```
-//! The dense GEMMs quantise activations to FP8 per row per 128 inputs (one
-//! E4M3 scale per group, amax / 448) and read the decode path's packed FP8 weights through TMA. The
-//! routed experts run W4A16 by default on Qwen4 builds (BF16 activations; the `moe_w4a16` setting,
-//! `DGX_MOE_W4A16`, read by `dgx_moe::prefill::w4a16_setting`) and W4A4 by default on Qwen3.8 or when
-//! that setting is off (activations quantised to NVFP4 with the
-//! checkpoint's input_scale as the global scale), so W4A4 prefill
-//! differs from the W4A16 decode experts by that rounding. The sequence state (GDN slots, conv windows, KV
-//! and indexer caches, PLE history and reader context) ends exactly as the
-//! decode path leaves it, so [`Engine::step`] continues from the new position.
+//! A row that prefill writes is not equal to the row that decode writes for the same token. Two roundings
+//! separate them:
+//!
+//! - The dense GEMMs quantise activations to FP8 per row per 128 inputs (one E4M3 scale per group, amax / 448)
+//!   and read the decode path's packed FP8 weights through TMA. The decode kernels read BF16 activations on the
+//!   same weights. With a bf16 dense pack, prefill reads BF16 activations too.
+//! - The routed experts run W4A16 by default on Qwen4 builds (BF16 activations, as decode; the `moe_w4a16`
+//!   setting, `DGX_MOE_W4A16`, read by `dgx_moe::prefill::w4a16_setting`) and W4A4 by default on Qwen3.8 or when
+//!   that setting is off (activations quantised to NVFP4 with the checkpoint's input_scale as the global scale).
+//!
+//! So a lane restored from a finished turn, whose reply rows decode wrote, continues from a state that differs
+//! from a cold prefill of the same tokens. The layout and the positions of the sequence state (GDN slots, conv
+//! windows, KV and indexer caches, PLE history and reader context) are those the decode path leaves, so
+//! [`Engine::step`] continues from the new position.
 use std::collections::HashMap;
 
 use dgx_gpu::{DeviceBuffer, Function, LaunchConfig, args, memtrace, sys::CUdeviceptr};

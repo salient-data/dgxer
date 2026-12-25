@@ -1,0 +1,6 @@
+dry run: nothing will be changed
+installing dgxer v90.2 (prebuilt container) into <W>/home/.local
+install.sh: requirement: Docker does not know the NVIDIA runtime. Install the NVIDIA Container Toolkit, then: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker
+install.sh: to build dgxer on this machine without Docker, add --from-source
+install.sh: 1 requirement(s) not met; nothing was changed
+rc=1

@@ -256,7 +256,7 @@ printf '{\n  "recipe": "qwen4",\n  "pid": %s,\n  "exe": "%s",\n  "host": "127.0.
 check10 record "" 2 "names a live server (pid $P_REC" || ok10=0
 rm -f "$TMP/state/dgxer/run/qwen4.json"
 "$TMP/b10/dgx-serve-cuda-t10" 300 & P_NAT=$!
-check10 native "" 2 "a dgxer server runs natively (pid $P_NAT" || ok10=0
+check10 native "" 2 "a dgxer server process is running (pid $P_NAT" || ok10=0
 kill "$P_REC" "$P_NAT" 2>/dev/null; wait "$P_REC" "$P_NAT" 2>/dev/null
 check10 none-after "" 0 "no dgxer server is live" || ok10=0
 (( ok10 )) && pass T10 "--check-servers refuses a labelled container, the legacy name, a live run record and a native dgx-serve-cuda; passes none and a stale record"

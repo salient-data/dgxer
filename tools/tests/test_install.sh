@@ -27,10 +27,10 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/dgxer-install-test.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 RESULTS=$WORK/results
 : >"$RESULTS"
-REAL_TOOLS="sh awk sed grep head dirname mkdir ln mv rm cat cp chmod readlink ls env tr sort"
-# The commands a dry run may call: the read-only host checks, git ls-remote, and git rev-parse/status on an
-# existing clone. Anything else fails the case.
-ALLOWED='^(uname|nvidia-smi|nvcc|df) |^git ls-remote |^git -C [^ ]* (rev-parse HEAD|status --porcelain)$'
+REAL_TOOLS="sh awk sed grep head dirname mkdir ln mv rm cat cp chmod readlink ls env tr sort tar sha256sum du date"
+# The commands a dry run may call: the read-only host checks, git ls-remote, git rev-parse/status on an existing
+# clone, and Docker's read-only queries. Anything else fails the case.
+ALLOWED='^(uname|nvidia-smi|nvcc|df) |^git ls-remote |^git -C [^ ]* (rev-parse HEAD|status --porcelain)$|^docker (info|ps|image inspect) '
 
 # Cases run in subshells (for their environment), so results go to a file.
 pass() { echo pass >>"$RESULTS"; echo "ok   $1"; }
@@ -40,7 +40,10 @@ bad() { echo fail >>"$RESULTS"; echo "FAIL $1: $2"; }
 setup_stubs() {
 	C=$1
 	mkdir -p "$C/path" "$C/cuda/bin" "$C/home"
-	for t in $REAL_TOOLS; do ln -s "$(command -v "$t")" "$C/path/$t"; done
+	for t in $REAL_TOOLS; do
+		case " ${NO_STUBS:-} " in *" $t "*) continue ;; esac
+		ln -s "$(command -v "$t")" "$C/path/$t"
+	done
 	stub() { # name, body
 		case " ${NO_STUBS:-} " in *" $1 "*) return 0 ;; esac
 		f=$C/path/$1
@@ -54,9 +57,91 @@ setup_stubs() {
 	stub df 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo "/dev/nvme0n1p2 3900000000 3400000000 ${STUB_DISK_KB:-438000000} 89% /"'
 	stub git 'case "$1" in -C) case "$3" in rev-parse) echo "${STUB_SRC_HEAD:-}" ;; esac ;; ls-remote) case "${STUB_TAG_SHA:-pinned}" in none) exit 0 ;; pinned) case "$3" in *v1.9*) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; *v1.8*) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; *v1.7*) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; *v1.6*) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; *v1.5*) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; *v1.4*) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac ;; *) s=$STUB_TAG_SHA ;; esac; printf "%s\t%s\n" "$s" "$3" ;; esac'
 	for t in curl cc cargo sudo rustup; do stub "$t" 'exit 0'; done
+	docker_stub
 	[ "${STUB_RUSTUP:-}" = 1 ] || rm -f "$C/path/rustup"
 	printf 'MemTotal:       %s kB\n' "${STUB_MEM_KB:-125000000}" >"$C/meminfo"
 	: >"$C/log"
+}
+
+# The two releases of the container cases and their made-up commits and image digests. No real release has them, so
+# these cases do not change when a release is pinned.
+T1=v90.1 T2=v90.2
+C1=1111111111111111111111111111111111111111 C2=2222222222222222222222222222222222222222
+D1=sha256:$(printf '1%.0s' $(seq 64)) D2=sha256:$(printf '2%.0s' $(seq 64))
+REPO=ghcr.io/salient-data/dgxer
+# install.sh with those two releases pinned and v90.2 as its default.
+SCRIPT_C=$WORK/install-with-test-releases.sh
+awk -v t1=$T1 -v t2=$T2 -v c1=$C1 -v c2=$C2 -v d1="$D1" -v d2="$D2" '
+	/^default_version\(\)/ { print "default_version() { echo " t2 "; }"; next }
+	/^pinned_sha\(\) \{/ { a = c1; b = c2 }
+	/^pinned_digest\(\) \{/ { a = d1; b = d2 }
+	{ print }
+	a != "" && /^\tcase "\$1" in$/ { print "\t" t2 ") echo " b " ;;\n\t" t1 ") echo " a " ;;"; a = "" }
+' "$INSTALL" >"$SCRIPT_C"
+
+# A docker for the case in $C. It logs every call. The images it holds are the lines of $C/images, its running
+# containers the lines "IMAGE NAME" of $C/ps, and `run ... tar` writes the tar of $C/hostfiles. STUB_DOCKER=down: no
+# daemon; =group: it answers only what sg runs. STUB_SIGNAL=HUP|INT|TERM breaks off the copy with it. STUB_RUNTIMES=runc, STUB_PULL=fail, STUB_CTR_GPU, STUB_TAR=cut, STUB_LABEL_SHA and STUB_LABEL_VERSION change
+# one answer each.
+docker_stub() {
+	case " ${NO_STUBS:-} " in *" docker "*) return 0 ;; esac
+	mkdir -p "$C/hostfiles/bin" "$C/hostfiles/tools"
+	cat >"$C/hostfiles/bin/dgxer" <<'STUB'
+#!/bin/sh
+case "$*" in
+"setup --help") ;;
+setup*) echo "setup got: $* group=${DGXER_SETUP_NEW_GROUP:-}" ;;
+*) echo "dgxer from the image" ;;
+esac
+STUB
+	chmod 755 "$C/hostfiles/bin/dgxer"
+	echo 'the installer of the image' >"$C/hostfiles/install.sh"
+	: >"$C/images"
+	: >"$C/ps"
+	cat >"$C/path/docker" <<'STUB'
+#!/bin/sh
+D=${0%/path/docker}
+echo "docker $*" >>"$D/log"
+[ "${STUB_DOCKER:-up}" = up ] || [ "$STUB_DOCKER${IN_SG:-}" = group1 ] || { echo "permission denied while trying to connect to the Docker daemon socket" >&2; exit 1; }
+for last; do :; done
+case "$1 $2" in
+"info --format")
+	case "$3" in
+	*ServerVersion*) echo 29.1.3 ;;
+	*Runtimes*)
+		if [ "${STUB_RUNTIMES:-}" = runc ]; then echo '{"runc":{"path":"runc"}}'
+		else echo '{"nvidia":{"path":"nvidia-container-runtime"},"runc":{"path":"runc"}}'; fi ;;
+	*DockerRootDir*) echo /var/lib/docker ;;
+	esac ;;
+"image inspect")
+	grep -qxF "$last" "$D/images" || { echo "Error: No such image: $last" >&2; exit 1; }
+	case "$*" in
+	*dgxer.bin.dgxer.sha256*) echo "${STUB_LABEL_SHA:-$(sha256sum "$D/hostfiles/bin/dgxer" | awk '{ print $1 }')}" ;;
+	*image.version*)
+		if [ -n "${STUB_LABEL_VERSION:-}" ]; then echo "$STUB_LABEL_VERSION"
+		else case "$last" in *@sha256:1*) echo v90.1 ;; *@sha256:2*) echo v90.2 ;; esac; fi ;;
+	esac ;;
+"pull "*)
+	[ "${STUB_PULL:-}" != fail ] || { echo "Error response from daemon: manifest unknown" >&2; exit 1; }
+	echo "$2" >>"$D/images" ;;
+"tag "*) grep -qxF "$2" "$D/images" || exit 1; echo "$3" >>"$D/images" ;;
+"ps "*) cat "$D/ps" ;;
+"run "*)
+	case "$*" in
+	*nvidia-smi*) echo "${STUB_CTR_GPU:-NVIDIA GB10}" ;;
+	*" tar "*)
+		if [ -n "${STUB_SIGNAL:-}" ]; then
+			tar -C "$D/hostfiles" -c . | head -c 700
+			# Ctrl-C reaches the whole process group; HUP and TERM go to the script alone.
+			if [ "$STUB_SIGNAL" = INT ]; then kill -INT 0; else kill -"$STUB_SIGNAL" "$PPID"; fi
+			exit 0
+		fi
+		if [ "${STUB_TAR:-}" = cut ]; then tar -C "$D/hostfiles" -c . | head -c 700; echo "unexpected EOF" >&2; exit 1; fi
+		tar -C "$D/hostfiles" -c . ;;
+	esac ;;
+esac
+STUB
+	chmod +x "$C/path/docker"
 }
 
 # A prior install under $1/home/.local, as install.sh lays it out: versions given in $SEED_VERSIONS (each with the
@@ -122,18 +207,21 @@ check() {
 	fi
 	before=$(snapshot "$C/home")
 	if [ "${PARENT_DGXER:-}" = 1 ]; then
-		set -- "$par" -c '/bin/sh "$0" "$@"; rc=$?; exit $rc' "$INSTALL" "$@"
+		set -- "$par" -c '/bin/sh "$0" "$@"; rc=$?; exit $rc' "${SCRIPT:-$INSTALL}" "$@"
 	elif [ -n "${PIPE:-}" ]; then
 		# As `curl ... | sh -s -- ARGS`: the script arrives on stdin.
-		set -- /bin/sh -c 'cat "$0" | /bin/sh -s -- "$@"' "$INSTALL" "$@"
+		set -- /bin/sh -c 'cat "$0" | /bin/sh -s -- "$@"' "${SCRIPT:-$INSTALL}" "$@"
 	else
 		# shellcheck disable=SC2086 # RUN may be "busybox ash"
-		set -- ${RUN:-/bin/sh} "$INSTALL" "$@"
+		set -- ${RUN:-/bin/sh} "${SCRIPT:-$INSTALL}" "$@"
 	fi
+	if [ -n "${DOCKER_HAS:-}" ]; then echo "$DOCKER_HAS" >>"$C/images"; fi
+	if [ -n "${DOCKER_PS:-}" ]; then echo "$DOCKER_PS" >>"$C/ps"; fi
 	rc=0
 	out=$(cd "$C" && env -i HOME="$C/home" PATH="$C/path" CUDA_HOME="$C/cuda" \
-		DGXER_INSTALL_MEMINFO="$C/meminfo" STUB_LOG="$C/log" STUB_OS="${STUB_OS:-}" STUB_ARCH="${STUB_ARCH:-}" \
+		DGXER_INSTALL_MEMINFO="$C/meminfo" DGXER_INSTALL_DATA="$C/data" STUB_LOG="$C/log" STUB_OS="${STUB_OS:-}" STUB_ARCH="${STUB_ARCH:-}" \
 		STUB_GPU="${STUB_GPU:-}" STUB_DRIVER="${STUB_DRIVER:-}" STUB_NVCC="${STUB_NVCC:-}" \
+		STUB_DOCKER="${STUB_DOCKER:-up}" STUB_RUNTIMES="${STUB_RUNTIMES:-}" \
 		STUB_DISK_KB="${STUB_DISK_KB:-}" STUB_TAG_SHA="${STUB_TAG_SHA:-}" STUB_SRC_HEAD="${STUB_SRC_HEAD:-}" "$@" 2>&1) || rc=$?
 	if [ -n "$spid" ]; then kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; fi
 	out=$(printf '%s\nrc=%s\n' "$out" "$rc" | sed -e "s#$WORK/$name#<W>#g" -e 's/pid [0-9][0-9]*/pid <PID>/g')
@@ -157,41 +245,44 @@ check() {
 
 mkdir -p "$GOLDEN"
 
-# The plans.
-check dry-default 0 --dry-run
-check dry-both-v1.1 0 --dry-run --model both --version v1.1
-check dry-qwen38-prefix 0 --dry-run --model=qwen38 --prefix "$WORK/dry-qwen38-prefix/opt/dgxer/"
-(RUN=/usr/bin/dash GOLD=dry-default check dry-default-dash 0 --dry-run)
+# The plans of a source install. (Container installs: the section "Container installs" below.)
+check dry-default 0 --dry-run --from-source
+check dry-both-v1.1 0 --dry-run --from-source --model both --version v1.1
+check dry-qwen38-prefix 0 --dry-run --from-source --model=qwen38 --prefix "$WORK/dry-qwen38-prefix/opt/dgxer/"
+(RUN=/usr/bin/dash GOLD=dry-default check dry-default-dash 0 --dry-run --from-source)
 # (busybox ash is not used: it runs its own df, awk and uname applets ahead of PATH, so the stubs do not apply.)
-(RUN="/bin/bash --posix" GOLD=dry-default check dry-default-bash-posix 0 --dry-run)
-(PIPE=1 GOLD=dry-default check dry-default-piped 0 --dry-run)
+(RUN="/bin/bash --posix" GOLD=dry-default check dry-default-bash-posix 0 --dry-run --from-source)
+(PIPE=1 GOLD=dry-default check dry-default-piped 0 --dry-run --from-source)
 check help 0 --help
-(NO_STUBS=cargo check dry-no-rust-yes 0 --dry-run --yes)
-(NO_STUBS=cargo check dry-no-rust-ask 0 --dry-run)
+(NO_STUBS=cargo check dry-no-rust-yes 0 --dry-run --from-source --yes)
+(NO_STUBS=cargo check dry-no-rust-ask 0 --dry-run --from-source)
 
 # Preflight refusals: each names the missing requirement; none changes anything.
-(STUB_ARCH=x86_64 check refuse-x86 1 --dry-run)
-(STUB_OS=Darwin STUB_ARCH=arm64 check refuse-darwin 1 --dry-run)
-(NO_STUBS=nvidia-smi check refuse-no-driver 1 --dry-run)
-(STUB_GPU="NVIDIA H100 80GB HBM3" check refuse-not-gb10 1 --dry-run)
-(STUB_DRIVER=575.51.03 check refuse-driver-low 1 --dry-run)
-(STUB_NVCC=12.8 check refuse-nvcc-low 1 --dry-run)
-(NO_STUBS=nvcc check refuse-no-nvcc 1 --dry-run)
-(STUB_DISK_KB=10485760 check refuse-disk-low 1 --dry-run)
-(STUB_DISK_KB=23068672 check dry-disk-22g-one-model 0 --dry-run)
-(STUB_DISK_KB=23068672 check refuse-disk-22g-both 1 --dry-run --model both)
-(STUB_MEM_KB=67108864 check refuse-mem-low 1 --dry-run)
-(NO_STUBS="git curl cc" check refuse-no-tools 1 --dry-run)
-(STUB_ARCH=x86_64 NO_STUBS="nvidia-smi nvcc git" STUB_MEM_KB=8000000 STUB_DISK_KB=1000 check refuse-everything 1 --dry-run)
+(STUB_ARCH=x86_64 check refuse-x86 1 --dry-run --from-source)
+(STUB_OS=Darwin STUB_ARCH=arm64 check refuse-darwin 1 --dry-run --from-source)
+(NO_STUBS=nvidia-smi check refuse-no-driver 1 --dry-run --from-source)
+(STUB_GPU="NVIDIA H100 80GB HBM3" check refuse-not-gb10 1 --dry-run --from-source)
+(STUB_DRIVER=575.51.03 check refuse-driver-low 1 --dry-run --from-source)
+(STUB_NVCC=12.8 check refuse-nvcc-low 1 --dry-run --from-source)
+(NO_STUBS=nvcc check refuse-no-nvcc 1 --dry-run --from-source)
+(STUB_DISK_KB=10485760 check refuse-disk-low 1 --dry-run --from-source)
+(STUB_DISK_KB=23068672 check dry-disk-22g-one-model 0 --dry-run --from-source)
+(STUB_DISK_KB=23068672 check refuse-disk-22g-both 1 --dry-run --from-source --model both)
+(STUB_MEM_KB=67108864 check refuse-mem-low 1 --dry-run --from-source)
+(NO_STUBS="git curl cc" check refuse-no-tools 1 --dry-run --from-source)
+(STUB_ARCH=x86_64 NO_STUBS="nvidia-smi nvcc git" STUB_MEM_KB=8000000 STUB_DISK_KB=1000 check refuse-everything 1 --dry-run --from-source)
 
 # Arguments and the pinned source.
 check refuse-unknown-version 1 --dry-run --version v9.9.9
 check refuse-bad-version 1 --dry-run --version 1.2
-check refuse-bad-model 1 --dry-run --model qwen5
+check refuse-bad-model 1 --dry-run --from-source --model qwen5
 check refuse-relative-prefix 1 --dry-run --prefix opt
 check refuse-unknown-option 1 --dry-run --force
-(STUB_TAG_SHA=0000000000000000000000000000000000000000 check refuse-tag-moved 1 --dry-run)
-(STUB_TAG_SHA=none check refuse-tag-missing 1 --dry-run)
+check refuse-both-kinds 1 --dry-run --container --from-source
+check refuse-kind-with-rollback 1 --dry-run --container --rollback
+check refuse-no-container-release 1 --dry-run --version v1.9
+(STUB_TAG_SHA=0000000000000000000000000000000000000000 check refuse-tag-moved 1 --dry-run --from-source)
+(STUB_TAG_SHA=none check refuse-tag-missing 1 --dry-run --from-source)
 
 # Against a prior install (seeded by this harness, not by install.sh).
 (SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 check dry-upgrade 0 --dry-run --version v1.1.1)
@@ -222,7 +313,7 @@ if [ -z "$claims" ]; then pass dry-claims-nothing; else bad dry-claims-nothing "
 C=$WORK/refuse-foreign-file
 mkdir -p "$C/home/.local/bin"
 echo mine >"$C/home/.local/bin/dgx-serve"
-check refuse-foreign-file 1 --dry-run
+check refuse-foreign-file 1 --dry-run --from-source
 
 # Real runs (no --dry-run) in one scratch HOME, with a git that clones by writing a fake tree and a cargo that
 # builds by writing a script that prints its name and DGX_MODEL. No network: curl, sudo and rustup must never be
@@ -239,6 +330,7 @@ clone)
 	tag=; prev=
 	for a; do [ "$prev" = --branch ] && tag=$a; prev=$a; done
 	case "$tag" in v1.9) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; v1.8) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; v1.7) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; v1.6) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; v1.5) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; v1.4) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; v1.3) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; v1.2) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; v1.1.1) s=a491300bdb06bb209f59301f891763befed982a7 ;; v1.1) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
+	[ -z "${STUB_CLONE_CUT:-}" ] || { mkdir -p "$dest/.git"; echo "fatal: early EOF" >&2; exit 128; }
 	mkdir -p "$dest/.git" && echo "${STUB_CLONE_SHA:-$s}" > "$dest/.git/HEAD_SHA" && echo "$tag" > "$dest/TAG" ;;
 ls-remote)
 	case "$3" in *v1.9*) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; *v1.8*) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; *v1.7*) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; *v1.6*) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; *v1.5*) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; *v1.4*) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
@@ -263,9 +355,14 @@ real() {
 	shift 2
 	: >"$R/log"
 	rc=0
-	out=$(cd "$R/home" && env -i HOME="$R/home" PATH="$R/path" CUDA_HOME="$R/cuda" DGXER_INSTALL_MEMINFO="$R/meminfo" \
-		STUB_LOG="$R/log" STUB_CLONE_SHA="${STUB_CLONE_SHA:-}" STUB_CARGO_FAIL="${STUB_CARGO_FAIL:-}" \
-		STUB_CARGO_FAIL_MODEL="${STUB_CARGO_FAIL_MODEL:-}" "$SETSID" -w /bin/sh "$INSTALL" "$@" 2>&1) || rc=$?
+	# A shell cannot trap a signal that was ignored when it started, as in a background run of these tests.
+	# shellcheck disable=SC2086 # RUN may be "/bin/bash --posix"
+	out=$(cd "$R/home" && env -i --default-signal=HUP,INT,TERM SUDO_USER="${STUB_SUDO_USER:-}" STUB_SIGNAL="${STUB_SIGNAL:-}" \
+		STUB_CLONE_CUT="${STUB_CLONE_CUT:-}" HOME="$R/home" PATH="$R/path" CUDA_HOME="$R/cuda" DGXER_INSTALL_MEMINFO="$R/meminfo" \
+		DGXER_INSTALL_DATA="$R/data" DGXER_INSTALL_DOCKER_SOCK="$R/docker.sock" STUB_GROUPS="${STUB_GROUPS:-ada}" STUB_LOG="$R/log" STUB_CLONE_SHA="${STUB_CLONE_SHA:-}" STUB_CARGO_FAIL="${STUB_CARGO_FAIL:-}" \
+		STUB_CARGO_FAIL_MODEL="${STUB_CARGO_FAIL_MODEL:-}" STUB_DOCKER="${STUB_DOCKER:-up}" STUB_PULL="${STUB_PULL:-}" \
+		STUB_CTR_GPU="${STUB_CTR_GPU:-}" STUB_TAR="${STUB_TAR:-}" STUB_LABEL_SHA="${STUB_LABEL_SHA:-}" \
+		STUB_LABEL_VERSION="${STUB_LABEL_VERSION:-}" "$SETSID" -w ${RUN:-/bin/sh} "${SCRIPT:-$INSTALL}" "$@" 2>&1) || rc=$?
 	printf '%s\n' "$out" >"$R/out"
 	if [ "$rc" != "$want" ]; then
 		bad "$name" "exit $rc, want $want"; printf '%s\n' "$out" | sed 's/^/     | /' | tail -15
@@ -305,7 +402,7 @@ mkdir -p "$B"
 ln -s /usr/bin/true "$B/someone-elses-tool"
 echo keep >"$B/a-regular-file"
 
-if real real-fresh 0 --yes --version v1.1; then
+if real real-fresh 0 --yes --from-source --version v1.1; then
 	expect real-fresh-current is_link_to "$S/current" versions/v1.1
 	expect real-fresh-no-previous no_dir "$S/previous"
 	expect real-fresh-complete test -f "$S/versions/v1.1/qwen4/COMPLETE"
@@ -342,6 +439,7 @@ if (STUB_CARGO_FAIL=dgx-serve-cuda STUB_CARGO_FAIL_MODEL=qwen38 real real-build-
 	expect real-build-fails-current-unchanged is_link_to "$S/current" versions/v1.1
 	expect real-build-fails-links-unchanged test "$(snapshot "$B")" = "$bin_before"
 	expect real-build-fails-no-model no_dir "$S/versions/v1.1.1/qwen38"
+	expect real-build-fails-no-stage no_dir "$S/versions/v1.1.1/.stage-qwen38"
 	expect real-build-fails-message grep -q 'build of dgx-serve-cuda failed; the installed version is unchanged' "$R/out"
 fi
 if real real-uninstall-no-tty 1 --uninstall; then
@@ -353,11 +451,315 @@ if real real-uninstall 0 --yes --uninstall; then
 	expect real-uninstall-keeps-foreign-link is_link_to "$B/someone-elses-tool" /usr/bin/true
 	expect real-uninstall-keeps-file test -f "$B/a-regular-file"
 fi
-if (STUB_CLONE_SHA=1111111111111111111111111111111111111111 real real-clone-moved 1 --yes --version v1.1); then
+if (STUB_CLONE_SHA=1111111111111111111111111111111111111111 real real-clone-moved 1 --yes --from-source --version v1.1); then
 	expect real-clone-moved-no-src no_dir "$S/versions/v1.1/src"
 	expect real-clone-moved-no-tmp no_dir "$S/versions/v1.1/src.tmp"
 	expect real-clone-moved-no-current no_dir "$S/current"
 fi
+
+if (STUB_CLONE_CUT=1 real real-clone-cut 128 --yes --from-source --version v1.1); then
+	expect real-clone-cut-no-tmp no_dir "$S/versions/v1.1/src.tmp"
+fi
+
+# A dry run makes no stage directory, so it removes none. This one stops after build_model has named its stage (the
+# prefix holds a space), and the stage of an earlier run stays.
+kept="$R/a b/share/dgxer/versions/v1.1/.stage-qwen4"
+mkdir -p "$kept"
+if real real-dry-broken-off 1 --dry-run --from-source --version v1.1 --prefix "$R/a b"; then
+	expect real-dry-broken-off-where grep -qF "contains whitespace" "$R/out"
+	expect real-dry-broken-off-keeps-stage test -d "$kept"
+fi
+rm -rf "$R/a b"
+
+# Container installs: the plan and the refusals (dry runs, against golden files), then real runs in one scratch HOME.
+SCRIPT=$SCRIPT_C
+IMG1=$REPO@$D1 IMG2=$REPO@$D2
+check ctr-dry-default 0 --dry-run
+(PIPE=1 GOLD=ctr-dry-default check ctr-dry-default-piped 0 --dry-run)
+(RUN="/bin/bash --posix" GOLD=ctr-dry-default check ctr-dry-default-bash-posix 0 --dry-run)
+(DOCKER_HAS=$IMG2 check ctr-dry-image-here 0 --dry-run)
+check ctr-dry-model-note 0 --dry-run --model both
+(NO_STUBS=docker check ctr-refuse-no-docker 1 --dry-run)
+(STUB_DOCKER=down check ctr-refuse-no-daemon 1 --dry-run)
+(STUB_RUNTIMES=runc check ctr-refuse-no-toolkit 1 --dry-run)
+(STUB_DISK_KB=2097152 check ctr-refuse-disk-low 1 --dry-run)
+(STUB_MEM_KB=67108864 check ctr-refuse-mem-low 1 --dry-run)
+(STUB_DRIVER=575.51.03 check ctr-refuse-driver-low 1 --dry-run)
+(NO_STUBS="curl tar sha256sum" check ctr-refuse-no-tools 1 --dry-run)
+(STUB_ARCH=x86_64 NO_STUBS="nvidia-smi curl docker" STUB_MEM_KB=8000000 check ctr-refuse-everything 1 --dry-run)
+# A source install stays one when nobody says otherwise, as when an older `dgxer update` calls this script.
+(STUB_TAG_SHA=$C2 SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 check ctr-dry-source-stays 0 --dry-run --version $T2 --model qwen4)
+(SEED_VERSIONS=v1.1 SEED_CURRENT=v1.1 check ctr-dry-source-to-container 0 --dry-run --container)
+C=$WORK/ctr-refuse-foreign-file
+mkdir -p "$C/home/.local/bin"
+echo mine >"$C/home/.local/bin/dgxer"
+check ctr-refuse-foreign-file 1 --dry-run
+
+R=$WORK/ctr
+C=$R
+setup_stubs "$R"
+real_stubs "$R"
+S=$R/home/.local/share/dgxer
+B=$R/home/.local/bin
+V1=$S/versions/$T1-container V2=$S/versions/$T2-container
+says() { grep -qF -- "$1" "$R/out"; }
+silent() { ! grep -qF -- "$1" "$R/out"; }
+called() { [ "$(grep -c "^docker $1" "$R/log")" = "$2" ]; }
+before() { # the first line holding $1 stands before the first line holding $2
+	a=$(grep -nF "$1" "$R/out" | head -n 1) b=$(grep -nF "$2" "$R/out" | head -n 1)
+	[ -n "$a" ] && [ -n "$b" ] && [ "${a%%:*}" -lt "${b%%:*}" ]
+}
+# The whole state of the scratch install: a failed run must leave it as it was.
+state() { snapshot "$S" 2>/dev/null; snapshot "$B" 2>/dev/null; }
+
+# A root login, and a root shell from sudo, which is refused before anything is written. This id stand-in logs nothing.
+as_uid() { printf '#!/bin/sh\n[ "$1" = -u ] && echo %s\n' "$1" >"$R/path/id" && chmod +x "$R/path/id"; }
+as_uid 0
+if (STUB_SUDO_USER=ada real ctr-sudo-refused 1); then
+	expect ctr-sudo-refused-line says "do not run this with sudo: it would install into root's home. Run it as ada: curl -fsSL https://dgxer.com/install.sh | sh"
+	expect ctr-sudo-refused-line-short silent "| sh -s"
+	expect ctr-sudo-refused-nothing-written no_dir "$S"
+	expect ctr-sudo-refused-nothing-called test -z "$(cat "$R/log")"
+fi
+if (STUB_SUDO_USER=ada real ctr-sudo-refused-options 1 --uninstall --prefix "$R/a b"); then
+	expect ctr-sudo-refused-options-line says "Run it as ada: curl -fsSL https://dgxer.com/install.sh | sh -s -- --uninstall --prefix '$R/a b'"
+fi
+if real ctr-root-login 0 --dry-run; then expect ctr-root-login-goes-on says "Dry run finished"; fi
+if (STUB_SUDO_USER=root real ctr-sudo-from-root 0 --dry-run); then expect ctr-sudo-from-root-goes-on says "Dry run finished"; fi
+as_uid 1000
+if (STUB_SUDO_USER=ada real ctr-sudo-to-user 0 --dry-run); then expect ctr-sudo-to-user-goes-on says "Dry run finished"; fi
+rm "$R/path/id"
+
+# The one download the script makes itself takes https and TLS 1.2 or newer only.
+rm "$R/path/cargo"
+if (SCRIPT=$INSTALL real curl-https-only 0 --dry-run --from-source --version v1.1); then
+	expect curl-https-only-rustup says "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs"
+fi
+real_stubs "$R"
+# Comments and the published one-line command, which stays short, are not calls.
+plain_curl=$(grep -E 'curl +-' "$INSTALL" | grep -v '^[[:space:]]*#' | grep -vF 'curl -fsSL https://dgxer.com/install.sh' |
+	grep -vF -- "--proto '=https' --tlsv1.2" || true)
+expect curl-every-call test -z "$plain_curl"
+
+if real ctr-fresh 0 --version $T1; then
+	expect ctr-fresh-current is_link_to "$S/current" "versions/$T1-container"
+	expect ctr-fresh-image test "$(cat "$V1/IMAGE")" = "$IMG1"
+	expect ctr-fresh-kind test "$(cat "$V1/KIND")" = container
+	expect ctr-fresh-complete test "$(cat "$V1/qwen4/COMPLETE")" = "$T1 $C1"
+	expect ctr-fresh-host-files test -f "$V1/src/install.sh"
+	expect ctr-fresh-no-tar no_dir "$V1/host.tar"
+	expect ctr-fresh-runs runs_as "$B/dgxer" "dgxer from the image"
+	expect ctr-fresh-one-link test "$(ls "$B")" = dgxer
+	expect ctr-fresh-pull-by-digest called "pull $IMG1\$" 1
+	expect ctr-fresh-release-tag grep -qxF "$REPO:$T1" "$R/images"
+	expect ctr-fresh-plan-first before "This will: pull the image (under 1 GB)" "+ docker pull"
+	expect ctr-fresh-plan-before-files before "This will:" "+ mkdir"
+	expect ctr-fresh-plan-paths says "copy the dgxer command to $V1 and link it in $B."
+	expect ctr-fresh-plan-no-sudo says "It uses no sudo. Models come later"
+	expect ctr-fresh-notice-first before "By using the NVIDIA components, you agree to the" "+ docker pull"
+	expect ctr-fresh-sources says "$REPO:$T1-sources"
+	expect ctr-fresh-no-build cargo_calls 0
+	expect ctr-fresh-no-git test -z "$(grep '^git ' "$R/log")"
+	expect ctr-fresh-no-leftovers no_leftovers
+fi
+if real ctr-rerun 0 --version $T1; then
+	expect ctr-rerun-no-pull called "pull " 0
+	expect ctr-rerun-no-run-of-tar called "run .* tar " 0
+fi
+s0=$(state)
+# Every step before the switch may fail; none of them changes the installed version or leaves files behind.
+fails() { # NAME WANTED-MESSAGE
+	expect "$1-message" says "$2"
+	expect "$1-unchanged" test "$(state)" = "$s0"
+}
+if (STUB_PULL=fail real ctr-pull-fails 1); then fails ctr-pull-fails "could not pull $IMG2"; fi
+if (STUB_CTR_GPU="Failed to initialize NVML" real ctr-no-gpu 1); then fails ctr-no-gpu "does not see the GPU"; fi
+if (STUB_TAR=cut real ctr-copy-cut 1); then fails ctr-copy-cut "could not copy the host files"; fi
+if (STUB_LABEL_SHA=0000 real ctr-wrong-sha 1); then fails ctr-wrong-sha "label states 0000"; fi
+if (STUB_LABEL_VERSION=v90.9 real ctr-wrong-release 1); then fails ctr-wrong-release "the image is release v90.9, not $T2"; fi
+# Broken off in the copy: the exit code names the signal, the stage is gone and the old version is current.
+broken_off() { # NAME EXIT-CODE SIGNAL
+	if (STUB_SIGNAL=$3 real "$1" "$2"); then
+		expect "$1-no-stage" no_dir "$S/versions/.stage-$T2-container"
+		expect "$1-unchanged" test "$(state)" = "$s0"
+	fi
+}
+broken_off ctr-hup-in-copy 129 HUP
+broken_off ctr-int-in-copy 130 INT
+broken_off ctr-term-in-copy 143 TERM
+(RUN="/bin/bash --posix" broken_off ctr-int-in-copy-bash-posix 130 INT)
+(RUN="/bin/bash --posix" broken_off ctr-term-in-copy-bash-posix 143 TERM)
+echo "$IMG1 dgxer-qwen4" >"$R/ps"
+if real ctr-running 1; then fails ctr-running "container dgxer-qwen4: $IMG1"; fi
+if real ctr-running-rollback 1 --rollback; then fails ctr-running-rollback "stop the dgxer servers of this install first"; fi
+if real ctr-running-uninstall 1 --yes --uninstall; then fails ctr-running-uninstall "stop the dgxer servers of this install first"; fi
+# A container of another install's image does not stop anything.
+echo "$REPO@sha256:3333 dgxer-qwen38" >"$R/ps"
+# The runs that failed after their pull left the new image on the machine; without it the upgrade must pull.
+grep -vxF "$IMG2" "$R/images" >"$R/images.new" || :
+mv "$R/images.new" "$R/images"
+if real ctr-upgrade 0; then
+	expect ctr-upgrade-current is_link_to "$S/current" "versions/$T2-container"
+	expect ctr-upgrade-previous is_link_to "$S/previous" "versions/$T1-container"
+	expect ctr-upgrade-pull called "pull $IMG2\$" 1
+fi
+: >"$R/ps"
+if real ctr-rollback 0 --rollback; then
+	expect ctr-rollback-current is_link_to "$S/current" "versions/$T1-container"
+	expect ctr-rollback-no-pull called "pull " 0
+	expect ctr-rollback-runs runs_as "$B/dgxer" "dgxer from the image"
+	expect ctr-rollback-says says "Rolled back to $T1 (container) (from $T2 (container))."
+fi
+# The previous version's image is gone: pulled again by the digest the install recorded, not one from the pin table.
+grep -vF "$D2" "$R/images" >"$R/images.new" || true
+mv "$R/images.new" "$R/images"
+s0=$(state)
+if (STUB_PULL=fail real ctr-rollback-pull-fails 1 --rollback); then fails ctr-rollback-pull-fails "could not pull $IMG2"; fi
+if (SCRIPT=$INSTALL real ctr-rollback-repull 0 --rollback); then
+	expect ctr-rollback-repull-pulls called "pull $IMG2\$" 1
+	expect ctr-rollback-repull-current is_link_to "$S/current" "versions/$T2-container"
+fi
+rm "$V1/qwen4/COMPLETE"
+s0=$(state)
+if real ctr-rollback-incomplete 1 --rollback; then fails ctr-rollback-incomplete "is not complete"; fi
+# Prepared weights at both default places, one of them unfinished, and a folder of that name that holds none.
+WH=$R/home/.local/share/dgxer-weights-qwen4 WD=$R/data/dgxer-weights
+mkdir -p "$WH/packed" "$WD/prepare" "$R/data/dgxer-weights-empty"
+head -c 3000000 /dev/zero >"$WH/packed/w.dgxw"
+echo MODEL_REV=x >"$WH/weights.env"
+w0=$(snapshot "$WH"; snapshot "$R/data")
+if real ctr-uninstall 0 --yes --uninstall; then
+	expect ctr-uninstall-keeps-weights test "$(snapshot "$WH"; snapshot "$R/data")" = "$w0"
+	expect ctr-uninstall-lists-home-weights grep -Eq "^(2\.9|3\.0)M $WH\$" "$R/out"
+	expect ctr-uninstall-lists-data-weights grep -Eq "^[0-9.]+K? $WD\$" "$R/out"
+	expect ctr-uninstall-lists-no-empty-folder silent dgxer-weights-empty
+	expect ctr-uninstall-gone no_dir "$S"
+	expect ctr-uninstall-link-gone no_dir "$B/dgxer"
+	expect ctr-uninstall-lists-1 says "$IMG1"
+	expect ctr-uninstall-lists-2 says "$IMG2"
+	expect ctr-uninstall-removes-no-image test -z "$(grep -E '^docker (image rm|rmi|image prune|system)' "$R/log")"
+fi
+
+# The hand-over to dgxer setup. The image's stand-in for dgxer prints what setup was called with.
+if real ctr-setup-no-tty 0; then
+	expect ctr-setup-no-tty-not-started silent "setup got:"
+	expect ctr-setup-no-tty-last-line test "$(tail -n 1 "$R/out")" = "This run set up no model and started no server. Next, on a terminal: dgxer setup"
+	expect ctr-setup-no-tty-says-next says "  dgxer setup --yes --recipe qwen4"
+fi
+if real ctr-setup-yes-alone 0 --yes; then expect ctr-setup-yes-alone-not-started silent "setup got:"; fi
+if real ctr-setup-yes-recipe 0 --yes --recipe qwen4 --recipe=qwen38; then
+	expect ctr-setup-yes-recipe-args says "setup got: setup --yes --recipe qwen4 --recipe qwen38 group="
+fi
+if real ctr-setup-bad-recipe 1 --yes --recipe 'a;b'; then expect ctr-setup-bad-recipe-says says "--recipe takes a recipe's name"; fi
+if real ctr-setup-recipe-no-setup 1 --recipe qwen4 --no-setup; then expect ctr-setup-recipe-no-setup-says says "--no-setup leaves that out"; fi
+# A server of the release that is current already does not stop a second run; its files stay as they are.
+echo "$IMG2 dgxer-qwen4" >"$R/ps"
+s0=$(state)
+if real ctr-again-beside-server 0; then expect ctr-again-beside-server-unchanged test "$(state)" = "$s0"; fi
+: >"$R/ps"
+
+# The same with a terminal, from script(1), which types $ANSWERS. sudo is a stand-in that records its call.
+tty_run() { # NAME WANT_RC ARGS...
+	name=$1 want=$2
+	shift 2
+	: >"$R/log"
+	cat >"$R/run.sh" <<EOF
+cd "$R/home" && exec env -i HOME="$R/home" PATH="$R/path" DGXER_INSTALL_MEMINFO="$R/meminfo" DGXER_INSTALL_DATA="$R/data" \
+	DGXER_INSTALL_DOCKER_SOCK="$R/docker.sock" STUB_LOG="$R/log" STUB_DOCKER="${STUB_DOCKER:-up}" STUB_GROUPS="${STUB_GROUPS:-ada}" \
+	/bin/sh "$SCRIPT" $*
+EOF
+	rc=0
+	out=$(printf "${ANSWERS:-}" | script -qec "/bin/sh $R/run.sh" /dev/null 2>&1) || rc=$?
+	printf '%s\n' "$out" | tr -d '\r' >"$R/out"
+	[ "$rc" = "$want" ] || { bad "$name" "exit $rc, want $want"; sed 's/^/     | /' "$R/out" | tail -15; return 1; }
+}
+sudo_calls() { [ "$(grep -c '^sudo ' "$R/log")" = "$1" ]; }
+CHANGES=$R/home/.local/state/dgxer/system-changes.jsonl
+if ! command -v script >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+	bad ctr-tty "script(1) and python3 are needed for the cases with a terminal"
+else
+	if tty_run ctr-tty-setup 0; then expect ctr-tty-setup-started says "setup got: setup group="; fi
+	if tty_run ctr-tty-no-setup 0 --no-setup; then expect ctr-tty-no-setup-not-started silent "setup got:"; fi
+	if tty_run ctr-tty-recipe 0 --recipe qwen38; then expect ctr-tty-recipe-args says "setup got: setup --recipe qwen38 group="; fi
+	# Docker runs, and only its group keeps it from answering: a socket that this user cannot write to.
+	python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$R/docker.sock"
+	chmod 000 "$R/docker.sock"
+	printf '#!/bin/sh\necho docker\n' >"$R/path/stat"
+	printf '#!/bin/sh\ncase "$1" in -un) echo ada ;; *) echo "$STUB_GROUPS" ;; esac\n' >"$R/path/id"
+	printf '#!/bin/sh\necho "sg $*" >>"$STUB_LOG"\n[ "$1 $2" = "docker -c" ] || exit 9\nIN_SG=1 exec sh -c "$3"\n' >"$R/path/sg"
+	chmod +x "$R/path/stat" "$R/path/id" "$R/path/sg"
+	if (STUB_DOCKER=group ANSWERS='\n' tty_run ctr-group-enter-is-no 1); then
+		expect ctr-group-enter-is-no-shows says "sudo usermod -aG docker ada"
+		expect ctr-group-enter-is-no-warns says "can become root on this machine"
+		expect ctr-group-enter-is-no-sudo sudo_calls 0
+		expect ctr-group-enter-is-no-record no_dir "$CHANGES"
+	fi
+	if (STUB_DOCKER=group ANSWERS='y\n' tty_run ctr-group-yes-option 1 --yes); then expect ctr-group-yes-option-sudo sudo_calls 0; fi
+	if (STUB_DOCKER=group real ctr-group-no-tty 1); then expect ctr-group-no-tty-says says "does not answer without sudo"; fi
+	if (STUB_DOCKER=group ANSWERS='y\n' tty_run ctr-group-agreed 0); then
+		expect ctr-group-agreed-sudo grep -qx "sudo usermod -aG docker ada" "$R/log"
+		expect ctr-group-agreed-one-sudo sudo_calls 1
+		expect ctr-group-agreed-record grep -Eqx '\{"time":[0-9]+,"change":"docker-group","user":"ada"\}' "$CHANGES"
+		expect ctr-group-agreed-setup says "setup got: setup group=1"
+		expect ctr-group-agreed-plan says "Nothing more needs sudo. Models come later"
+		expect ctr-group-agreed-plan-not-no-sudo silent "It uses no sudo."
+	fi
+	if (STUB_DOCKER=group STUB_GROUPS="ada docker" tty_run ctr-group-joined-before 0 --recipe qwen4); then
+		expect ctr-group-joined-before-sudo sudo_calls 0
+		expect ctr-group-joined-before-setup says "setup got: setup --recipe qwen4 group=1"
+	fi
+	# A shell from before the user joined the group must still see the servers that run.
+	echo "$IMG2 dgxer-qwen4" >"$R/ps"
+	s0=$(state)
+	if (STUB_DOCKER=group STUB_GROUPS="ada docker" real ctr-group-running-uninstall 1 --yes --uninstall); then
+		fails ctr-group-running-uninstall "container dgxer-qwen4: $IMG2"
+	fi
+	if (STUB_DOCKER=group STUB_GROUPS="ada docker" real ctr-group-running-other-release 1 --version $T1); then
+		fails ctr-group-running-other-release "container dgxer-qwen4: $IMG2"
+	fi
+	if (STUB_DOCKER=group ANSWERS='y\n' tty_run ctr-group-agreed-running 1 --version $T1); then
+		fails ctr-group-agreed-running "container dgxer-qwen4: $IMG2"
+	fi
+	: >"$R/ps"
+	rm -f "$R/path/stat" "$R/path/id" "$R/path/sg"
+	rm -rf "$R/docker.sock" "$R/home/.local/state"
+fi
+if real ctr-setup-uninstall 0 --yes --uninstall; then expect ctr-setup-uninstall-gone no_dir "$S"; fi
+
+# Both kinds under one prefix, and v1.9's own script on it (tools/tests/install-v1.9.sh, the script v1.9 was published
+# with): a user may still run that one.
+if real mix-source 0 --yes --from-source --version v1.1 --model both; then
+	expect mix-source-link test -L "$B/dgx-serve-cuda-qwen38"
+fi
+if real mix-to-container 0 --container --version $T1; then
+	expect mix-to-container-current is_link_to "$S/current" "versions/$T1-container"
+	expect mix-to-container-previous is_link_to "$S/previous" versions/v1.1
+	expect mix-to-container-one-link test "$(ls "$B")" = dgxer
+fi
+if real mix-stays-container 0; then
+	expect mix-stays-container-current is_link_to "$S/current" "versions/$T2-container"
+	expect mix-stays-container-no-build cargo_calls 0
+fi
+if real mix-back-to-source 0 --yes --from-source --version v1.1.1 --model qwen38; then
+	expect mix-back-to-source-current is_link_to "$S/current" versions/v1.1.1
+	expect mix-back-to-source-previous is_link_to "$S/previous" "versions/$T2-container"
+	expect mix-back-to-source-no-dgxer no_dir "$B/dgxer"
+fi
+OLD=$ROOT/tools/tests/install-v1.9.sh
+expect mix-v1.9-script test "$(sha256sum "$OLD" | awk '{ print $1 }')" = eadb59f945da259e13a00a163eb726665f5afc16fbfae806aa2488af963c903a
+if (SCRIPT=$OLD real mix-v1.9-rollback-to-container 0 --rollback); then
+	expect mix-v1.9-rollback-to-container-current is_link_to "$S/current" "versions/$T2-container"
+	expect mix-v1.9-rollback-to-container-runs runs_as "$B/dgxer" "dgxer from the image"
+	expect mix-v1.9-rollback-to-container-no-dangling test -z "$(find "$B" -xtype l)"
+fi
+if (SCRIPT=$OLD real mix-v1.9-rollback-to-source 0 --rollback); then
+	expect mix-v1.9-rollback-to-source-current is_link_to "$S/current" versions/v1.1.1
+	expect mix-v1.9-rollback-to-source-runs runs_as "$B/dgx-serve-cuda" "dgx-serve-cuda model=qwen38 tag=v1.1.1"
+fi
+SCRIPT=
+claims=$(grep -lE 'is installed in|^Next: |^Uninstalled|^Rolled back' "$GOLDEN"/ctr-dry-*.out || true)
+if [ -z "$claims" ]; then pass ctr-dry-claims-nothing; else bad ctr-dry-claims-nothing "a dry run speaks as if it had installed: $claims"; fi
+
 outside_after=$(outside "$REAL_HOME")
 if [ "$outside_before" = "$outside_after" ]; then pass "real-outside-unchanged (~/.local/bin, ~/.local/share)"; else
 	bad real-outside-unchanged "the real ~/.local changed:"
@@ -383,16 +785,9 @@ if [ "$cut_bad" = 0 ]; then pass "truncated-download ($((lines - 1)) cut points)
 
 # Optional: the real tags on the public repo still point to the pinned commits.
 if [ "$LIVE" = 1 ]; then
-	(LIVE_GIT=1 check live-ls-remote-v1.9 0 --dry-run --version v1.9)
-	(LIVE_GIT=1 check live-ls-remote-v1.8 0 --dry-run --version v1.8)
-	(LIVE_GIT=1 check live-ls-remote-v1.7 0 --dry-run --version v1.7)
-	(LIVE_GIT=1 check live-ls-remote-v1.6 0 --dry-run --version v1.6)
-	(LIVE_GIT=1 check live-ls-remote-v1.5 0 --dry-run --version v1.5)
-	(LIVE_GIT=1 check live-ls-remote-v1.4 0 --dry-run --version v1.4)
-	(LIVE_GIT=1 check live-ls-remote-v1.3 0 --dry-run --version v1.3)
-	(LIVE_GIT=1 check live-ls-remote-v1.2 0 --dry-run --version v1.2)
-	(LIVE_GIT=1 check live-ls-remote-v1.1.1 0 --dry-run --version v1.1.1)
-	(LIVE_GIT=1 check live-ls-remote-v1.1 0 --dry-run --version v1.1)
+	for v in v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1; do
+		(LIVE_GIT=1 check "live-ls-remote-$v" 0 --dry-run --from-source --version "$v")
+	done
 fi
 
 PASS=$(grep -c pass "$RESULTS" || true)

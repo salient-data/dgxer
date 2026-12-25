@@ -71,7 +71,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, Overloaded, RequestHandle, RequestId, SamplingParams, TokenLogprobs};
+use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, KvPool, Overloaded, RequestHandle, RequestId, SamplingParams, TokenLogprobs};
 use crate::grammar::{GrammarCompiler, GrammarMatcher, GrammarSpec};
 use crate::parser::{Delta, ParseOptions, Parsed, Qwen3Grammar, StreamParser};
 use crate::stop::{Piece, StopFilter};
@@ -437,6 +437,17 @@ pub fn kv_wait_metrics(w: Option<(RequestId, u64)>) -> String {
     )
 }
 
+/// The `/metrics` lines of the KV page pool.
+pub fn kv_pool_metrics(p: KvPool) -> String {
+    let mut s = String::from(
+        "# HELP dgx_kv_pages KV pages of 64 tokens: total; free; evictable (only the prefix cache holds them); promised (reserved for running answers, not used yet); unreserved (free and evictable above the promises).\n# TYPE dgx_kv_pages gauge\n",
+    );
+    for (state, n) in [("total", p.total), ("free", p.free), ("evictable", p.evictable), ("promised", p.promised), ("unreserved", p.unreserved)] {
+        s.push_str(&format!("dgx_kv_pages{{state=\"{state}\"}} {n}\n"));
+    }
+    s
+}
+
 /// The `/metrics` lines of the errors the engine contained.
 pub fn robust_metrics(c: &crate::engine::RobustCounters) -> String {
     format!(
@@ -496,6 +507,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> String {
         st.requests_total.load(Ordering::Relaxed),
         LOGPROB_NONFINITE_TOTAL.load(Ordering::Relaxed),
     ) + &kv_wait_metrics(st.engine.kv_wait())
+        + &st.engine.kv_pool().map_or(String::new(), kv_pool_metrics)
         + &robust_metrics(&st.engine.robust_counters())
         + &crate::stream_budget::metrics_text()
 }
@@ -1240,10 +1252,11 @@ fn reject_unsupported(body: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Tokens of max_tokens kept for a forced tool call after thinking: thinking
-/// ends (only `</think>` is allowed) once fewer than this many are left.
+/// Tokens of max_tokens kept for a constrained answer (a forced tool call, a
+/// JSON schema, any other grammar) after thinking: thinking ends (only
+/// `</think>` is allowed) once fewer than this many are left.
 /// Spec forced-tool-calls-after-thinking, open question 2 (value not final).
-pub(crate) const FORCED_CALL_RESERVE: u32 = 512;
+pub(crate) const CONSTRAINED_RESERVE: u32 = 512;
 
 /// An unforced request's thinking budget is enforced (by a mask) only when it
 /// leaves more than this many tokens below max_tokens. See [`think_cap`].
@@ -1252,21 +1265,21 @@ pub(crate) const UNFORCED_THINK_SLACK: u32 = 256;
 /// The request's thinking cap in tokens, or None for no thinking phase in its
 /// mask:
 /// - thinking off: None.
-/// - a forced tool call: the client's budget, but at most max_tokens less
-///   FORCED_CALL_RESERVE, so the call can complete. The request is a grammar
-///   lane anyway.
-/// - unforced, with a budget: the budget when max_tokens − budget >
+/// - a constrained answer: the client's budget, but at most max_tokens less
+///   CONSTRAINED_RESERVE, so that the request reaches its answer. The request
+///   is a grammar lane anyway.
+/// - free, with a budget: the budget when max_tokens − budget >
 ///   UNFORCED_THINK_SLACK. A masked lane drafts nothing for the whole request,
 ///   so this costs speculative decoding, and only such requests pay it.
 ///   Otherwise None: max_tokens already ends thinking within
 ///   UNFORCED_THINK_SLACK tokens of the budget, and the request keeps drafting.
-/// - unforced, no budget: None (thinking runs to `</think>` or max_tokens).
-pub(crate) fn think_cap(forced: bool, thinking: bool, budget: Option<u32>, max_tokens: u32) -> Option<u32> {
+/// - free, no budget: None (thinking runs to `</think>` or max_tokens).
+pub(crate) fn think_cap(constrained: bool, thinking: bool, budget: Option<u32>, max_tokens: u32) -> Option<u32> {
     if !thinking {
         return None;
     }
-    if forced {
-        let room = max_tokens.saturating_sub(FORCED_CALL_RESERVE);
+    if constrained {
+        let room = max_tokens.saturating_sub(CONSTRAINED_RESERVE);
         return Some(budget.map_or(room, |b| b.min(room)));
     }
     let b = budget?;
@@ -1384,17 +1397,33 @@ impl Outcome {
         matches!(self.stop_reason, Some(Value::String(_))) && sp.in_call()
     }
 
+    /// The token limit or a stop string ended the output inside its last tool call. (`sp` has finished.)
+    pub(crate) fn cut_a_call(&self, sp: &StreamParser) -> bool {
+        self.stop_string_cut_a_call(sp) || (self.finish == FinishReason::Length && sp.in_call())
+    }
+
     /// The error response of a non-streaming request whose generation failed.
     pub(crate) fn api_error(&self) -> Option<ApiError> {
         self.error.as_ref().map(|e| ApiError { status: self.error_status(), message: e.clone(), param: None })
     }
 }
 
+/// A request's stop strings, and whether its output starts with thinking. They apply to the answer: a stop string that the
+/// model writes while it thinks ends nothing, because the client named text of the reply it reads, and ending there would
+/// return no answer at all. Thinking ends at `</think>`, or at a `<tool_call>` written without it, as the parser reads it.
+/// `/v1/completions` returns raw text, so there the stop strings apply from the first token.
+pub(crate) struct Stops {
+    pub(crate) strings: Vec<String>,
+    pub(crate) after_thinking: bool,
+    /// The request offers no tools: a `<tool_call>` is text ([`ParseOptions::no_tools`]) and does not end the thinking.
+    pub(crate) no_tools: bool,
+}
+
 /// Drives one engine request: applies stop strings, feeds released pieces to
 /// `on_piece`, and returns the outcome. `on_piece` returning false (the
 /// client is gone) cancels the request at once, as does dropping the future
 /// (the handle cancels on drop).
-pub(crate) async fn drive(st: &AppState, handle: RequestHandle, stops: Vec<String>, mut on_piece: impl FnMut(Piece) -> bool) -> Outcome {
+pub(crate) async fn drive(st: &AppState, handle: RequestHandle, stops: Stops, mut on_piece: impl FnMut(Piece) -> bool) -> Outcome {
     drive_inner(st, handle, stops, 0, false, |p, _| on_piece(p)).await
 }
 
@@ -1483,7 +1512,7 @@ mod logprob_guard_tests {
 pub(crate) async fn drive_full(
     st: &AppState,
     handle: RequestHandle,
-    stops: Vec<String>,
+    stops: Stops,
     min_tokens: u32,
     on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
 ) -> Outcome {
@@ -1497,7 +1526,7 @@ pub(crate) async fn drive_full(
 pub(crate) async fn drive_stream(
     st: &AppState,
     handle: RequestHandle,
-    stops: Vec<String>,
+    stops: Stops,
     min_tokens: u32,
     on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
 ) -> Outcome {
@@ -1507,13 +1536,14 @@ pub(crate) async fn drive_stream(
 async fn drive_inner(
     st: &AppState,
     mut handle: RequestHandle,
-    stops: Vec<String>,
+    stops: Stops,
     min_tokens: u32,
     keep_logprobs: bool,
     mut on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
 ) -> Outcome {
     let mut det = Detokenizer::new();
-    let mut filter = StopFilter::new(stops);
+    let mut thinking = stops.after_thinking;
+    let mut filter = StopFilter::new(stops.strings, stops.after_thinking);
     let mut out = Outcome { completion_tokens: 0, token_ids: Vec::new(), logprobs: Vec::new(), finish: FinishReason::Length, stop_reason: None, error: None, unavailable: false, bad_grammar: false, cached_tokens: 0 };
     // For each token not yet released, in order, its id and logprobs (None for a token without): a released
     // piece is the next such token, whole or cut by a stop string. Only the tokens the stop filter holds back
@@ -1538,7 +1568,16 @@ async fn drive_inner(
                 unreleased.push_back(logprobs.map(|l| (id, l)));
                 let text = det.push(&st.tok, id);
                 let piece = Piece { id: Some(id), text };
-                let released = if out.completion_tokens < min_tokens as usize { vec![piece] } else { filter.push(piece) };
+                // `</think>` is still thinking; a `<tool_call>` without it is already the answer.
+                thinking &= stops.no_tools || !st.qwen3.is_call_open(id);
+                let released = if thinking {
+                    vec![piece]
+                } else if out.completion_tokens < min_tokens as usize {
+                    filter.pass(piece)
+                } else {
+                    filter.push(piece)
+                };
+                thinking &= !st.qwen3.is_think_close(id);
                 let mut alive = true;
                 for p in released {
                     let lp = unreleased.pop_front().flatten();
@@ -1586,7 +1625,12 @@ async fn drive_inner(
         // lossily (U+FFFD for invalid bytes), so it is not dropped. It goes through the stop filter like
         // any text; it has no token of its own, so it takes no logprobs entry.
         let tail = det.flush(&st.tok);
-        let mut pieces = if tail.is_empty() { Vec::new() } else { filter.push(Piece { id: None, text: tail }) };
+        let tail = Piece { id: None, text: tail };
+        let mut pieces = match tail.text.is_empty() {
+            true => Vec::new(),
+            false if thinking => vec![tail],
+            false => filter.push(tail),
+        };
         if let Some(s) = &filter.matched {
             out.finish = FinishReason::Stop;
             out.stop_reason = Some(json!(s));
@@ -1676,7 +1720,7 @@ fn tool_call_json(c: &crate::parser::ParsedCall, index: Option<usize>) -> Value 
 pub(crate) struct ChatRun {
     pub(crate) prep: ChatPrep,
     pub(crate) handle: RequestHandle,
-    pub(crate) stops: Vec<String>,
+    pub(crate) stops: Stops,
     pub(crate) opt: ParseOptions,
     pub(crate) want_lp: Option<u32>,
     /// `min_tokens`, for [`drive_full`] (0: off).
@@ -1701,16 +1745,15 @@ pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max
     if matches!(prep.tool_choice, ToolChoice::Auto) && one_tool_call(body, &prep) {
         params.stop_token_ids.push(st.grammars.tool_call_end);
     }
-    let stops = stop_strings(body)?;
-    // A forced tool call with thinking on thinks first, then calls: the tool
+    let stops = Stops { strings: stop_strings(body)?, after_thinking: prep.thinking, no_tools: prep.tools.is_empty() };
+    // A constrained request with thinking on thinks first, then answers: the
     // grammar applies from `</think>`. Thinking is capped by think_cap.
     let spec = grammar_spec(body, Some(&prep))?;
-    let forced = matches!(spec, Some(GrammarSpec::NamedTool { .. } | GrammarSpec::AnyTools(_) | GrammarSpec::OneOfTools(_)));
-    let cap = think_cap(forced, prep.thinking, prep.think_budget, params.max_tokens);
+    let cap = think_cap(spec.is_some(), prep.thinking, prep.think_budget, params.max_tokens);
     let bad = ApiError::grammar;
     let grammar = match (spec, cap) {
-        (Some(spec), Some(c)) if forced => Some(st.grammars.compile_after_thinking(&spec, c, params.stop_token_ids.clone()).map_err(bad)?),
-        (Some(spec), _) => Some(st.grammars.compile(&spec).map_err(bad)?),
+        (Some(spec), Some(c)) => Some(st.grammars.compile_after_thinking(&spec, c, params.stop_token_ids.clone()).map_err(bad)?),
+        (Some(spec), None) => Some(st.grammars.compile(&spec).map_err(bad)?),
         (None, Some(c)) => st.grammars.think_cap_only(c),
         (None, None) => None,
     };
@@ -1720,6 +1763,7 @@ pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max
         thinking: prep.thinking,
         tools: prep.tools.clone(),
         suppress_tool_calls: matches!(prep.tool_choice, ToolChoice::None) && !prep.tools.is_empty(),
+        no_tools: prep.tools.is_empty(),
     };
     let want_lp = params.logprobs;
     // The checks above passed; the engine cannot take images yet.
@@ -2022,7 +2066,7 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
         return Err(ApiError::bad_param("prompt must not be empty", "prompt"));
     }
     let params = sampling(&st, &body, prompt.len(), false)?;
-    let stops = stop_strings(&body)?;
+    let stops = Stops { strings: stop_strings(&body)?, after_thinking: false, no_tools: true };
     let grammar = match grammar_spec(&body, None)? {
         Some(spec) => Some(st.grammars.compile(&spec).map_err(ApiError::grammar)?),
         None => None,
@@ -2165,7 +2209,7 @@ async fn detokenize(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw) 
 
 #[cfg(test)]
 mod robust_tests {
-    use super::{StatusCode, health_answer, kv_wait_metrics, robust_metrics, status_lines};
+    use super::{KvPool, StatusCode, health_answer, kv_pool_metrics, kv_wait_metrics, robust_metrics, status_lines};
     use crate::engine::RobustCounters;
 
     #[test]
@@ -2188,6 +2232,20 @@ mod robust_tests {
         assert_eq!(health_answer(true, status_lines(None, Some((7, 12)))).0, StatusCode::OK, "a wait is no failure");
         assert!(kv_wait_metrics(None).ends_with("dgx_kv_wait_seconds 0\n"));
         assert!(kv_wait_metrics(Some((7, 12))).ends_with("dgx_kv_wait_seconds 12\n"));
+    }
+
+    #[test]
+    fn metrics_list_the_page_pool() {
+        let m = kv_pool_metrics(KvPool { total: 100, free: 10, evictable: 50, promised: 25, unreserved: 35 });
+        let lines: Vec<&str> = m.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines, [
+            "dgx_kv_pages{state=\"total\"} 100",
+            "dgx_kv_pages{state=\"free\"} 10",
+            "dgx_kv_pages{state=\"evictable\"} 50",
+            "dgx_kv_pages{state=\"promised\"} 25",
+            "dgx_kv_pages{state=\"unreserved\"} 35",
+        ]);
+        assert_eq!(m.matches("# TYPE dgx_kv_pages gauge\n").count(), 1);
     }
 
     #[test]
@@ -2295,8 +2353,8 @@ mod tool_input_tests {
 
     /// The thinking cap: an unforced budget is masked only
     /// when max_tokens − budget > UNFORCED_THINK_SLACK (one side of the
-    /// boundary each way); a forced call always thinks under a cap that leaves
-    /// FORCED_CALL_RESERVE for the call; thinking off has no cap.
+    /// boundary each way); a constrained answer always follows thinking under a cap
+    /// that leaves CONSTRAINED_RESERVE for it; thinking off has no cap.
     #[test]
     fn think_cap_masks_only_a_budget_that_can_bind() {
         let s = UNFORCED_THINK_SLACK;
@@ -2304,11 +2362,11 @@ mod tool_input_tests {
         assert_eq!(think_cap(false, true, Some(1000), 1000 + s), None, "max_tokens bounds it: drafting kept");
         assert_eq!(think_cap(false, true, None, 4096), None);
         assert_eq!(think_cap(false, false, Some(10), 4096), None);
-        let r = FORCED_CALL_RESERVE;
+        let r = CONSTRAINED_RESERVE;
         assert_eq!(think_cap(true, true, None, 4096), Some(4096 - r));
         assert_eq!(think_cap(true, true, Some(100), 4096), Some(100));
         assert_eq!(think_cap(true, true, Some(4000), 4096), Some(4096 - r));
-        assert_eq!(think_cap(true, true, None, r - 1), Some(0), "no room: only </think>, then the call");
+        assert_eq!(think_cap(true, true, None, r - 1), Some(0), "no room: only </think>, then the answer");
         assert_eq!(think_cap(true, false, None, 4096), None);
     }
 

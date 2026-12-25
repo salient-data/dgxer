@@ -593,11 +593,6 @@ pub fn py_float(s: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok()
 }
 
-/// `int(val)` for an integral finite float, as Python prints it.
-pub fn float_to_int_string(v: f64) -> String {
-    format!("{v:.0}")
-}
-
 #[cfg(test)]
 mod py_tests {
     use super::*;
@@ -729,6 +724,5 @@ mod py_tests {
         assert_eq!(py_float(" .5"), Some(0.5));
         assert!(py_float("inf").unwrap().is_infinite());
         assert_eq!(py_float("1__0"), None);
-        assert_eq!(float_to_int_string(1e20), "100000000000000000000");
     }
 }

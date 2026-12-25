@@ -56,6 +56,7 @@ case "$1 $2" in
   "inspect -f") [[ -s $F/state ]] && {{ cat $F/state; exit 0; }}; echo "Error: No such object: ${{@: -1}}" >&2; exit 1 ;;
 esac
 case "$1" in
+  info) echo 29.1.3; exit 0 ;;
   stop) sed -i 's/^true /false /' $F/state; echo "${{@: -1}}"; exit 0 ;;
   rm) exit 0 ;;
 esac

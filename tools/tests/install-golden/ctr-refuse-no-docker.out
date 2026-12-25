@@ -1,0 +1,6 @@
+dry run: nothing will be changed
+installing dgxer v90.2 (prebuilt container) into <W>/home/.local
+install.sh: requirement: docker was not found: Docker with the NVIDIA Container Toolkit is required (https://docs.docker.com/engine/install/)
+install.sh: to build dgxer on this machine without Docker, add --from-source
+install.sh: 1 requirement(s) not met; nothing was changed
+rc=1

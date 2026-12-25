@@ -1,9 +1,10 @@
-//! When the worker tries the admission of a request that waits for KV pages.
+//! When the worker tries the admission of a request that waits for KV pages, or for the insert check of its last turn.
 //!
 //! The worker's loop spins while rounds run, because the round driver needs its polls. A front request that was
 //! refused for KV pages would be tried again at every pass of the loop, millions of times a second, and each try looks
 //! its prompt up in the prefix cache. A refusal depends only on the scheduler and the queue, so the same try gives the
-//! same answer until one of them changes. [`AdmitGate`] keeps the [`Mark`] of the state that refused, and holds
+//! same answer until one of them changes. A follow-up whose last turn's insert check has not answered waits in the same
+//! way for that answer. [`AdmitGate`] keeps the [`Mark`] of the state that refused, and holds
 //! admission while the mark stays the same.
 //!
 //! The clock is passed in, so the rules are tested on the CPU.
@@ -74,7 +75,7 @@ impl AdmitGate {
         }
     }
 
-    /// Admission ended with a refusal for pages; `mark` is the state after it. `backfill_end`: when backfill closes, if
+    /// Admission ended with a refusal for pages or a wait for an insert check; `mark` is the state after it. `backfill_end`: when backfill closes, if
     /// it is open.
     pub fn refused(&mut self, mark: Mark, now: Instant, backfill_end: Option<Instant>) {
         self.held = Some(Held { mark, tried: now, backfill_end });
@@ -212,6 +213,24 @@ mod tests {
         assert_eq!(gate.wake(Mark { busy: false, ..m }, t0), Some(Wake::Change));
         gate.open();
         assert_eq!(gate.wake(m, t0), Some(Wake::Open));
+    }
+
+    /// The worker's branch for a follow-up of a turn whose insert check is open (worker.rs, `waits_for_pending`).
+    #[test]
+    fn a_follow_up_of_an_open_insert_check_is_tried_once_and_again_at_the_answer() {
+        let (l, _) = Loop::waiting();
+        let (mut gate, t0, mut tries, mut admitted) = (AdmitGate::default(), Instant::now(), 0, None);
+        for i in 0..1000 {
+            let (now, checks) = (t0 + Duration::from_micros(i), usize::from(i < 700));   // the check answers at pass 700
+            let mark = Mark { checks, ..l.mark() };
+            if admitted.is_some() || gate.wake(mark, now).is_none() {
+                continue;
+            }
+            tries += 1;
+            gate.open();
+            if checks > 0 { gate.refused(mark, now, None) } else { admitted = Some(i) }
+        }
+        assert_eq!((tries, admitted), (2, Some(700)), "one try, then one at the first pass after the answer");
     }
 
     #[test]

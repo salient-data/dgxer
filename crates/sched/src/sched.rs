@@ -96,6 +96,26 @@ pub struct Config {
     pub snapshots: u32,
 }
 
+/// The KV page pool in pages ([`Scheduler::pool_use`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolUse {
+    /// The whole pool.
+    pub total: usize,
+    /// Held by nothing.
+    pub free: usize,
+    /// Held only by the prefix cache; they come free when they are needed.
+    pub evictable: usize,
+    /// Reserved for the running lanes' answers and not used yet.
+    pub promised: usize,
+}
+
+impl PoolUse {
+    /// What a new request can still take: free and evictable pages above every promise.
+    pub fn unreserved(&self) -> usize {
+        (self.free + self.evictable).saturating_sub(self.promised)
+    }
+}
+
 /// What the engine does for an admitted request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Admission {
@@ -497,6 +517,11 @@ impl Scheduler {
     /// Pages free now and pages promised to running lanes (for the worker's deferral line and status).
     pub fn pages_free_promised(&self) -> (usize, usize) {
         (self.pages.free_count() as usize, self.promised_except(None))
+    }
+
+    /// How the page pool is used now (the server's `/metrics`).
+    pub fn pool_use(&self) -> PoolUse {
+        PoolUse { total: self.cfg.pages as usize, free: self.pages.free_count() as usize, evictable: self.pages.evictable_count() as usize, promised: self.promised_except(None) }
     }
 
     /// What decides whether a request can be admitted, in a form that is cheap to compare. Take it after a refusal: a

@@ -76,7 +76,7 @@ none -> off, minimal -> low, medium -> high, max -> xhigh`. Qwen3.8 keeps its ow
 `medium`, `high`, `xhigh`, `max`, mapped onto its chat template's levels); any other value is HTTP 400 there too,
 as in v1.
 
-### Thinking before a forced tool call, and thinking budgets
+### Thinking before a constrained answer, and thinking budgets
 
 These rules have no setting. They apply to both models.
 
@@ -85,6 +85,10 @@ These rules have no setting. They apply to both models.
   applies from `</think>`, or from a `<tool_call>` that ends thinking. Thinking stops (only `</think>` is
   allowed) when fewer than 512 tokens of `max_tokens` are left, so the call can complete. With thinking off,
   the grammar applies from the first token, as in v1.
+- **JSON schema, `json_object`, regex, choice and grammar.** With thinking on, the model thinks first and the constraint
+  applies from the token after `</think>`. The answer is exactly what the constraint describes, and the thinking is returned as
+  reasoning. The same 512-token rule ends the thinking. So a request with `max_tokens` of 512 or less answers without
+  thinking. Up to v1.9 the constraint applied to the thinking itself, and such a reply had no answer.
 - **`thinking.budget_tokens` on `/v1/messages`.**
   - It must be an integer of at least 1 and below `max_tokens`. Any other value gets HTTP 400: "set
     budget_tokens below max_tokens, or leave it out".
@@ -97,7 +101,7 @@ These rules have no setting. They apply to both models.
     than one without a budget.
   - When `max_tokens` − `budget_tokens` is 256 or less, `max_tokens` already ends thinking within 256 tokens of
     the budget. That request is not masked and keeps speculative decoding.
-  - A forced tool call is a masked lane in any case. Its thinking stops at the smaller of the budget and the
+  - A constrained request, a forced tool call among them, is a masked lane in any case. Its thinking stops at the smaller of the budget and the
     512-token reserve rule above.
 
 ### Stream budget
@@ -209,141 +213,141 @@ Columns:
 - **Default:** empty means unset; the meaning column says what unset does.
 - **Used by:** `binary` (dgx-serve-cuda reads the value) or `env` (the engine reads the variable).
 - **Variable:** *existing* means it existed before the settings table.
-- **Read at:** the file and line where the value is read.
+- **Read at:** the file where the value is read.
 - **Flags:** the environment variable is always `DGX_` plus the name in capitals.
 
 ### Server and HTTP
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `host` | `--host` | `127.0.0.1` | binary | new | Address the HTTP server binds. | crates/serving/src/bin/dgx-serve-cuda.rs:94 |
-| `port` | `--port` | `8011` | binary | new | TCP port the HTTP server binds (0 to 65535). | dgx-serve-cuda.rs:95 |
-| `checkpoint` | `--checkpoint` | (unset) | binary | existing (`DGX_CHECKPOINT`) | Checkpoint directory (config.json, tokenizer). Unset: the Hugging Face cache snapshot of the built-in revision. | dgx-serve-cuda.rs:96; crates/model/src/lib.rs:55 |
-| `model` | `--model` | `qwen3.8-flash-next` | binary | new | Model name the API reports and accepts. | dgx-serve-cuda.rs:100 |
-| `packed` | `--packed` | (unset) | binary | new | Packed weight file (.dgxw). Unset: `$HOME/.cache/dgxer/qwen38-flash-next.dgxw`. | dgx-serve-cuda.rs:101 |
+| `host` | `--host` | `127.0.0.1` | binary | new | Address the HTTP server binds. | crates/serving/src/bin/dgx-serve-cuda.rs |
+| `port` | `--port` | `8011` | binary | new | TCP port the HTTP server binds (0 to 65535). | dgx-serve-cuda.rs |
+| `checkpoint` | `--checkpoint` | (unset) | binary | existing (`DGX_CHECKPOINT`) | Checkpoint directory (config.json, tokenizer). Unset: the Hugging Face cache snapshot of the built-in revision. | dgx-serve-cuda.rs; crates/model/src/lib.rs |
+| `model` | `--model` | `qwen3.8-flash-next` | binary | new | Model name the API reports and accepts. | dgx-serve-cuda.rs |
+| `packed` | `--packed` | (unset) | binary | new | Packed weight file (.dgxw). Unset: `$HOME/.cache/dgxer/qwen38-flash-next.dgxw`. | dgx-serve-cuda.rs |
 | `chat_template` | `--chat-template` | (unset) | binary | new | Chat template file (Jinja). Unset: `chat_template.jinja` in the checkpoint directory. | dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files) |
 | `tokenizer` | `--tokenizer` | (unset) | binary | new | Tokenizer file (Hugging Face `tokenizer.json` format). Unset: `tokenizer.json` in the checkpoint directory. | dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files) |
 | `qwen4_default_effort` | `--qwen4-default-effort` | `high` | binary | new | Qwen4 only: the reasoning effort (`off`, `low`, `high` or `xhigh`) when a request sets neither `reasoning_effort` nor `enable_thinking`. It is the default on every route: chat completions, Responses and Anthropic messages (there, also when `thinking` is enabled with no effort, unless the default is `off`). A request's own `enable_thinking: false` (Anthropic: `thinking` disabled) still gives off, and a request's own effort always wins. Logged at boot on Qwen4 as `qwen4 default effort <v>`. | dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body) |
-| `qwen4_dense_precision` | `--qwen4-dense-precision` | `fp8` | binary | new | Qwen4 only: the precision of the checkpoint's BF16 weights outside the routed experts: the dense weights and the MTP experts (BF16 in nvidia/Qwen4-35B-NVFP4). `fp8`: both packed to FP8 128x128 blocks, our operator-approved 8-bit compression (today's behaviour). `bf16`: both kept BF16 (the MTP head's dense weights stay FP8), served from a native BF16 dense pack written by `weights cold --dense-bf16-native`. The pack's format must match the setting: a Qwen4 build refuses an FP8 pack under `bf16`, and a BF16 pack under `fp8`, at startup with exit nonzero. Any other value is refused naming it. A Qwen3.8 build accepts and ignores the setting, as it does the other `qwen4_` settings. | crates/serving/src/config.rs (check_qwen4_dense_precision); dgx-serve-cuda.rs (main) |
-| `max_model_len` | `--max-model-len`, `--max-ctx` | `262144` | binary | new | The server's max_model_len and the engine's context per lane. At most the build's kernel ceiling (MAX_CTX in kernels/shapes.def): 262,144 for Qwen3.8; 1,048,576 for Qwen4 since v1.7, 262,144 before. A Qwen4 build holds two sets of kernels: up to 262,144 the server loads those of the shorter context, above it those of the longer one. The start log (`kernels: qwen4 up to 262144 tokens`), `/health`'s `x-dgxer-kernels` header and `dgxer status` name the loaded set. Since v1.4 a larger value stops the server at start with a message naming the limit; before, a release build accepted it. | dgx-serve-cuda.rs:106 |
-| `api_key` | `--api-key` | (unset) | binary | new | API key that every route but /health requires. Unset: no key. Redacted in all output. Prefer `api_key_file`. An empty key that is given is refused, as before. | dgx-serve-cuda.rs:128 |
-| `api_key_file` | `--api-key-file` | (unset) | binary | new | File that holds the API key (trimmed). Wins over `api_key`. | dgx-serve-cuda.rs:129 |
-| `max_body_bytes` | `--max-body-bytes` | `67108864` | env | existing | Request body limit for every route, in bytes (64 MiB). | crates/server/src/api.rs:99 |
-| `retry_after_s` | `--retry-after-s` | `5` | env | new | Retry-After seconds on a 429 (queue full) or a 503 (queue timeout). | crates/server/src/api.rs:175 |
-| `sse_ping_s` | `--sse-ping-s` | `10` | env | new | Seconds between keep-alive events on a stream: Anthropic ping events on `/v1/messages`; SSE comments (`:` lines, which clients skip) on `/v1/responses`, `/v1/chat/completions` and `/v1/completions` after that long without an event, so a long prefill before the first token does not trip a client's idle timeout. `/v1/chat/completions` and `/v1/completions` also send one comment as soon as the stream opens, after the request is validated and tokenized (README: When a stream starts). | crates/server/src/api.rs:305 |
+| `qwen4_dense_precision` | `--qwen4-dense-precision` | `fp8` | binary | new | Qwen4 only: the precision of the checkpoint's BF16 weights outside the routed experts: the dense weights and the MTP experts (BF16 in nvidia/Qwen4-35B-NVFP4). `fp8`: both packed to FP8 128x128 blocks. `bf16`: both kept BF16 (the MTP head's dense weights stay FP8), served from a native BF16 dense pack written by `weights cold --dense-bf16-native`. The pack's format must match the setting: a Qwen4 build refuses an FP8 pack under `bf16`, and a BF16 pack under `fp8`, at startup with exit nonzero. Any other value is refused naming it. A Qwen3.8 build accepts and ignores the setting, as it does the other `qwen4_` settings. | crates/serving/src/config.rs (check_qwen4_dense_precision); dgx-serve-cuda.rs (main) |
+| `max_model_len` | `--max-model-len`, `--max-ctx` | `262144` | binary | new | The server's max_model_len and the engine's context per lane. At most the build's kernel ceiling (MAX_CTX in kernels/shapes.def): 262,144 for Qwen3.8; 1,048,576 for Qwen4 since v1.7, 262,144 before. A Qwen4 build holds two sets of kernels: up to 262,144 the server loads those of the shorter context, above it those of the longer one. The start log (`kernels: qwen4 up to 262144 tokens`), `/health`'s `x-dgxer-kernels` header and `dgxer status` name the loaded set. Since v1.4 a larger value stops the server at start with a message naming the limit; before, a release build accepted it. | dgx-serve-cuda.rs |
+| `api_key` | `--api-key` | (unset) | binary | new | API key that every route but /health requires. Unset: no key. Redacted in all output. Prefer `api_key_file`. An empty key that is given is refused, as before. | dgx-serve-cuda.rs |
+| `api_key_file` | `--api-key-file` | (unset) | binary | new | File that holds the API key (trimmed). Wins over `api_key`. | dgx-serve-cuda.rs |
+| `max_body_bytes` | `--max-body-bytes` | `67108864` | env | existing | Request body limit for every route, in bytes (64 MiB). | crates/server/src/api.rs |
+| `retry_after_s` | `--retry-after-s` | `5` | env | new | Retry-After seconds on a 429 (queue full) or a 503 (queue timeout). | crates/server/src/api.rs |
+| `sse_ping_s` | `--sse-ping-s` | `10` | env | new | Seconds between keep-alive events on a stream: Anthropic ping events on `/v1/messages`; SSE comments (`:` lines, which clients skip) on `/v1/responses`, `/v1/chat/completions` and `/v1/completions` after that long without an event, so a long prefill before the first token does not trip a client's idle timeout. `/v1/chat/completions` and `/v1/completions` also send one comment as soon as the stream opens, after the request is validated and tokenized (README: When a stream starts). | crates/server/src/api.rs |
 | `stream_budget_bytes` | `--stream-budget-bytes` | `16777216` | env | new | Per-stream budget of streamed output the client has not read yet, in bytes (16 MiB). The server counts each queued SSE event's serialized bytes and subtracts them when the client takes them. A stream that would go over the budget is cancelled: the engine request stops as on a disconnect, the client gets one error event that names the budget (chat and completions: `{"error": {..., "type": "stream_budget_exceeded", "code": 408}}` then `[DONE]`; `/v1/messages`: an `error` event; `/v1/responses`: `response.failed`) and the stream ends. 0 turns the budget off. Applies to all four streaming routes. See "Stream budget" below. | crates/server/src/stream_budget.rs (stream_budget_bytes) |
-| `max_waiting` | `--max-waiting` | `256` | env | existing | Requests submitted and not yet admitted to a lane. Over it, routes answer 429. | crates/server/src/engine.rs:198 |
-| `queue_timeout_s` | `--queue-timeout-s` | `0` | env | existing | Seconds a request may wait for a lane before it ends with 503. 0: no timeout. It also bounds the wait for a grammar compile slot (2 compile at a time), separately: up to this many seconds, or 30 s when it is 0, then 503; a request that compiles then waits for a lane as usual. | crates/server/src/engine.rs:202 |
+| `max_waiting` | `--max-waiting` | `256` | env | existing | Requests submitted and not yet admitted to a lane. Over it, routes answer 429. | crates/server/src/engine.rs |
+| `queue_timeout_s` | `--queue-timeout-s` | `0` | env | existing | Seconds a request may wait for a lane before it ends with 503. 0: no timeout. It also bounds the wait for a grammar compile slot (2 compile at a time), separately: up to this many seconds, or 30 s when it is 0, then 503; a request that compiles then waits for a lane as usual. | crates/server/src/engine.rs |
 
 ### Image input
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `vision` | `--vision`, `--no-vision` | `false` | binary | new | Accept images (data: URIs) on the chat, Anthropic and Responses routes. | dgx-serve-cuda.rs:132 |
-| `vision_max_image_pixels` | `--vision-max-image-pixels` | `4194304` | binary | new | Largest image accepted, in pixels as sent. At least `vision_min_pixels`. | dgx-serve-cuda.rs:133 |
-| `vision_max_media_tokens` | `--vision-max-media-tokens` | `16384` | binary | new | Most image tokens one request may carry. | dgx-serve-cuda.rs:134 |
-| `vision_min_pixels` | `--vision-min-pixels` | `65536` | env | new | Smallest resized image in pixels (the preprocessor's min_pixels). Smaller images are scaled up. | crates/server/src/vision.rs:62 |
-| `vision_max_aspect` | `--vision-max-aspect` | `200.0` | env | new | Largest accepted ratio of an image's long side to its short side. | crates/server/src/vision.rs:68 |
+| `vision` | `--vision`, `--no-vision` | `false` | binary | new | Accept images (data: URIs) on the chat, Anthropic and Responses routes. | dgx-serve-cuda.rs |
+| `vision_max_image_pixels` | `--vision-max-image-pixels` | `4194304` | binary | new | Largest image accepted, in pixels as sent. At least `vision_min_pixels`. | dgx-serve-cuda.rs |
+| `vision_max_media_tokens` | `--vision-max-media-tokens` | `16384` | binary | new | Most image tokens one request may carry. | dgx-serve-cuda.rs |
+| `vision_min_pixels` | `--vision-min-pixels` | `65536` | env | new | Smallest resized image in pixels (the preprocessor's min_pixels). Smaller images are scaled up. | crates/server/src/vision.rs |
+| `vision_max_aspect` | `--vision-max-aspect` | `200.0` | env | new | Largest accepted ratio of an image's long side to its short side. | crates/server/src/vision.rs |
 
 ### Scheduler and admission
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `lanes` | `--lanes` | `8` | binary | new | Concurrent sequences, 1 to 64 (MAX_LANES). | dgx-serve-cuda.rs:107 |
-| `snapshots` | `--snapshots` | `16` | binary | new | Prefix-cache snapshot slots, about 59 MB each. | dgx-serve-cuda.rs:108 |
-| `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. | dgx-serve-cuda.rs:109 |
-| `pass_rows` | `--pass-rows` | `16384` | binary | new | Most prompt rows in one layer-major prefill pass. | dgx-serve-cuda.rs:115 |
-| `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs:113 |
-| `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs:114 |
-| `pack_admission` | `--pack-admission`, `--no-pack-admission` | `true` | binary | new | Prefill prompts that arrive together in one packed pass (speculative rounds only). | dgx-serve-cuda.rs:112 |
-| `admit_window_ms` | `--admit-window-ms` | `2` | binary | new | With `pack_admission`: milliseconds to wait after an idle wake for the rest of a burst. | dgx-serve-cuda.rs:116 |
-| `first_round_ahead` | `--first-round-ahead`, `--no-first-round-ahead` | `false` | binary | new | After a pass starts lanes, queue their first round before the next pass opens, and open no pass until that round is launched (speculative rounds only). Off by default for both models, because the late first round it fixes is rare. Leave it off unless you measure your own workload. | dgx-serve-cuda.rs:122 |
-| `prefill_quantum_ms` | `--prefill-quantum-ms` | `0` | binary | new | With `prefill_first` off: the GPU time in milliseconds of prefill enqueued between decode rounds. The server plans each piece of prefill from a per-layer cost model and corrects the model by measured piece times. A long prompt's QSA layers are cut between indexer selection groups of 4096 rows to fit, which launches the same kernels over the same rows. Each finished prompt logs a `prefill quantum:` line with its pieces, sub-chunks and forced pieces. `0` is off: `prefill_rows_per_round` decides, as before. | dgx-serve-cuda.rs:131 |
-| `reserve_max_new` | `--reserve-max-new` | `16384` | env | new | Most new tokens admission reserves KV pages for at a time: min(max_tokens, this). A lane that has used its reservation renews it by min(tokens to max_tokens, this) when the pool covers that above every other reservation; a request that does not fit waits, and for 60 s later requests that fit in the free pages go first (since v1.7). So a new request cannot take pages that are reserved for a running one. Several long answers together can still need more pages than the pool has; then an answer can end with an error that says `KV pages exhausted`. Raise `kv_tokens`, or send fewer long requests at once. Printed in the kv reservation and kv renewal lines. | crates/sched/src/sched.rs:47 |
-| `round_tokens` | `--round-tokens` | `32` | env | new | Page margin ahead of a lane's known length, in tokens: two queued rounds of a draft. At least 32; the worker also asserts at least 2 x (draft depth + 1). | crates/sched/src/sched.rs:34 |
-| `default_lanes` | `--default-lanes` | `6` | env | new | Lanes of `LaneTable::new` and `Scheduler::new`. A library default only: the server passes `lanes`. | crates/sched/src/lane.rs:26 |
-| `turn_cache` | `--turn-cache`, `--no-turn-cache` | `true` | env | existing | Cache a finished turn's state as a completion, for the conversation's next request. | crates/serving/src/worker.rs:495 |
-| `prompt_snap` | `--prompt-snap`, `--no-prompt-snap` | `false` | env | existing | Cache each prompt's end state, and turn on keep-turns eviction. | crates/serving/src/worker.rs:368 |
-| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on both models (Qwen4 builds and, since v1.1, Qwen3.8; `lru` before). `lru`: least recently used. `recent2`: each conversation keeps its newest completion and its newest prompt's deepest boundary. Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs:383 |
-| `decode_page_swap` | `--decode-page-swap`, `--no-decode-page-swap` | `true` | env | new | A prefill-written copy of a cached block replaces a page the decode kernels wrote (a prompt's last row, or a completion's rows), so a restore reads the KV a cold prefill writes. False keeps the first page, as before this setting. Logged at boot as `decode page swap on` or `off`. | crates/serving/src/worker.rs:404 |
-| `health_clean_rounds` | `--health-clean-rounds` | `100` | env | new | After a worker reset (a device error with no lane to blame), `/health` answers 200 with `degraded: worker reset at <time>, <reason>` until this many rounds have finished with no device error, 1 to 1,000,000,000. A malformed value stops the server at start. | crates/serving/src/worker.rs:419 |
-| `cache_insert_check` | `--cache-insert-check`, `--no-cache-insert-check` | `true` | env | new | Before the prefix cache takes a finished turn, one kernel scans its KV pages and snapshot for NaN or infinity, on the stream with no wait; the lane's pages stay held until the answer, and a follow-up of that conversation waits for it rather than prefill cold. A hit keeps the turn out of the cache (a log line and `dgx_nonfinite_cache_rejects_total`). False caches unchecked, as before this setting. Logged at boot as `cache insert check on` or `off`. With `prompt_snap`, the prompt-end snapshot goes through the same check (counted in `dgx_prompt_snap_skipped_total{reason}` when not cached), and the lane is freed only after that check answers. | crates/serving/src/worker.rs:342 |
-| `nonspec_max_rows` | `--nonspec-max-rows` | `8` | binary | new | Rows of a round without speculation (`spec` false). | dgx-serve-cuda.rs:156 |
+| `lanes` | `--lanes` | `8` | binary | new | Concurrent sequences, 1 to 64 (MAX_LANES). | dgx-serve-cuda.rs |
+| `snapshots` | `--snapshots` | `16` | binary | new | Prefix-cache snapshot slots, about 59 MB each. | dgx-serve-cuda.rs |
+| `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. | dgx-serve-cuda.rs |
+| `pass_rows` | `--pass-rows` | `16384` | binary | new | Most prompt rows in one layer-major prefill pass. | dgx-serve-cuda.rs |
+| `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs |
+| `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs |
+| `pack_admission` | `--pack-admission`, `--no-pack-admission` | `true` | binary | new | Prefill prompts that arrive together in one packed pass (speculative rounds only). | dgx-serve-cuda.rs |
+| `admit_window_ms` | `--admit-window-ms` | `2` | binary | new | With `pack_admission`: milliseconds to wait after an idle wake for the rest of a burst. | dgx-serve-cuda.rs |
+| `first_round_ahead` | `--first-round-ahead`, `--no-first-round-ahead` | `false` | binary | new | After a pass starts lanes, queue their first round before the next pass opens, and open no pass until that round is launched (speculative rounds only). Off by default for both models, because the late first round it fixes is rare. Leave it off unless you measure your own workload. | dgx-serve-cuda.rs |
+| `prefill_quantum_ms` | `--prefill-quantum-ms` | `0` | binary | new | With `prefill_first` off: the GPU time in milliseconds of prefill enqueued between decode rounds. The server plans each piece of prefill from a per-layer cost model and corrects the model by measured piece times. A long prompt's QSA layers are cut between indexer selection groups of 4096 rows to fit, which launches the same kernels over the same rows. Each finished prompt logs a `prefill quantum:` line with its pieces, sub-chunks and forced pieces. `0` is off: `prefill_rows_per_round` decides, as before. | dgx-serve-cuda.rs |
+| `reserve_max_new` | `--reserve-max-new` | `16384` | env | new | Most new tokens admission reserves KV pages for at a time: min(max_tokens, this). A lane that has used its reservation renews it by min(tokens to max_tokens, this) when the pool covers that above every other reservation; a request that does not fit waits, and for 60 s later requests that fit in the free pages go first (since v1.7). So a new request cannot take pages that are reserved for a running one. Several long answers together can still need more pages than the pool has; then an answer can end with an error that says `KV pages exhausted`. Raise `kv_tokens`, or send fewer long requests at once. To rule that error out, set this to `max_ctx` or more: every answer is then reserved in full before it starts, up to its `max_tokens`. In a test of the scheduler, 24 answers of 30,000 tokens each went to a pool of 102,400 tokens: at the default 10 of 24 completed, with the full reservation 24 of 24. Fewer long answers then run at once and the others wait, so give each request a `max_tokens`; one without it reserves the rest of the context. The default is unchanged. `/metrics` shows the pool as `dgx_kv_pages`: total, free, evictable, promised and unreserved pages. Printed in the kv reservation and kv renewal lines. | crates/sched/src/sched.rs |
+| `round_tokens` | `--round-tokens` | `32` | env | new | Page margin ahead of a lane's known length, in tokens: two queued rounds of a draft. At least 32; the worker also asserts at least 2 x (draft depth + 1). | crates/sched/src/sched.rs |
+| `default_lanes` | `--default-lanes` | `6` | env | new | Lanes of `LaneTable::new` and `Scheduler::new`. A library default only: the server passes `lanes`. | crates/sched/src/lane.rs |
+| `turn_cache` | `--turn-cache`, `--no-turn-cache` | `true` | env | existing | Cache a finished turn's state as a completion, for the conversation's next request. | crates/serving/src/worker.rs |
+| `prompt_snap` | `--prompt-snap`, `--no-prompt-snap` | `false` | env | existing | Cache each prompt's end state, and turn on keep-turns eviction. | crates/serving/src/worker.rs |
+| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on both models (Qwen4 builds and, since v1.1, Qwen3.8; `lru` before). `lru`: least recently used. `recent2`: each conversation keeps its newest completion and its newest prompt's deepest boundary. Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs |
+| `decode_page_swap` | `--decode-page-swap`, `--no-decode-page-swap` | `true` | env | new | A prefill-written copy of a cached block replaces a page the decode kernels wrote (a prompt's last row, or a completion's rows), so a restore reads the KV a cold prefill writes. False keeps the first page, as before this setting. Logged at boot as `decode page swap on` or `off`. | crates/serving/src/worker.rs |
+| `health_clean_rounds` | `--health-clean-rounds` | `100` | env | new | After a worker reset (a device error with no lane to blame), `/health` answers 200 with `degraded: worker reset at <time>, <reason>` until this many rounds have finished with no device error, 1 to 1,000,000,000. A malformed value stops the server at start. | crates/serving/src/worker.rs |
+| `cache_insert_check` | `--cache-insert-check`, `--no-cache-insert-check` | `true` | env | new | Before the prefix cache takes a finished turn, one kernel scans its KV pages and snapshot for NaN or infinity, on the stream with no wait; the lane's pages stay held until the answer, and a follow-up of that conversation waits for it rather than prefill cold. A hit keeps the turn out of the cache (a log line and `dgx_nonfinite_cache_rejects_total`). False caches unchecked, as before this setting. Logged at boot as `cache insert check on` or `off`. With `prompt_snap`, the prompt-end snapshot goes through the same check (counted in `dgx_prompt_snap_skipped_total{reason}` when not cached), and the lane is freed only after that check answers. | crates/serving/src/worker.rs |
+| `nonspec_max_rows` | `--nonspec-max-rows` | `8` | binary | new | Rows of a round without speculation (`spec` false). | dgx-serve-cuda.rs |
 
 ### Speculative rounds
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `spec` | `--spec`, `--no-spec` | `true` | binary | new | Speculative multi-lane rounds (MTP and copy drafts). False decodes one token per lane per step. | dgx-serve-cuda.rs:121 |
-| `fixed_depth` | `--fixed-depth` | (unset) | binary | new | Every lane drafts this deep, with no confidence stop (test mode). Unset: adaptive depth up to 8. | dgx-serve-cuda.rs:120 |
-| `conf_stop` | `--conf-stop` | (unset) | binary | new | Draft confidence stop. Unset: 0.7, or 0.0 with `fixed_depth`. | dgx-serve-cuda.rs:125 |
-| `batch_depth` | `--batch-depth` | (unset) | binary | new | Draft depth while two or more lanes run. Unset: the single-lane depth (8). | dgx-serve-cuda.rs:123 |
-| `batch_conf_stop` | `--batch-conf-stop` | (unset) | binary | new | Confidence stop while two or more lanes run. Unset: `conf_stop`. | dgx-serve-cuda.rs:124 |
-| `cum_stop` | `--cum-stop` | (unset) | binary | new | Cumulative draft stop: drafting stops once the product of the drafts' probabilities falls below it. Unset: 0, off. | dgx-serve-cuda.rs:126 |
-| `round_rows` | `--round-rows` | `64` | env | existing | Verify rows of a round over all lanes: 32, 40, 48 or 64. Above 32, padded row tiers. | crates/spec/src/round.rs:71 |
-| `copy_first` | `--copy-first` | `255` | env | existing | RoundState::flags bits: 1 copy-first, 2 remainder, 4 S2 copy rows, 8 S2 min tier, 16 probe, 32 shadow, 64 shadow greedy, 128 probe greedy. | crates/spec/src/round.rs:98 |
-| `lane_cap` | `--lane-cap` | (unset) | env | existing | Lane-adaptive depth: `off`, `on` (3,8,2.0) or `lo,hi,thr`. Unset: off. | crates/spec/src/driver.rs:280 |
-| `lane_window` | `--lane-window` | `8` | env | new | Rounds of a lane's acceptance that the lane cap averages. | crates/spec/src/driver.rs:224 |
-| `round_soft_ms` | `--round-soft-ms` | (unset) | env | existing | Soft row cap budget, in ms. Unset or 0: the soft cap is off. | crates/spec/src/driver.rs:76 |
-| `round_soft_alpha` | `--round-soft-alpha` | `0.3` | env | existing | Soft row cap: EWMA weight. | crates/spec/src/driver.rs:78 |
-| `round_soft_rows` | `--round-soft-rows` | `48` | env | existing | Soft row cap: rows of the first tier. | crates/spec/src/driver.rs:78 |
-| `round_soft_rows2` | `--round-soft-rows2` | `32` | env | existing | Soft row cap: rows of the second tier. 0: no second tier. | crates/spec/src/driver.rs:79 |
-| `round_soft_probe` | `--round-soft-probe` | `32` | env | existing | Soft row cap: rounds at the second tier before the cap drops back. | crates/spec/src/driver.rs:79 |
-| `soft_48_to_64` | `--soft-48-to-64` | `1.12` | env | new | Soft row cap: a 48-row body's time to a 64-row body's. | crates/spec/src/driver.rs:68 |
-| `cost_alpha` | `--cost-alpha` | `0.2` | env | new | Depth cost model: EMA weight of a new observation. | crates/spec/src/depth.rs:49 |
-| `cost_prior` | `--cost-prior` | `0.7` | env | new | Depth cost model: the acceptance probability assumed before any observation. Not the confidence stop. | crates/spec/src/depth.rs:49 |
-| `rounds_queued` | `--rounds-queued` | `2` | env | new | Rounds MultiRound keeps queued: 1 or 2. Not above 2, because the page margin and the context-end check cover two rounds. | crates/engine/src/round_forward.rs:62 |
-| `round_watchdog_s` | `--round-watchdog-s` | `10` | env | new | Seconds SpecRound waits on a stuck round, a drain or the last PLE round before it fails. | crates/engine/src/round_forward.rs:48 |
-| `round_watchdog_long_s` | `--round-watchdog-long-s` | `20` | env | new | Seconds MultiRound::drain waits for the rounds in flight before it fails. | crates/engine/src/round_forward.rs:53 |
+| `spec` | `--spec`, `--no-spec` | `true` | binary | new | Speculative multi-lane rounds (MTP and copy drafts). False decodes one token per lane per step. | dgx-serve-cuda.rs |
+| `fixed_depth` | `--fixed-depth` | (unset) | binary | new | Every lane drafts this deep, with no confidence stop (test mode). Unset: adaptive depth up to 8. | dgx-serve-cuda.rs |
+| `conf_stop` | `--conf-stop` | (unset) | binary | new | Draft confidence stop. Unset: 0.7, or 0.0 with `fixed_depth`. | dgx-serve-cuda.rs |
+| `batch_depth` | `--batch-depth` | (unset) | binary | new | Draft depth while two or more lanes run. Unset: the single-lane depth (8). | dgx-serve-cuda.rs |
+| `batch_conf_stop` | `--batch-conf-stop` | (unset) | binary | new | Confidence stop while two or more lanes run. Unset: `conf_stop`. | dgx-serve-cuda.rs |
+| `cum_stop` | `--cum-stop` | (unset) | binary | new | Cumulative draft stop: drafting stops once the product of the drafts' probabilities falls below it. Unset: 0, off. | dgx-serve-cuda.rs |
+| `round_rows` | `--round-rows` | `64` | env | existing | Verify rows of a round over all lanes: 32, 40, 48 or 64. Above 32, padded row tiers. | crates/spec/src/round.rs |
+| `copy_first` | `--copy-first` | `255` | env | existing | RoundState::flags bits: 1 copy-first, 2 remainder, 4 S2 copy rows, 8 S2 min tier, 16 probe, 32 shadow, 64 shadow greedy, 128 probe greedy. | crates/spec/src/round.rs |
+| `lane_cap` | `--lane-cap` | (unset) | env | existing | Lane-adaptive depth: `off`, `on` (3,8,2.0) or `lo,hi,thr`. Unset: off. | crates/spec/src/driver.rs |
+| `lane_window` | `--lane-window` | `8` | env | new | Rounds of a lane's acceptance that the lane cap averages. | crates/spec/src/driver.rs |
+| `round_soft_ms` | `--round-soft-ms` | (unset) | env | existing | Soft row cap budget, in ms. Unset or 0: the soft cap is off. | crates/spec/src/driver.rs |
+| `round_soft_alpha` | `--round-soft-alpha` | `0.3` | env | existing | Soft row cap: EWMA weight. | crates/spec/src/driver.rs |
+| `round_soft_rows` | `--round-soft-rows` | `48` | env | existing | Soft row cap: rows of the first tier. | crates/spec/src/driver.rs |
+| `round_soft_rows2` | `--round-soft-rows2` | `32` | env | existing | Soft row cap: rows of the second tier. 0: no second tier. | crates/spec/src/driver.rs |
+| `round_soft_probe` | `--round-soft-probe` | `32` | env | existing | Soft row cap: rounds at the second tier before the cap drops back. | crates/spec/src/driver.rs |
+| `soft_48_to_64` | `--soft-48-to-64` | `1.12` | env | new | Soft row cap: a 48-row body's time to a 64-row body's. | crates/spec/src/driver.rs |
+| `cost_alpha` | `--cost-alpha` | `0.2` | env | new | Depth cost model: EMA weight of a new observation. | crates/spec/src/depth.rs |
+| `cost_prior` | `--cost-prior` | `0.7` | env | new | Depth cost model: the acceptance probability assumed before any observation. Not the confidence stop. | crates/spec/src/depth.rs |
+| `rounds_queued` | `--rounds-queued` | `2` | env | new | Rounds MultiRound keeps queued: 1 or 2. Not above 2, because the page margin and the context-end check cover two rounds. | crates/engine/src/round_forward.rs |
+| `round_watchdog_s` | `--round-watchdog-s` | `10` | env | new | Seconds SpecRound waits on a stuck round, a drain or the last PLE round before it fails. | crates/engine/src/round_forward.rs |
+| `round_watchdog_long_s` | `--round-watchdog-long-s` | `20` | env | new | Seconds MultiRound::drain waits for the rounds in flight before it fails. | crates/engine/src/round_forward.rs |
 
 ### Copy drafts
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `copy` | `--copy`, `--no-copy` | `true` | env | existing | Copy drafts: n-gram continuations of the lane's own text, in speculative rounds. Up to `copy_max_lanes` lanes (default 32). | crates/engine/src/copy_index.rs:104 |
-| `copy_match` | `--copy-match` | `12` | env | existing | Match length K. | crates/engine/src/copy_index.rs:107 |
-| `copy_width` | `--copy-width` | `15,31` | env | existing | The first width, or `W0,WMAX` for the first and the widest (at most 31). | crates/engine/src/copy_index.rs:110 |
-| `copy_buckets_log2` | `--copy-buckets-log2` | `19` | env | existing | log2 of the index buckets per lane. 19 gives 17 MiB a lane at 262,144 tokens; 64 lanes take about 1.1 GiB. | crates/engine/src/copy_index.rs:115 |
-| `copy_c_min` | `--copy-c-min` | `2` | env | new | Shortest continuation proposed. A copy with fewer drafts accepted silences the lane. | crates/engine/src/copy_index.rs:118 |
-| `copy_max_lanes` | `--copy-max-lanes` | `32` | env | new | Most lanes copy drafts run on. With copy on and more lanes, the server refuses to start. 33 to 64 is not validated: the server prints a startup line saying so. | crates/engine/src/copy_index.rs:50 |
-| `copy_shadow_min_len` | `--copy-shadow-min-len` | `0` | env | existing | Shadow length gate. 0: off. | crates/spec/src/round.rs:859 |
-| `copy_shadow_min_emit` | `--copy-shadow-min-emit` | `0` | env | existing | Shadow emit gate. 0: off. | crates/spec/src/round.rs:860 |
-| `copy_sampled_min_len` | `--copy-sampled-min-len` | `0` | env | existing | Sampled length gate. 0: off. | crates/spec/src/round.rs:861 |
-| `copy_probe` | `--copy-probe` | `4` | env | new | Drafts of an unproven copy that is a probe. A RoundState field; it was `RND_COPY_PROBE`. | crates/spec/src/round.rs:174 |
-| `copy_mtp_reserve` | `--copy-mtp-reserve` | `2` | env | new | Under copy-first: the drafts an MTP lane keeps ahead of copied drafts. It was `RND_MTP_RESERVE`. | crates/spec/src/round.rs:175 |
-| `copy_proven_num` | `--copy-proven-num` | `2` | env | new | A copy is proven when it landed at least num/den of its drafts; a shadow span is proven when that share of it matched. num must not exceed den. | crates/spec/src/round.rs:176 |
-| `copy_proven_den` | `--copy-proven-den` | `3` | env | new | Denominator of the proven fraction (2/3). | crates/spec/src/round.rs:177 |
-| `copy_silent_rounds` | `--copy-silent-rounds` | `2` | env | new | Rounds a lane's copy lookup stays silent after a copy with fewer than `copy_c_min` drafts accepted. | crates/spec/src/round.rs:178 |
-| `min_tier_rows` | `--min-tier-rows` | `40` | env | new | With `copy_first` bit 8: rounds of 33 to this many rows trim copied drafts back to 32 (33 to 64). It was `RND_MIN_TIER_ROWS`, and the server's row-reach check uses it. | crates/spec/src/round.rs:113 |
+| `copy` | `--copy`, `--no-copy` | `true` | env | existing | Copy drafts: n-gram continuations of the lane's own text, in speculative rounds. Up to `copy_max_lanes` lanes (default 32). | crates/engine/src/copy_index.rs |
+| `copy_match` | `--copy-match` | `12` | env | existing | Match length K. | crates/engine/src/copy_index.rs |
+| `copy_width` | `--copy-width` | `15,31` | env | existing | The first width, or `W0,WMAX` for the first and the widest (at most 31). | crates/engine/src/copy_index.rs |
+| `copy_buckets_log2` | `--copy-buckets-log2` | `19` | env | existing | log2 of the index buckets per lane. 19 gives 17 MiB a lane at 262,144 tokens; 64 lanes take about 1.1 GiB. | crates/engine/src/copy_index.rs |
+| `copy_c_min` | `--copy-c-min` | `2` | env | new | Shortest continuation proposed. A copy with fewer drafts accepted silences the lane. | crates/engine/src/copy_index.rs |
+| `copy_max_lanes` | `--copy-max-lanes` | `32` | env | new | Most lanes copy drafts run on. With copy on and more lanes, the server refuses to start. 33 to 64 is not validated: the server prints a startup line saying so. | crates/engine/src/copy_index.rs |
+| `copy_shadow_min_len` | `--copy-shadow-min-len` | `0` | env | existing | Shadow length gate. 0: off. | crates/spec/src/round.rs |
+| `copy_shadow_min_emit` | `--copy-shadow-min-emit` | `0` | env | existing | Shadow emit gate. 0: off. | crates/spec/src/round.rs |
+| `copy_sampled_min_len` | `--copy-sampled-min-len` | `0` | env | existing | Sampled length gate. 0: off. | crates/spec/src/round.rs |
+| `copy_probe` | `--copy-probe` | `4` | env | new | Drafts of an unproven copy that is a probe. A RoundState field; it was `RND_COPY_PROBE`. | crates/spec/src/round.rs |
+| `copy_mtp_reserve` | `--copy-mtp-reserve` | `2` | env | new | Under copy-first: the drafts an MTP lane keeps ahead of copied drafts. It was `RND_MTP_RESERVE`. | crates/spec/src/round.rs |
+| `copy_proven_num` | `--copy-proven-num` | `2` | env | new | A copy is proven when it landed at least num/den of its drafts; a shadow span is proven when that share of it matched. num must not exceed den. | crates/spec/src/round.rs |
+| `copy_proven_den` | `--copy-proven-den` | `3` | env | new | Denominator of the proven fraction (2/3). | crates/spec/src/round.rs |
+| `copy_silent_rounds` | `--copy-silent-rounds` | `2` | env | new | Rounds a lane's copy lookup stays silent after a copy with fewer than `copy_c_min` drafts accepted. | crates/spec/src/round.rs |
+| `min_tier_rows` | `--min-tier-rows` | `40` | env | new | With `copy_first` bit 8: rounds of 33 to this many rows trim copied drafts back to 32 (33 to 64). It was `RND_MIN_TIER_ROWS`, and the server's row-reach check uses it. | crates/spec/src/round.rs |
 
 ### Engine forward and MoE
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `kv_bf16` | `--kv-bf16`, `--no-kv-bf16` | `false` | binary | new | Keep the target layers' KV cache in BF16 instead of FP8. This doubles its bytes per token. | dgx-serve-cuda.rs:130 |
-| `grid_stride` | `--grid-stride`, `--no-grid-stride` | `true` | env | existing | Grid-stride forward kernels. | crates/engine/src/lib.rs:252 |
-| `hc_fuse` | `--hc-fuse`, `--no-hc-fuse` | `true` | env | existing | Fused hyper-connection kernels in prefill. | crates/engine/src/prefill.rs:486 |
-| `pf_topk` | `--pf-topk` | `rc` | env | existing | Prefill top-512 selector: `rc`, `sb`, or `check` (a diagnostic that runs both and compares them). | crates/engine/src/prefill.rs:76 |
-| `moe_w4a16` | `--moe-w4a16` | (unset) | env | existing | W4A16 MoE prefill: unset or `""` is the model's default (on for Qwen4 builds since 2026-12-14, off for Qwen3.8); `0`/`off`/`false`/`no` off (W4A4, with option B where the pack has it); `1`/`on`/`true`/`yes` on; `warp` the warp variant. Any other value fails at load, naming the variable and value. Before 2026-12-14 the reader tested presence (any value, `0` included, was on); every recorded block set `1` or `warp`. | crates/moe/src/prefill.rs:308 |
-| `moe_w4a16_tiled_min` | `--moe-w4a16-tiled-min` | `0` | env | existing | W4A16 MoE prefill: rows from which the tiled kernel runs. | crates/moe/src/prefill.rs:241 |
-| `moe_residual` | `--moe-residual`, `--no-moe-residual` | `false` | env | existing | MoE prefill residual path. Presence-tested. | crates/moe/src/prefill.rs:236 |
-| `moe_static_scale` | `--moe-static-scale`, `--no-moe-static-scale` | `false` | env | existing | MoE prefill static activation scales instead of per-row scales. Presence-tested. | crates/moe/src/prefill.rs:235 |
+| `kv_bf16` | `--kv-bf16`, `--no-kv-bf16` | `false` | binary | new | Keep the target layers' KV cache in BF16 instead of FP8. This doubles its bytes per token. | dgx-serve-cuda.rs |
+| `grid_stride` | `--grid-stride`, `--no-grid-stride` | `true` | env | existing | Grid-stride forward kernels. | crates/engine/src/lib.rs |
+| `hc_fuse` | `--hc-fuse`, `--no-hc-fuse` | `true` | env | existing | Fused hyper-connection kernels in prefill. | crates/engine/src/prefill.rs |
+| `pf_topk` | `--pf-topk` | `rc` | env | existing | Prefill top-512 selector: `rc`, `sb`, or `check` (a diagnostic that runs both and compares them). | crates/engine/src/prefill.rs |
+| `moe_w4a16` | `--moe-w4a16` | (unset) | env | existing | W4A16 MoE prefill: unset or `""` is the model's default (on for Qwen4 builds since 2026-12-14, off for Qwen3.8); `0`/`off`/`false`/`no` off (W4A4, with option B where the pack has it); `1`/`on`/`true`/`yes` on; `warp` the warp variant. Any other value fails at load, naming the variable and value. | crates/moe/src/prefill.rs |
+| `moe_w4a16_tiled_min` | `--moe-w4a16-tiled-min` | `0` | env | existing | W4A16 MoE prefill: rows from which the tiled kernel runs. | crates/moe/src/prefill.rs |
+| `moe_residual` | `--moe-residual`, `--no-moe-residual` | `false` | env | existing | MoE prefill residual path. Presence-tested. | crates/moe/src/prefill.rs |
+| `moe_static_scale` | `--moe-static-scale`, `--no-moe-static-scale` | `false` | env | existing | MoE prefill static activation scales instead of per-row scales. Presence-tested. | crates/moe/src/prefill.rs |
 
 ### PLE
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `ple_rows` | `--ple-rows` | (unset) | env | existing | PLE rows file. Unset: `$HOME/.cache/dgxer/ple-<rev>-nvfp4.rows`. | crates/ple/src/table.rs:196 |
-| `ple_history_copy` | `--ple-history-copy`, `--no-ple-history-copy` | `false` | env | existing | Copy PLE predecessors per hashed token instead of reading them in place (A/B path). Presence-tested. | crates/spec/src/driver.rs:279 |
-| `ple_cache_bytes` | `--ple-cache-bytes` | `2000000000` | env | new | Pinned PLE row cache, in bytes. | crates/ple/src/reader.rs:102 |
-| `ple_cache_ways` | `--ple-cache-ways` | `16` | env | new | PLE row cache ways per set, 1 to 256. | crates/ple/src/reader.rs:103 |
-| `ple_rings` | `--ple-rings` | `2` | env | new | io_uring rings of the PLE reader. | crates/ple/src/reader.rs:104 |
-| `ple_queue_depth` | `--ple-queue-depth` | `256` | env | new | Reads in flight per ring. | crates/ple/src/reader.rs:105 |
-| `ple_sqpoll` | `--ple-sqpoll`, `--no-ple-sqpoll` | `true` | env | new | Kernel-side submission polling (SQPOLL). | crates/ple/src/reader.rs:106 |
-| `ple_sqpoll_idle_ms` | `--ple-sqpoll-idle-ms` | `1000` | env | new | Idle time of an SQPOLL thread before it sleeps, in ms. | crates/ple/src/reader.rs:107 |
-| `ple_sqpoll_cpus` | `--ple-sqpoll-cpus` | `17,18` | env | new | CPUs of the SQPOLL threads, one per ring, or `none`. Host-specific: GB10 X925 cores. | crates/ple/src/reader.rs:99 |
-| `ple_reader_cpu` | `--ple-reader-cpu` | `16` | env | new | CPU of the PLE reader thread, or `none`. Host-specific. | crates/ple/src/reader.rs:100 |
-| `ple_poll_ms` | `--ple-poll-ms` | `1` | env | new | How long an idle PLE reader waits for a command before it checks its rings again, in ms. | crates/ple/src/reader.rs:115 |
+| `ple_rows` | `--ple-rows` | (unset) | env | existing | PLE rows file. Unset: `$HOME/.cache/dgxer/ple-<rev>-nvfp4.rows`. | crates/ple/src/table.rs |
+| `ple_history_copy` | `--ple-history-copy`, `--no-ple-history-copy` | `false` | env | existing | Copy PLE predecessors per hashed token instead of reading them in place (A/B path). Presence-tested. | crates/spec/src/driver.rs |
+| `ple_cache_bytes` | `--ple-cache-bytes` | `2000000000` | env | new | Pinned PLE row cache, in bytes. | crates/ple/src/reader.rs |
+| `ple_cache_ways` | `--ple-cache-ways` | `16` | env | new | PLE row cache ways per set, 1 to 256. | crates/ple/src/reader.rs |
+| `ple_rings` | `--ple-rings` | `2` | env | new | io_uring rings of the PLE reader. | crates/ple/src/reader.rs |
+| `ple_queue_depth` | `--ple-queue-depth` | `256` | env | new | Reads in flight per ring. | crates/ple/src/reader.rs |
+| `ple_sqpoll` | `--ple-sqpoll`, `--no-ple-sqpoll` | `true` | env | new | Kernel-side submission polling (SQPOLL). | crates/ple/src/reader.rs |
+| `ple_sqpoll_idle_ms` | `--ple-sqpoll-idle-ms` | `1000` | env | new | Idle time of an SQPOLL thread before it sleeps, in ms. | crates/ple/src/reader.rs |
+| `ple_sqpoll_cpus` | `--ple-sqpoll-cpus` | `17,18` | env | new | CPUs of the SQPOLL threads, one per ring, or `none`. Host-specific: GB10 X925 cores. | crates/ple/src/reader.rs |
+| `ple_reader_cpu` | `--ple-reader-cpu` | `16` | env | new | CPU of the PLE reader thread, or `none`. Host-specific. | crates/ple/src/reader.rs |
+| `ple_poll_ms` | `--ple-poll-ms` | `1` | env | new | How long an idle PLE reader waits for a command before it checks its rings again, in ms. | crates/ple/src/reader.rs |
 
 ## Diagnostic variables outside the table
 
@@ -369,9 +373,9 @@ build constant. To change one, edit the constant and its mirror. The kernels are
 - `DGX_KERNELS_GENCODE` (default `arch=compute_121a,code=sm_121a`): the `-gencode` value.
 - `DGX_KERNELS_DEFINES` (default unset): `NAME=VALUE` items separated by spaces or commas, each passed to nvcc
   as `-DNAME=VALUE`. It accepts only the three names that a kernel already reads through `#ifndef`:
-  - `MOE_EXPERT_STAGES` (default 3, kernels/moe.cu:133);
-  - `MOE_EXPERT_REGS` (default 224, kernels/moe.cu:136);
-  - `MOE_PF_PREFETCH` (default 6, kernels/moe_prefill.cu:53).
+  - `MOE_EXPERT_STAGES` (default 3, kernels/moe.cu);
+  - `MOE_EXPERT_REGS` (default 224, kernels/moe.cu);
+  - `MOE_PF_PREFETCH` (default 6, kernels/moe_prefill.cu).
 
   Unset, the nvcc command is the same as before. These three set occupancy and pipelining.
 - `DGX_KERNELS_LINEINFO` (default unset; since v1.5): `1` compiles the kernels with `-lineinfo`, for a profiler's
@@ -384,21 +388,21 @@ refuses to build while `CARGO_ENCODED_RUSTFLAGS` is set.
 
 | Constant | Value | Source | Why it is fixed |
 |---|---|---|---|
-| `MAX_LANES` / `RND_MAX_SEQ` / `MAX_SEQ` | 64 | crates/sched/src/lane.rs:18; kernels/round.cu:64; crates/spec/src/round.rs:37 | Sizes every per-lane array in the host-mapped `RoundState` (Rust mirror layout-checked by `round_layout`) and `round_copy`'s shared arrays. Round kernels launch 1 x 64 threads. The lane count (`lanes`) is runtime up to it. |
-| `MAILBOX_OPS` / `RND_MAILBOX_OPS` | 128 | crates/sched/src/lane.rs:30; kernels/round.cu:288 | Static `ops[]` of the host-mapped mailbox, mirrored in CUDA. Must be at least 2 x MAX_LANES. |
-| `RND_MAX_ROWS` / `MAX_ROWS` / `FWD_MAX_ROWS` / `MOE_MAX_ROWS_WIDE` | 64 | kernels/round.cu:85; crates/spec/src/round.rs:43; crates/engine/src/lib.rs:63; kernels/moe.cu:107 | Static arrays in `RoundState`, cost-model arrays, MoE wide plan arrays and `BlockPlan<64>` templates. `round_rows` is runtime up to it. |
-| `EXACT_ROWS` / `TIERS` | 32 / [48, 64] | crates/spec/src/round.rs:45, :49; kernels/round.cu:86 | Each tier is a captured graph body. |
-| dense `MAX_ROWS`, m8/m16/m32 GEMV/HC templates | 32 | crates/kernels/src/dense.rs:17; kernels/gemv.cu | The row count is a template parameter, for speed. |
-| QSA `ATT_ROWS` | 9 | kernels/qsa.cu:586 | constexpr shared-memory layout; the 1/2/4-piece split depends on it. |
-| Context ceiling | Qwen3.8 262,144 tokens; Qwen4 1,048,576 | kernels/shapes.def:29 (`MAX_CTX`), kernels/qsa.cu:605 (`UNION_MAP_WORDS`), kernels/qsa_attend_u16.cuh:5 (`MAP_WORDS`), kernels/qsa.cu:1240 (`TK_RUN`), kernels/qsa_prefill.cu:639 (`SB_WORDS`) | Shared-memory bitmaps. `max_model_len` is runtime below it. A Qwen4 build also compiles every kernel for 262,144 tokens (crates/kernels/build.rs, `SHORT_CTX`); `crates/kernels/src/lib.rs` (`KernelModule`) holds the sizes of each set. |
-| KV page size | 64 | kernels/qsa.cu:85; crates/sched/src/prefix.rs:33; crates/engine/src/lib.rs:67 | constexpr in the QSA kernels (`CK_PER_PAGE = PAGE / CR`). |
-| Snapshot interval `SNAP_EVERY` | 2048 | crates/sched/src/prefix.rs:35; crates/engine/src/lib.rs:374 | Sizes the snapshot-slot buffer and the prefix-cache policy. The two copies must agree. |
-| MTP draft vocabulary | 65,600 rows | kernels/mtp.cu:40, :44 | constexpr in the kernel and fixed in the packed head layout; changing it needs a new pack. |
-| `MAX_CAND` / `MAX_OUT` / `RND_MAX_DRAFT` | 64 / 32 / 31 | kernels/sample.cuh:9-10; kernels/round.cu:83 | Per-row candidate arrays and block top-k; the draft ring and GDN pending rows. |
-| Copy index layout: `COPY_WAYS`, `COPY_BUCKET_WORDS`, `COPY_MAX_K` / `_W` / `_MATCH` | 7, 8, 32 | kernels/copy.cuh:24-30; crates/engine/src/copy_index.rs:27-35 | The bucket format and the proposal row width. The copy-draft lane cutoff is not in this group: it is the setting `copy_max_lanes`. |
-| `GS_CAP` | 256 | kernels/gdn.cu:58; kernels/qsa.cu:50 | Static shared list, with a fallback above it. It does not bind at 64 lanes. |
-| `MOE_ROUTE_MAX_ROWS` | 2048 | kernels/moe.cu:108 | Static `topk_id[...]` plan arrays. |
-| dense `GRID` / `MOE_HO_BLOCKS` | 48 | crates/kernels/src/dense.rs:13; kernels/moe.cu:122 | One CTA per SM on GB10's 48 SMs. Sizes `LM_CAND` / `LM_STATS` and `ho_*[]`. |
+| `MAX_LANES` / `RND_MAX_SEQ` / `MAX_SEQ` | 64 | crates/sched/src/lane.rs; kernels/round.cu; crates/spec/src/round.rs | Sizes every per-lane array in the host-mapped `RoundState` (Rust mirror layout-checked by `round_layout`) and `round_copy`'s shared arrays. Round kernels launch 1 x 64 threads. The lane count (`lanes`) is runtime up to it. |
+| `MAILBOX_OPS` / `RND_MAILBOX_OPS` | 128 | crates/sched/src/lane.rs; kernels/round.cu | Static `ops[]` of the host-mapped mailbox, mirrored in CUDA. Must be at least 2 x MAX_LANES. |
+| `RND_MAX_ROWS` / `MAX_ROWS` / `FWD_MAX_ROWS` / `MOE_MAX_ROWS_WIDE` | 64 | kernels/round.cu; crates/spec/src/round.rs; crates/engine/src/lib.rs; kernels/moe.cu | Static arrays in `RoundState`, cost-model arrays, MoE wide plan arrays and `BlockPlan<64>` templates. `round_rows` is runtime up to it. |
+| `EXACT_ROWS` / `TIERS` | 32 / [48, 64] | crates/spec/src/round.rs; kernels/round.cu | Each tier is a captured graph body. |
+| dense `MAX_ROWS`, m8/m16/m32 GEMV/HC templates | 32 | crates/kernels/src/dense.rs; kernels/gemv.cu | The row count is a template parameter, for speed. |
+| QSA `ATT_ROWS` | 9 | kernels/qsa.cu | constexpr shared-memory layout; the 1/2/4-piece split depends on it. |
+| Context ceiling | Qwen3.8 262,144 tokens; Qwen4 1,048,576 | kernels/shapes.def (`MAX_CTX`), kernels/qsa.cu (`UNION_MAP_WORDS`), kernels/qsa_attend_u16.cuh (`MAP_WORDS`), kernels/qsa.cu (`TK_RUN`), kernels/qsa_prefill.cu (`SB_WORDS`) | Shared-memory bitmaps. `max_model_len` is runtime below it. A Qwen4 build also compiles every kernel for 262,144 tokens (crates/kernels/build.rs, `SHORT_CTX`); `crates/kernels/src/lib.rs` (`KernelModule`) holds the sizes of each set. |
+| KV page size | 64 | kernels/qsa.cu; crates/sched/src/prefix.rs; crates/engine/src/lib.rs | constexpr in the QSA kernels (`CK_PER_PAGE = PAGE / CR`). |
+| Snapshot interval `SNAP_EVERY` | 2048 | crates/sched/src/prefix.rs; crates/engine/src/lib.rs | Sizes the snapshot-slot buffer and the prefix-cache policy. The two copies must agree. |
+| MTP draft vocabulary | 65,600 rows | kernels/mtp.cu | constexpr in the kernel and fixed in the packed head layout; changing it needs a new pack. |
+| `MAX_CAND` / `MAX_OUT` / `RND_MAX_DRAFT` | 64 / 32 / 31 | kernels/sample.cuh; kernels/round.cu | Per-row candidate arrays and block top-k; the draft ring and GDN pending rows. |
+| Copy index layout: `COPY_WAYS`, `COPY_BUCKET_WORDS`, `COPY_MAX_K` / `_W` / `_MATCH` | 7, 8, 32 | kernels/copy.cuh; crates/engine/src/copy_index.rs | The bucket format and the proposal row width. The copy-draft lane cutoff is not in this group: it is the setting `copy_max_lanes`. |
+| `GS_CAP` | 256 | kernels/gdn.cu; kernels/qsa.cu | Static shared list, with a fallback above it. It does not bind at 64 lanes. |
+| `MOE_ROUTE_MAX_ROWS` | 2048 | kernels/moe.cu | Static `topk_id[...]` plan arrays. |
+| dense `GRID` / `MOE_HO_BLOCKS` | 48 | crates/kernels/src/dense.rs; kernels/moe.cu | One CTA per SM on GB10's 48 SMs. Sizes `LM_CAND` / `LM_STATS` and `ho_*[]`. |
 | Tile, thread and shared-memory constexprs | — | gemv / hc / gdn / qsa / moe / prefill .cu | Occupancy and pipelining. |
 
 Fixed by the model, not tunable: hidden size 2560; 4 hyper-connection streams; GDN 16/48 heads x 128; QSA 24

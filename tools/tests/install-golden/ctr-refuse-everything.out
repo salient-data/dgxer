@@ -1,0 +1,10 @@
+dry run: nothing will be changed
+installing dgxer v90.2 (prebuilt container) into <W>/home/.local
+install.sh: requirement: an aarch64 (arm64) host is required, as on a DGX Spark (this host is x86_64)
+install.sh: requirement: nvidia-smi was not found: the NVIDIA driver is required, with a GB10 GPU
+install.sh: requirement: 100 GiB of memory is required (this host has 7 GiB)
+install.sh: requirement: missing tools: curl. Install them, then run this script again: sudo apt-get install -y curl tar coreutils
+install.sh: requirement: docker was not found: Docker with the NVIDIA Container Toolkit is required (https://docs.docker.com/engine/install/)
+install.sh: to build dgxer on this machine without Docker, add --from-source
+install.sh: 5 requirement(s) not met; nothing was changed
+rc=1
