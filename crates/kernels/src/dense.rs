@@ -72,16 +72,20 @@ pub const PROJ_OUT_THREADS: u32 = 512;
 /// K splits of `gemv_proj_out_*` (gemv.cu PO_KSPLIT = shapes.def T_PO_KSPLIT): one `partial` slice each.
 /// Qwen3.8: 3 (96 K chunks = 3 x 16 x 2). Qwen4: 2 (PO_K 4096 gives 64 chunks, which 3 does not divide).
 pub const PROJ_OUT_KSPLIT: usize = dgx_shapes::T_PO_KSPLIT;
-/// Output row groups of `gemv_proj_out_*` (gemv.cu PO_RG): one `counters` entry each.
-pub const PROJ_OUT_RG: usize = dgx_shapes::T_PO_RG;
-/// Blocks of a `gemv_proj_out_*` launch: PO_KSPLIT x PO_RG (Qwen3.8: 48, as [`GRID`]; Qwen4: 32). The
-/// kernel derives its row group from `blockIdx.x / PO_KSPLIT`, so launching [`GRID`] blocks at Qwen4
-/// would index counters 16.. and `partial` slices past the end.
-pub const PROJ_OUT_GRID: u32 = (PROJ_OUT_KSPLIT * PROJ_OUT_RG) as u32;
+/// Output row groups of `gemv_proj_out_m*` (gemv.cu PO_FP8_RG): as many as fill [`GRID`] blocks.
+const PROJ_OUT_FP8_RG: usize = GRID as usize / PROJ_OUT_KSPLIT;
+/// Blocks of a launch of the `gemv_proj_out_*` kernel `name`: PO_KSPLIT x the form's row groups. The kernel derives
+/// its row group from `blockIdx.x / PO_KSPLIT`, so another number of blocks leaves outputs unwritten or writes past
+/// the end. Qwen3.8: 48 for every form. Qwen4: 48 for `gemv_proj_out_m*`, 32 for the `_x2` and `_bf16` forms
+/// (gemv.cu PO_RG = shapes.def T_PO_RG).
+pub fn proj_out_grid(name: &std::ffi::CStr) -> u32 {
+    let groups = if crate::names::GEMV_PROJ_OUT.contains(&name) { PROJ_OUT_FP8_RG } else { dgx_shapes::T_PO_RG };
+    (PROJ_OUT_KSPLIT * groups) as u32
+}
 /// FP32 scratch `partial`.
 pub const PROJ_OUT_PARTIAL_FLOATS: usize = PROJ_OUT_KSPLIT * MAX_ROWS * PROJ_OUT_N;
-/// u32 scratch `counters`, zeroed once.
-pub const PROJ_OUT_COUNTERS: usize = PROJ_OUT_RG;
+/// u32 scratch `counters`, zeroed once: one per row group of the form with the most.
+pub const PROJ_OUT_COUNTERS: usize = PROJ_OUT_FP8_RG;
 
 /// `gemv_lm_head_*`.
 pub const LM_HEAD_K: usize = dgx_shapes::HIDDEN;
@@ -148,8 +152,8 @@ pub const HC_PRE_SMEM_BYTES: u32 = hc_smem_bytes() as u32;
 /// 71168 (70592 + 576) for Qwen4.
 pub const HC_PRE_X2_SMEM_BYTES: u32 = (hc_smem_bytes() + hc_smem_lo_bytes()) as u32;
 // The formulas against the values hc.cu's static_asserts hold (hand-derived per model).
-const _: () = assert!(HC_PRE_SMEM_BYTES == if dgx_shapes::IS_QWEN4 { 70592 } else { 98304 }, "hc::Smem size mirror");
-const _: () = assert!(HC_PRE_X2_SMEM_BYTES == if dgx_shapes::IS_QWEN4 { 71168 } else { 99200 }, "hc::Smem + SmemLo size mirror");
+const _: () = assert!(dgx_shapes::IS_MUSE || HC_PRE_SMEM_BYTES == if dgx_shapes::IS_QWEN4 { 70592 } else { 98304 }, "hc::Smem size mirror");
+const _: () = assert!(dgx_shapes::IS_MUSE || HC_PRE_X2_SMEM_BYTES == if dgx_shapes::IS_QWEN4 { 71168 } else { 99200 }, "hc::Smem + SmemLo size mirror");
 /// Down strips with and without the injection rows (4 rows padded to a strip).
 pub const HC_DOWN_STRIPS: usize = dgx_shapes::RANK / STRIP_ROWS + 1;
 pub const HC_DOWN_STRIPS_FINAL: usize = dgx_shapes::RANK / STRIP_ROWS;

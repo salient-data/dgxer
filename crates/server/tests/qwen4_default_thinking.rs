@@ -2,6 +2,8 @@
 //! chat route shows the thinking apart from the answer. Qwen3.8 does not have this default, so those tests need a Qwen4
 //! checkpoint.
 
+#![cfg(not(dgx_muse))]
+
 mod common;
 
 use std::sync::{Arc, Mutex};

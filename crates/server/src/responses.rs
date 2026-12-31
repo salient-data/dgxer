@@ -108,7 +108,12 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{ApiError, AppState, ChatPrep, ChatRun, LeftOut, Outcome, REASONING_EFFORTS, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, now, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
 use crate::engine::FinishReason;
+#[cfg(not(dgx_muse))]
 use crate::parser::{Delta, ParsedCall, StreamParser};
+#[cfg(dgx_muse)]
+use crate::parser::{Delta, ParsedCall};
+#[cfg(dgx_muse)]
+use crate::parser_muse::StreamParser;
 use crate::vision::{self, ContentPiece};
 
 // The request body limit is router-wide: api::ServerConfig::max_body_bytes (default 64 MiB, DGX_MAX_BODY_BYTES).
@@ -451,6 +456,13 @@ fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<(String, Stri
         if let Some(d) = f.get("description").filter(|d| !d.is_null()) {
             func["description"] = d.clone();
         }
+        // Muse's encoder refuses a deferred function: it must see the flag.
+        #[cfg(dgx_muse)]
+        {
+            if let Some(d) = t.get("defer_loading").or_else(|| f.get("defer_loading")) {
+                func["defer_loading"] = d.clone();
+            }
+        }
         out.push(json!({"type": "function", "function": func}));
     }
     Ok((out, dropped))
@@ -553,6 +565,11 @@ struct LeadTrim {
 
 impl LeadTrim {
     fn apply(&mut self, s: &str) -> Option<String> {
+        // Muse's text goes through as written: it starts with no blank lines of the format's.
+        #[cfg(dgx_muse)]
+        {
+            self.started = true;
+        }
         let s = if self.started { s } else { s.trim_start() };
         if s.is_empty() {
             return None;
@@ -599,8 +616,15 @@ fn final_status(out: &Outcome) -> (&'static str, Value, &'static str) {
     }
 }
 
+/// Muse: generated tokens before the first `<|eom|>` of a message to `self`; 0 without one.
+#[cfg(dgx_muse)]
+fn reasoning_tokens(st: &AppState, _thinking: bool, out: &Outcome) -> usize {
+    crate::muse_server::reasoning_tokens(&st.qwen3, &st.tok, &out.token_ids)
+}
+
 /// Generated tokens before `</think>` (all of them when thinking never
 /// closed); 0 with thinking off.
+#[cfg(not(dgx_muse))]
 fn reasoning_tokens(st: &AppState, thinking: bool, out: &Outcome) -> usize {
     if !thinking {
         return 0;
@@ -765,7 +789,11 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         encrypted,
         calls_sent: 0,
         message_sent: false,
+        #[cfg(dgx_muse)]
+        shown: handle.shown(),
     };
+    #[cfg(dgx_muse)]
+    w.shown.streams();
     let started = response_obj(&base, "in_progress", Vec::new(), Value::Null, Value::Null, Value::Null);
     w.send("response.created", json!({"response": started}));
     w.send("response.in_progress", json!({"response": started}));
@@ -842,6 +870,8 @@ struct ItemWriter {
     encrypted: bool,
     calls_sent: usize,
     message_sent: bool,
+    #[cfg(dgx_muse)]
+    shown: Arc<crate::engine::Shown>,
 }
 
 impl ItemWriter {
@@ -921,7 +951,12 @@ impl ItemWriter {
         if kind == ItemKind::Message {
             data["logprobs"] = json!([]);
         }
-        self.send(name, data)
+        let sent = self.send(name, data);
+        #[cfg(dgx_muse)]
+        if sent {
+            self.shown.text();
+        }
+        sent
     }
 
     fn call(&mut self, c: &ParsedCall) -> bool {
@@ -935,6 +970,10 @@ impl ItemWriter {
             && self.send("response.function_call_arguments.delta", json!({"item_id": id, "output_index": index, "delta": c.sent_arguments()}))
             && self.send("response.function_call_arguments.done", json!({"item_id": id, "output_index": index, "name": c.name, "arguments": c.sent_arguments()}))
             && self.send("response.output_item.done", json!({"output_index": index, "item": item}));
+        #[cfg(dgx_muse)]
+        if ok {
+            self.shown.text();
+        }
         self.output.push(item);
         ok
     }

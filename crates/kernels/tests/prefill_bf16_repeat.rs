@@ -30,7 +30,7 @@
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, dense::bf16w, names, prefill as pf};
+use dgx_kernels::{dense, dense::bf16w, names, prefill as pf};
 
 mod bf16_gate;
 use bf16_gate::*;
@@ -212,7 +212,7 @@ fn gemm(e: &Env, what: &str, rows: usize, k: usize, seed: u64) -> (usize, usize)
 #[ignore = "launches CUDA: run inside a take"]
 fn bf16_prefill_kernels_repeat() {
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     let e = Env { ctx, module, stream };
     let mut cells = (0usize, 0usize);

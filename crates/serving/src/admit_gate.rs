@@ -97,6 +97,15 @@ pub(crate) fn park<T>(inbox: &Receiver<T>, limit: Duration) -> Option<T> {
     }
 }
 
+/// Adds the messages of the next `limit` to `msgs`: the requests of a burst reach the channel a few ms apart, and those
+/// that are admitted together share one pass.
+pub(crate) fn gather<T>(inbox: &Receiver<T>, msgs: &mut Vec<T>, limit: Duration) {
+    let until = Instant::now() + limit;
+    while let Ok(m) = inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        msgs.push(m);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

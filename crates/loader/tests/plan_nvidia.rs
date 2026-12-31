@@ -11,6 +11,8 @@
 //!
 //! The port in `t4_pack_is_lossless` is of kernels/moe.cu's source, not of the compiled kernel; the GPU run of the
 //! real kernel on the real pack is a separate check.
+// The plan of a Qwen4 checkpoint.
+#![cfg(not(dgx_muse))]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

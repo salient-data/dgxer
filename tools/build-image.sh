@@ -11,7 +11,7 @@
 # Every binary comes from `dgxer build --image-binaries` (crates/cli native.rs build_cmds), so all of them carry the
 # same path maps and match a reproduced build of the same commit. Steps:
 #   1. a bootstrap CLI (plain cargo build of dgx-cli; it only drives step 2 and is not shipped);
-#   2. per model: dgxer build --recipe <model> --image-binaries, into target-<model>;
+#   2. per model: dgxer build --recipe <the model's> --image-binaries, into target-<model>;
 #   3. the context: the binaries; the CLI from the first model's target, after checking that every model's CLI is
 #      byte-identical (it depends on no model); pins.tsv (sha256 of every binary); USAGE; SOURCES; build-info.json; the
 #      licence files; the seccomp profile; the preparation tools; their Python (tools/build-python.sh, which downloads
@@ -25,25 +25,38 @@
 #      prints the tag, image id, size and package count.
 #
 # Environment: RELEASE (the release name; default: DGXER_VERSION or the release tag at HEAD, else none: tag dgxer:dev),
-# TAG (default dgxer:${RELEASE:-dev}), MODELS (default "qwen4 qwen38"), CACHE (where downloaded inputs are kept,
-# tools/build-python.sh), SOURCES_IMAGE (the reference of the matching sources image, with its digest, which SOURCES and
-# a label then name).
+# TAG (default dgxer:${RELEASE:-dev}; a tag that starts like a release's, dgxer:v1.5..., asks for a clean folder as RELEASE
+# does), MODELS (default "qwen4 qwen38 muse"), CACHE (where downloaded inputs are kept, tools/build-python.sh),
+# SOURCES_IMAGE (the reference of the matching sources image, with its digest, which SOURCES and a label then name).
 # CARGO_TARGET_DIR must be unset: each model builds into its own target-<model>.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+die() { echo "build-image: $*" >&2; exit 1; }
+# The files of this folder that are not as the commit has them: changed files, and files that git does not track. Only what
+# the .gitignore at the top names, the build output, is left out: a file that another ignore list hides counts, be it a
+# list of this machine or a .gitignore further down, which may itself be no part of the commit.
+not_in_commit() {
+  git rev-parse --verify --quiet 'HEAD^{commit}' > /dev/null 2>&1 || { echo "(this folder is not a git commit)"; return; }
+  git diff --name-only HEAD -- && git ls-files --others --exclude-from=.gitignore || echo "(git cannot list the files of this folder)"
+}
 # The release: RELEASE, else DGXER_VERSION (install.sh), else the release tag at HEAD (v1.5, v1.5.1). The CLI's default
 # image (crates/cli plan.rs default_image) follows the same rule, so a build at a release tag tags the image the
 # release's dgxer runs by default, and any other build tags dgxer:dev.
 if [[ -z "${RELEASE:-}" ]]; then
   RELEASE="${DGXER_VERSION:-$(git describe --tags --exact-match HEAD 2>/dev/null || true)}"
   [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || RELEASE=""
+  if [[ -n "$RELEASE" && -z "${DGXER_VERSION:-}" && -n "$(not_in_commit)" ]]; then
+    echo "build-image: this folder has files that $RELEASE does not have, so this is a development build (tag ${TAG:-dgxer:dev})" >&2
+    RELEASE=""
+  fi
 fi
 TAG="${TAG:-dgxer:${RELEASE:-dev}}"
-read -r -a MODELS <<< "${MODELS:-qwen4 qwen38}"
+# What this build is called, if that is a release: RELEASE, or a tag that starts like a release's.
+NAMED="$RELEASE"; [[ -n "$NAMED" || ! "$TAG" =~ :v[0-9]+\.[0-9][^/]*$ ]] || NAMED="$TAG"
+read -r -a MODELS <<< "${MODELS:-qwen4 qwen38 muse}"
 STAGE_ONLY="${STAGE_ONLY:-}"
 SOURCES_IMAGE="${SOURCES_IMAGE:-}"
-die() { echo "build-image: $*" >&2; exit 1; }
 [[ -z "${CARGO_TARGET_DIR:-}" ]] || die "CARGO_TARGET_DIR is set: unset it; each model builds into its own target-<model>"
 (( ${#MODELS[@]} > 0 )) || die "MODELS is empty"
 [[ -z "$STAGE_ONLY" || ! -e "$STAGE_ONLY" ]] || die "STAGE_ONLY=$STAGE_ONLY exists; name a new directory"
@@ -51,9 +64,22 @@ die() { echo "build-image: $*" >&2; exit 1; }
 BASE="$(sed -nE 's/^FROM ([^ ]+@sha256:[0-9a-f]{64}) AS image$/\1/p' docker/dgxer.Dockerfile)"
 [[ -n "$BASE" ]] || die "docker/dgxer.Dockerfile names no base image by digest"
 # A release image builds every layer anew (--no-cache). A development build may reuse the cache.
-CACHE_FLAGS=(); [[ -z "$RELEASE" ]] || CACHE_FLAGS=(--no-cache)
+CACHE_FLAGS=(); [[ -z "$NAMED" ]] || CACHE_FLAGS=(--no-cache)
 # BUILD_FLAGS_ONLY=1: print the docker build flags this run would use, and build nothing (tools/tests/test_build_image.sh).
 if [[ -n "${BUILD_FLAGS_ONLY:-}" ]]; then echo "tag $TAG release ${RELEASE:-none} base ${BASE%%@*} flags --progress=plain ${CACHE_FLAGS[*]}"; exit 0; fi
+
+# A release image holds what its commit holds. Asked before the build and again behind it, which takes minutes.
+HEAD_AT_START="$(git rev-parse HEAD 2>/dev/null || true)"
+release_is_the_commit() {
+  [[ -n "$NAMED" ]] || return 0
+  local x; mapfile -t x < <(not_in_commit)
+  (( ${#x[@]} == 0 )) || die "the image of $NAMED needs a folder that is exactly its commit; not in the commit, ${#x[@]} in all: ${x[*]:0:5}. A build of a changed folder takes another tag, for example TAG=dgxer:dev"
+  [[ "$(git rev-parse HEAD)" == "$HEAD_AT_START" ]] || die "the commit changed during the build"
+}
+release_is_the_commit
+
+# The recipe that builds a model's programs.
+recipe_of() { case "$1" in muse) echo muse-nvfp4 ;; *) echo "$1" ;; esac; }
 
 # 1. The bootstrap CLI.
 cargo build --release --locked -p dgx-cli --bin dgxer
@@ -61,8 +87,9 @@ BOOT="$ROOT/target/release/dgxer"
 
 # 2. The binaries, per model, with one flag source.
 for m in "${MODELS[@]}"; do
-  "$BOOT" build --repo "$ROOT" --recipe "$m" --image-binaries
+  "$BOOT" build --repo "$ROOT" --recipe "$(recipe_of "$m")" --image-binaries
 done
+release_is_the_commit
 
 # 3. The context.
 if [[ -n "$STAGE_ONLY" ]]; then CTX="$STAGE_ONLY"; mkdir -p "$CTX"; CTX="$(cd "$CTX" && pwd)"
@@ -73,7 +100,8 @@ for m in "${MODELS[@]}"; do
   T="$ROOT/target-$m/release"
   mkdir -p "$O/$m"
   cp "$T/dgx-serve-cuda" "$T/dgx-serve" "$O/$m/"
-  cp "$T/examples/weights" "$O/$m/dgx-weights"
+  P=examples/weights; [[ "$m" != muse ]] || P=muse_pack
+  cp "$T/$P" "$O/$m/dgx-weights"
   cmp -s "$T/dgxer" "$ROOT/target-${MODELS[0]}/release/dgxer" \
     || die "the dgxer CLI differs between target-${MODELS[0]} and target-$m: it depends on no model, so the two builds must be byte-identical"
 done
@@ -100,7 +128,10 @@ ln -s ../../seccomp-io-uring.json "$O/host/docker/seccomp-io-uring.json"
 for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do ln -s "../$f" "$O/host/$f"; done
 # What a container install keeps beside the command: the recipes (dgxer update compares two releases'), the installer
 # (dgxer update --rollback runs the installed copy) and the texts it points people to.
-cp -r recipes "$O/host/recipes"
+# Of recipes/ only the files that git tracks: one that .gitignore hides there is in no commit.
+RECIPES=(); while IFS= read -r -d '' f; do [[ ! -e "$f" ]] || RECIPES+=("$f"); done < <(git ls-files -z -- recipes)
+(( ${#RECIPES[@]} > 0 )) || die "git tracks no file in recipes/"
+cp --parents -t "$O/host" -- "${RECIPES[@]}"
 cp install.sh README.md SETTINGS.md "$O/host/"
 echo "The files of $TAG that the host needs: the dgxer command, the weight preparation script, the recipes and the installer. There is no source here." > "$O/host/HOST_FILES"
 COMMIT="$(git rev-parse HEAD 2>/dev/null || echo uncommitted)"
@@ -180,7 +211,7 @@ for m in "${MODELS[@]}"; do
   # The recipe's build fingerprint (crates/cli lock.rs), without a source commit: the commit is the revision label.
   # dgxer start --backend container recomputes it from the recipe and refuses an image whose value differs.
   L="$CTX/$m.lock.toml"
-  "$BOOT" recipe lock "$m" --out "$L" >/dev/null
+  "$BOOT" recipe lock "$(recipe_of "$m")" --out "$L" >/dev/null
   FP="$(awk '/^\[fingerprints\]/ { f = 1; next } /^\[/ { f = 0 } f && $1 == "build" { gsub(/"/, "", $3); print $3 }' "$L")"
   [[ "$FP" =~ ^[0-9a-f]{64}$ ]] || die "no build fingerprint in $L"
   rm -f "$L"

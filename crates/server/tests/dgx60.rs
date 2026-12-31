@@ -311,7 +311,12 @@ fn weather_tools() -> Value {
     ])
 }
 
-const TWO_CALLS: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>";
+/// Two calls in one reply, as the model writes them.
+const TWO_CALLS: &str = if cfg!(dgx_muse) {
+    " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">README.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+} else {
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>"
+};
 
 #[tokio::test]
 async fn parallel_tool_calls_false_allows_one_call() {

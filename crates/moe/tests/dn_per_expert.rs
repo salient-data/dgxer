@@ -15,7 +15,6 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Module, Stream, args};
-use dgx_kernels::FATBIN;
 use dgx_moe::{EXPERT_BYTES, HIDDEN, INTER, NUM_EXPERTS, TOP_K};
 
 // Launch constants of crates/moe/src/prefill.rs (private there).
@@ -132,7 +131,7 @@ struct Env {
 
 fn setup() -> Env {
     let ctx = Context::new(0).unwrap();
-    let m = Module::load(&ctx, FATBIN).unwrap();
+    let m = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let f = |n: &CStr| m.function(n).unwrap_or_else(|e| panic!("{n:?}: {e}"));
     let env = Env {
         stream: Stream::new(&ctx).unwrap(),

@@ -752,7 +752,7 @@ fn decode_file(data: &[u8], url: &str, cfg: &VisionConfig) -> (Outcome, u64, f64
         Some(Err(e)) => Outcome::Refused(e),
         Some(Ok((width, height, _))) => {
             let [_, rows, columns] = span.grid_thw;
-            if (width, height) == (columns as usize * 16, rows as usize * 16) {
+            if (width, height) == (columns as usize * vision::PATCH as usize, rows as usize * vision::PATCH as usize) {
                 Outcome::Read
             } else {
                 Outcome::Fault(format!("resized to {width}x{height}, the span's grid {:?}", span.grid_thw))

@@ -37,7 +37,7 @@ DGX_SHAPE(MAX_CTX,      262144,  1048576)   // engine ceiling; Qwen4's own limit
 //
 //        name                 qwen38    qwen4     used by
 DGX_SHAPE(T_PO_KSPLIT,        3,        2)        // gemv.cu PO_KSPLIT: K splits of gemv_proj_out (64 K chunks must divide by KSPLIT x 16)
-DGX_SHAPE(T_PO_RG,            16,       16)       // gemv.cu PO_RG: output row groups of gemv_proj_out (grid = KSPLIT x RG)
+DGX_SHAPE(T_PO_RG,            16,       16)       // gemv.cu PO_RG: output row groups of gemv_proj_out_x2 and _bf16 (grid = KSPLIT x RG); the FP8 form fills 48 blocks
 DGX_SHAPE(T_HC_KSLICES,       16,       16)       // hc.cu KSLICES: K slices of the hc_pre down projection
 DGX_SHAPE(T_HC_ROW_GROUPS,    3,        3)        // hc.cu ROW_GROUPS: down-strip groups of hc_pre (KSLICES x ROW_GROUPS = 48 blocks)
 DGX_SHAPE(T_HC_COMPUTE_WARPS, 14,       12)       // hc.cu COMPUTE_WARPS: of 16 warps, the rest load the up weights

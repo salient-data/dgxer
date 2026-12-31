@@ -33,6 +33,11 @@ fn noted() -> String {
     format!("{BEFORE}\n\n{}\n\n{AFTER}", note("image"))
 }
 
+/// The message of a user holding `content`, as the model's prompt format writes it.
+fn user_block(content: &str) -> String {
+    if cfg!(dgx_muse) { format!("<|start|>user<|message|>{content}<|eot|>") } else { format!("<|im_start|>user\n{content}<|im_end|>") }
+}
+
 struct Fixture {
     app: axum::Router,
     tok: Tokenizer,
@@ -90,8 +95,12 @@ impl Fixture {
         Ok((r, self.tok.decode(&p)))
     }
 
-    /// The block of a tool result holding `content`, as the model's prompt format writes it.
+    /// The block of a tool result holding `content`, as the model's prompt format writes it. Muse's also names the tool,
+    /// which is `shot` in every request here.
     fn tool_block(&self, content: &str) -> String {
+        if cfg!(dgx_muse) {
+            return format!("<|start|>tool shot<|message|><tool_output name=\"shot\">\n{content}\n</tool_output><|eot|>");
+        }
         if self.qwen4 { format!("<|im_start|>tool\n{content}\n<|im_end|>") } else { format!("<tool_response>\n{content}\n</tool_response>") }
     }
 
@@ -179,7 +188,7 @@ fn responses_picture() -> Value {
 #[tokio::test]
 async fn chat_picture_in_a_user_message() {
     let Some(f) = fixture() else { return };
-    let block = format!("<|im_start|>user\n{}<|im_end|>", noted());
+    let block = user_block(&noted());
     for part in [chat_picture(), json!({"type": "image", "image": DATA_URI}), json!({"type": "input_image", "image_url": DATA_URI})] {
         f.assert_noted(CHAT, chat_user(around("text", part)), chat_user(json!(noted())), &block).await;
     }
@@ -208,7 +217,7 @@ async fn chat_picture_in_a_system_or_assistant_message() {
 #[tokio::test]
 async fn anthropic_picture_in_a_user_message() {
     let Some(f) = fixture() else { return };
-    let block = format!("<|im_start|>user\n{}<|im_end|>", noted());
+    let block = user_block(&noted());
     f.assert_noted(MESSAGES, anthropic_user(around("text", anthropic_picture())), anthropic_user(json!(noted())), &block).await;
 }
 
@@ -222,7 +231,7 @@ async fn anthropic_picture_in_a_tool_result() {
 #[tokio::test]
 async fn responses_picture_in_a_user_message() {
     let Some(f) = fixture() else { return };
-    let block = format!("<|im_start|>user\n{}<|im_end|>", noted());
+    let block = user_block(&noted());
     f.assert_noted(RESPONSES, responses_user(around("input_text", responses_picture())), responses_user(json!(noted())), &block).await;
 }
 
@@ -234,7 +243,7 @@ async fn responses_picture_in_a_tool_result() {
 }
 
 /// The picture notes leave the request's raw JSON in use: an integer too large for 64 bits in a tool call's
-/// arguments is still refused on Qwen4 (serde would have made it a float).
+/// arguments keeps its digits on Qwen4 (serde would have made it a float).
 #[tokio::test]
 async fn a_picture_does_not_change_how_tool_arguments_are_read() {
     let Some(f) = fixture() else { return };
@@ -244,14 +253,31 @@ async fn a_picture_does_not_change_how_tool_arguments_are_read() {
     }
     let body = chat_tool(around("text", chat_picture())).to_string().replace(r#""arguments":"{}""#, r#""arguments":{"n":98765432109876543210}"#);
     let (s, r) = f.send(CHAT, body).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-    assert!(r["error"]["message"].as_str().unwrap().contains("integer out of range"), "{r}");
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let p = f.tok.decode(&f.prompt.lock().unwrap());
+    assert!(p.contains("<parameter=n>\n98765432109876543210\n</parameter>"), "{p}");
+}
+
+/// A call as the server writes it, with an integer of 30 digits, comes back in the next turn: the arguments are text there.
+#[tokio::test]
+async fn an_integer_of_any_size_can_come_back_in_the_history() {
+    let Some(f) = fixture() else { return };
+    let n = "-618970019642690137449562111000";
+    let mut body = chat_tool(json!([{"type": "text", "text": "done"}]));
+    let call = body["messages"].as_array_mut().unwrap().iter_mut().find_map(|m| m.get_mut("tool_calls")).unwrap();
+    call[0]["function"]["arguments"] = json!(format!("{{\"n\": {n}}}"));
+    let (_, p) = f.run(CHAT, body).await.unwrap_or_else(|e| panic!("{e:?}"));
+    // Qwen3.8's template path still rounds it.
+    if f.qwen4 || cfg!(dgx_muse) {
+        assert!(p.contains(n), "{p}");
+    }
 }
 
 // ── the words of the notes ──────────────────────────────────────────────────
 
 /// With image input off the notes for pictures, documents and files keep their words, letter by letter. With it on
-/// they say what the server does read.
+/// they say what the server does read. A Muse build refuses image input at startup, so it runs the first half only; the
+/// second stays open until Muse reads pictures (step 12).
 #[tokio::test]
 async fn notes_for_pictures_documents_and_files_say_what_the_server_reads() {
     let words = [
@@ -263,6 +289,9 @@ async fn notes_for_pictures_documents_and_files_say_what_the_server_reads() {
     let input_file = json!({"type": "input_file", "file_data": "AAAA", "filename": "a.pdf"});
     let role = |role: &str, content: &Value| json!([{"role": role, "content": [content]}, {"role": "user", "content": "go"}]);
     for (images, picture_note, document_note, file_note) in words {
+        if cfg!(dgx_muse) && images {
+            continue;
+        }
         let Some(f) = fixture_with(images) else { return };
         let mut cases = vec![
             (CHAT, chat(role("system", &chat_picture())), picture_note),
@@ -275,11 +304,8 @@ async fn notes_for_pictures_documents_and_files_say_what_the_server_reads() {
             (RESPONSES, responses_user(json!([input_file])), file_note),
             (RESPONSES, responses_tool(json!([input_file])), file_note),
         ];
-        // With image input off, Qwen4's chat route refuses a file.
-        if images || !f.qwen4 {
-            cases.push((CHAT, chat_user(json!([file])), file_note));
-            cases.push((CHAT, chat_tool(json!([file])), file_note));
-        }
+        cases.push((CHAT, chat_user(json!([file])), file_note));
+        cases.push((CHAT, chat_tool(json!([file])), file_note));
         // With image input off, a user's picture gets the picture's note.
         if !images {
             cases.push((CHAT, chat_user(json!([chat_picture()])), picture_note));

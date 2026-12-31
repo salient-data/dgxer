@@ -27,16 +27,45 @@ use dgx_sched::media_key::{PictureKey, PictureNumbers};
 use dgx_server::engine::EngineEvent;
 use dgx_server::pictures::{Hold, HostBytes, PictureId, PictureIndex, PictureInput, Pixels};
 
+/// Pixels on a side of the square that becomes one token.
+const SIDE: usize = dgx_server::vision::FACTOR as usize;
+/// The bytes of a token's resized RGB pixels.
+const TOKEN_BYTES: usize = 3 * SIDE * SIDE;
+
 /// Steps of the tower in one batch while the GPU has nothing else to do.
+#[cfg(not(dgx_muse))]
 const IDLE_STEPS: usize = 4;
 
 /// A request is small if its pictures without rows need at most this many steps together: one Full HD screenshot, or five
 /// pictures of a megapixel.
+#[cfg(not(dgx_muse))]
 const SMALL_STEPS: usize = 166;
 
 /// The most steps that small requests get before an older large one, between two turns of large ones. A turn of a large
 /// request is as long, or one picture if that takes longer.
+#[cfg(not(dgx_muse))]
 const PASS_STEPS: usize = 332;
+
+// The same three for Muse Glimmer's encoder. A picture takes 52 steps up to 8,192 patches, 78 as a Full HD screenshot and 104
+// at most, since a larger one is made smaller. So one picture of any size is small, and so are two of up to 8,192 patches.
+// A step of the largest picture takes 66 ms on average and up to 137, and a request that comes waits for all steps in the
+// queue: the slowest four in a row take 0.51 s beside other work, the slowest six 0.56.
+#[cfg(dgx_muse)]
+const IDLE_STEPS: usize = 2;
+#[cfg(dgx_muse)]
+const SMALL_STEPS: usize = 104;
+#[cfg(dgx_muse)]
+const PASS_STEPS: usize = 208;
+
+/// The positions of a prompt's tokens up to the end of its last picture. Muse Glimmer has one axis and goes on by one for
+/// each token, in a picture too.
+fn positions(pictures: &[Picture]) -> Result<RopePlan, String> {
+    let plan = RopePlan::new(pictures)?;
+    if !cfg!(dgx_muse) {
+        return Ok(plan);
+    }
+    Ok(RopePlan { rows: (0..plan.rows.len() as u32).map(|i| [i; 3]).collect(), delta: 0 })
+}
 
 /// A part of the store: `n` rows from `row0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +242,7 @@ impl ReqMedia {
         let fault = |why: String| EngineEvent::Error(format!("the prompt's pictures do not fit it: {why}"));
         let store = store.ok_or_else(|| fault("this engine takes none".into()))?;
         let grid = |p: &PictureInput| (p.start, p.id.h as usize, p.id.w as usize);
-        let plan = RopePlan::new(&pictures.iter().map(grid).map(|(start, h, w)| Picture { start, h, w }).collect::<Vec<_>>()).map_err(fault)?;
+        let plan = positions(&pictures.iter().map(grid).map(|(start, h, w)| Picture { start, h, w }).collect::<Vec<_>>()).map_err(fault)?;
         if plan.rows.len() >= prompt.len() {
             return Err(fault(format!("one ends at token {} of a prompt of {}", plan.rows.len(), prompt.len())));
         }
@@ -222,7 +251,7 @@ impl ReqMedia {
         for p in pictures {
             let have = match p.pixels {
                 Pixels::New(rgb, bytes) => {
-                    if rgb.len() != 32 * 32 * 3 * p.id.h as usize * p.id.w as usize {
+                    if rgb.len() != TOKEN_BYTES * p.id.h as usize * p.id.w as usize {
                         return Err(fault(format!("{} bytes of pixels for {} x {} tokens", rgb.len(), p.id.h, p.id.w)));
                     }
                     Have::Pixels(rgb, bytes, None)
@@ -594,7 +623,7 @@ impl Sight {
         }
         dgx_server::pictures::PICTURES_READ_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (done, made) = oneshot::channel();
-        let job = Job { rgb, bytes: bytes.clone(), w: 32 * p.id.w as usize, h: 32 * p.id.h as usize, done };
+        let job = Job { rgb, bytes: bytes.clone(), w: SIDE * p.id.w as usize, h: SIDE * p.id.h as usize, done };
         anyhow::ensure!(self.jobs.send(job).is_ok(), "the thread that prepares pictures has ended");
         self.run = Some(Run { req, pic, id: p.id, at, bytes: Some(bytes), stage: Stage::Patches(made) });
         Ok(true)
@@ -656,15 +685,28 @@ pub(crate) fn gives_way(reading: bool, holds: &[bool]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dgx_engine::vision::step_count;
 
-    /// A tower whose runs take `len` steps, or with `len` 0 as many as the real one at `step_rows` patches a step.
+    /// The tests of the order have limits and a step rule of their own, so that they check the same thing for every encoder:
+    /// those of Qwen's encoder.
+    const SMALL: usize = 166;
+    const PASS: usize = 332;
+
+    fn step_rule(patches: usize, step_rows: usize) -> usize {
+        match patches.div_ceil(step_rows) {
+            0 | 1 => 29,
+            chunks => 83 * chunks,
+        }
+    }
+
+    /// A tower whose runs take `len` steps, or with `len` 0 as many as [`step_rule`] says at `step_rows` patches a step.
     #[derive(Default)]
     struct Fake {
         len: usize,
         step_rows: usize,
         left: Option<usize>,
         begun: Vec<(u32, u32, u16)>,
+        /// The patches of the last picture.
+        patches: Vec<u16>,
         copies: Vec<(usize, Part)>,
         steps: usize,
         /// Batches marked and not finished; the most there were.
@@ -679,7 +721,7 @@ mod tests {
 
     impl Tower for Fake {
         fn steps(&self, patches: usize) -> usize {
-            if self.len > 0 { self.len } else { step_count(patches, self.step_rows) }
+            if self.len > 0 { self.len } else { step_rule(patches, self.step_rows) }
         }
         fn ready(&mut self) -> anyhow::Result<bool> {
             Ok(!self.busy_upload)
@@ -689,6 +731,7 @@ mod tests {
             assert!(self.left.is_none(), "a run began over another");
             self.left = Some(self.steps((h * w) as usize));
             self.begun.push((h, w, p[0]));
+            self.patches = p.to_vec();
             Ok(())
         }
         fn step(&mut self) -> anyhow::Result<bool> {
@@ -740,7 +783,7 @@ mod tests {
             let n = (id.h * id.w) as usize;
             let pixels = match s.store.index.hold(&id) {
                 Some(h) => Pixels::Held(h),
-                None => Pixels::New(vec![id.digest[0]; 3072 * n], bytes.clone()),
+                None => Pixels::New(vec![id.digest[0]; TOKEN_BYTES * n], bytes.clone()),
             };
             list.push(PictureInput { start, id, pixels });
             start += n + 1;
@@ -841,6 +884,8 @@ mod tests {
             s.advance(&mut [(8, &mut m)], &mut t, true).unwrap();
         }
         assert_eq!((t.most, t.steps), (2, 2 * IDLE_STEPS));
+        // What a request that comes now has to wait for: Muse's steps are longer, so there are fewer.
+        assert_eq!(t.steps, if cfg!(dgx_muse) { 4 } else { 8 });
     }
 
     #[test]
@@ -867,8 +912,10 @@ mod tests {
     }
 
     /// The usual screenshots, from the resize and the step count that the server uses. The table is in the plan and the report.
+    #[cfg(not(dgx_muse))]
     #[test]
     fn which_screenshots_are_small() {
+        use dgx_engine::vision::step_count;
         use dgx_server::vision::{DEFAULT_MAX_IMAGE_PIXELS, FACTOR, MIN_PIXELS, PATCH, smart_resize};
         for (w, h, patches, steps) in [(1920, 1080, 8160, 166), (2560, 1440, 14_400, 332), (2880, 1800, 20_160, 415), (3840, 2160, 32_640, 664)] {
             let (rh, rw) = smart_resize(h, w, FACTOR, MIN_PIXELS, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
@@ -878,6 +925,27 @@ mod tests {
             println!("{w} x {h}: read as {rw} x {rh}, {p} patches, {n} steps, {}", if n <= SMALL_STEPS { "small" } else { "large" });
             assert_eq!((p, n), (patches, steps), "{w} x {h}");
         }
+        assert_eq!((SMALL_STEPS, PASS_STEPS), (SMALL, PASS), "the tests of the order use the server's limits");
+        assert!((1..200).all(|n| step_rule(4 * n, 4) == step_count(4 * n, 4)), "and its step rule");
+    }
+
+    /// The steps of the usual pictures, from the resize and the step count that the server uses, and what they make small.
+    #[cfg(dgx_muse)]
+    #[test]
+    fn which_requests_are_small() {
+        use dgx_engine::vision::step_count;
+        use dgx_server::vision::{DEFAULT_MAX_IMAGE_PIXELS, FACTOR, MIN_PIXELS, PATCH, smart_resize};
+        let steps = |w, h| {
+            let (rh, rw) = smart_resize(h, w, FACTOR, MIN_PIXELS, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
+            let p = (rh / PATCH * (rw / PATCH)) as usize;
+            (p, step_count(p, 4096))
+        };
+        for (w, h, patches, n) in [(560, 280, 800, 52), (1920, 1080, 10_764, 78), (2560, 1440, 16_320, 104), (3840, 2160, 16_320, 104), (1792, 1792, 16_384, 104)] {
+            assert_eq!(steps(w, h), (patches, n), "{w} x {h}");
+        }
+        assert!((1..=16_384).all(|p| step_count(p, 4096) <= SMALL_STEPS), "one picture alone is small");
+        assert!(2 * step_count(8192, 4096) <= SMALL_STEPS && step_count(8192, 4096) + steps(1920, 1080).1 > SMALL_STEPS);
+        assert_eq!(PASS_STEPS, 2 * SMALL_STEPS);
     }
 
     struct Rnd(u64);
@@ -897,7 +965,12 @@ mod tests {
     /// Steps of a request whose pictures have these sizes in tokens, on a tower with 4 patches (one token) a step: 29 for one
     /// token, else 83 for each. So 2 is as long as a Full HD screenshot, 12 as a picture of 12 megapixels.
     fn cost(pics: &[u32]) -> usize {
-        pics.iter().map(|&n| step_count(4 * n as usize, 4)).sum()
+        pics.iter().map(|&n| step_rule(4 * n as usize, 4)).sum()
+    }
+
+    /// The schedule with the tests' limits.
+    fn ordered(rows: usize) -> Sight {
+        Sight { small_steps: SMALL, pass_steps: PASS, ..sight(rows) }
     }
 
     /// Requests that wait for the tower beside decoding, with room for all of them.
@@ -916,7 +989,7 @@ mod tests {
     impl Line {
         fn new() -> Self {
             let t = Fake { step_rows: 4, ..Fake::default() };
-            Self { s: sight(1 << 16), t, b: bytes(), seeing: Vec::new(), all: Vec::new(), began: Vec::new(), made: 0 }
+            Self { s: ordered(1 << 16), t, b: bytes(), seeing: Vec::new(), all: Vec::new(), began: Vec::new(), made: 0 }
         }
 
         fn arrive(&mut self, pics: &[u32]) -> usize {
@@ -953,7 +1026,7 @@ mod tests {
         }
 
         fn large(&self, req: usize) -> bool {
-            cost(&self.all[req]) > SMALL_STEPS
+            cost(&self.all[req]) > SMALL
         }
 
         fn has_begun(&self, req: usize) -> bool {
@@ -966,7 +1039,7 @@ mod tests {
             let mut now: Option<(u64, usize)> = None;
             let mut out = Vec::new();
             for (b, _) in &self.began {
-                let goes_on = matches!(now, Some((req, had)) if req == b.req && had < PASS_STEPS);
+                let goes_on = matches!(now, Some((req, had)) if req == b.req && had < PASS);
                 let large = self.large(b.req as usize);
                 out.push(large && !goes_on);
                 now = large.then(|| (b.req, if goes_on { now.unwrap().1 } else { 0 } + b.steps));
@@ -976,7 +1049,7 @@ mod tests {
     }
 
     /// Mark C1, over random arrivals: once a small request is here, at most one turn of a large one starts before it, if it and
-    /// the small ones in front that have not begun need at most PASS_STEPS. Gives the number of such requests, and the longest
+    /// the small ones in front that have not begun need at most PASS. Gives the number of such requests, and the longest
     /// wait in steps of those and of the small ones with more in front.
     fn small_ones_wait_for_one_turn(l: &mut Line, seed: u64) -> Result<(usize, usize, usize), String> {
         let mut r = Rnd::new(seed);
@@ -992,7 +1065,7 @@ mod tests {
                 assert_eq!(small, !l.large(req));
                 if small {
                     let front: usize = l.seeing.iter().map(|s| s.0 as usize).filter(|&q| !l.large(q) && !l.has_begun(q)).map(|q| cost(&l.all[q])).sum();
-                    came.push((req, l.began.len(), l.t.steps, front <= PASS_STEPS));
+                    came.push((req, l.began.len(), l.t.steps, front <= PASS));
                 }
             }
             if !l.go() && l.all.len() < 40 {
@@ -1044,13 +1117,13 @@ mod tests {
         assert!(missed.count() > 0, "the mark holds without the rule");
     }
 
-    /// Mark C2: small requests without end, and four turns of large ones. Before each turn at most PASS_STEPS go to small ones.
+    /// Mark C2: small requests without end, and four turns of large ones. Before each turn at most PASS go to small ones.
     fn large_ones_have_their_turns(l: &mut Line, seed: u64) -> Result<(), String> {
         let mut r = Rnd::new(seed);
         let larges: [&[u32]; 3] = [&[12], &[12, 12], &[3]];
         larges.iter().for_each(|p| _ = l.arrive(p));
         let own: usize = larges.iter().map(|p| cost(p)).sum();
-        while l.t.steps < own + 4 * PASS_STEPS {
+        while l.t.steps < own + 4 * PASS {
             while l.seeing.iter().filter(|s| !l.large(s.0 as usize)).count() < 4 {
                 let small: [&[u32]; 3] = [&[1], &[2], &[1, 1, 1]];
                 l.arrive(small[r.below(3)]);
@@ -1063,7 +1136,7 @@ mod tests {
                 (passed, turns) = (0, turns + 1);
             } else if !l.large(b.req as usize) && turns < 4 {
                 passed += b.steps;
-                if passed > PASS_STEPS {
+                if passed > PASS {
                     return Err(format!("seed {seed}: {passed} steps of small requests before turn {}", turns + 1));
                 }
             }
@@ -1109,7 +1182,7 @@ mod tests {
     fn a_full_store(seed: u64, passer_stops: bool) -> Result<(usize, usize), String> {
         const ROWS: usize = 24;
         let (mut r, b) = (Rnd::new(seed), bytes());
-        let (mut s, mut t) = (sight(ROWS), Fake { step_rows: 4, ..Fake::default() });
+        let (mut s, mut t) = (ordered(ROWS), Fake { step_rows: 4, ..Fake::default() });
         s.passer_stops = passer_stops;
         let (mut seeing, mut reading): (Vec<(u64, Box<ReqMedia>)>, Vec<Box<ReqMedia>>) = Default::default();
         let (mut next, mut begun): (u64, Vec<u64>) = (0, Vec::new());
@@ -1211,8 +1284,19 @@ mod tests {
 
     #[test]
     fn a_request_that_leaves_gives_everything_back() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        /// Whether the helper thread may deliver. In stage 0 it does so only after the request has left: `advance` looks for
+        /// the patches in the same call that asks for them, and a fast thread would already have begun the run.
+        static DELIVERS: AtomicBool = AtomicBool::new(false);
+        fn when_let(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u16>, String> {
+            while !DELIVERS.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            first(rgb, w, h)
+        }
         for stage in 0..3 {
-            let (mut s, b) = (sight(300), bytes());
+            DELIVERS.store(stage > 0, SeqCst);
+            let (mut s, b) = (Sight::new(300, Arc::default(), when_let).unwrap(), bytes());
             let mut t = Fake { len: 9, busy_upload: stage == 1, ..Fake::default() };
             let mut m = request(&mut s, &b, &[id(1, 8, 8), id(2, 8, 8)]).unwrap();
             s.advance(&mut [(1, &mut m)], &mut t, false).unwrap();
@@ -1224,6 +1308,7 @@ mod tests {
             drop(m);
             assert!(!s.busy());
             assert_eq!((t.abandoned, s.store.free.left()), ((stage == 2) as usize, 300), "stage {stage}");
+            DELIVERS.store(true, SeqCst);
             // The next picture is not taken for the dropped one, whose patches may still arrive.
             t.busy_upload = false;
             let mut n = request(&mut s, &b, &[id(3, 4, 4)]).unwrap();
@@ -1384,7 +1469,7 @@ mod tests {
         let (mut s, b) = (sight(128), bytes());
         let pic = |start, len| vec![PictureInput { start, id: id(1, 8, 8), pixels: Pixels::New(vec![0; len], b.clone()) }];
         let new = |s: &mut Sight, n: usize, p| ReqMedia::new(&vec![5; n], p, Some(&mut s.store));
-        let full = 3072 * 64;
+        let full = TOKEN_BYTES * 64;
         assert!(new(&mut s, 66, pic(1, full)).unwrap().is_some());
         // The last token must be text: the first round feeds it.
         assert!(matches!(new(&mut s, 65, pic(1, full)), Err(EngineEvent::Error(_))));
@@ -1396,6 +1481,48 @@ mod tests {
         s.store.index.forget(&id(1, 8, 8));
         let late = vec![PictureInput { start: 1, id: id(1, 8, 8), pixels: Pixels::Held(hold) }];
         assert!(matches!(new(&mut s, 66, late), Err(EngineEvent::Unavailable(_))));
+    }
+
+    /// From the encoded file to the tower, by the server's own resize and patches: a PNG of 200 x 100 pixels, each quarter in
+    /// one colour.
+    #[cfg(dgx_muse)]
+    #[test]
+    fn a_picture_reaches_the_tower_in_the_models_own_cells() {
+        use dgx_server::pixels::{ImageSpec, PATCH_VALUES, patches_bf16, resized_rgb};
+        use dgx_server::vision::{DEFAULT_MAX_IMAGE_PIXELS, min_pixels};
+        const QUARTERS: &str = "\
+            89504e470d0a1a0a0000000d49484452000000c80000006408020000004ce4e85c0000012d4944415478daedd2310dc03010 \
+            04b09b3377ce1cfe0a88b2fa503800960cc1992c4a998f9a3162892596586289855862892596586221965862892596588825 \
+            9658628925166289259658628985586289259658622196586289259658882596586289251662892596586289855862892596 \
+            58622196586289259658882596586289251662892596586289855862892596586289a58b5862892596586221965862892596 \
+            5834f6194aff0d25b1c4124b2cb1c412cb18b1c4124b2cb1c4422cb1c4124b2cb1104b2cb1c4124b2cc4124b2cb1c4120bb1 \
+            c4124b2cb1c4422cb1c4124b2cb1104b2cb1c4124b2cc4124b2cb1c4120bb1c4124b2cb1c4422cb1c4124b2cb1104b2cb1c4 \
+            124b2cc4124b2cb1c4120bb1c4124b2cb1c4422cb1c4124b2cb1c432462cb1c4124b2cb1a83c395001fa64fbf2ad00000000 \
+            49454e44ae426082 \
+            ";
+        let hex: Vec<u8> = QUARTERS.bytes().filter(u8::is_ascii_hexdigit).collect();
+        let png: Vec<u8> = hex.chunks(2).map(|d| u8::from_str_radix(std::str::from_utf8(d).unwrap(), 16).unwrap()).collect();
+        let spec = ImageSpec { width: 200, height: 100, min_pixels: min_pixels(), max_pixels: DEFAULT_MAX_IMAGE_PIXELS };
+        let rgb = resized_rgb(&png, &spec).unwrap();
+        assert_eq!((rgb.width, rgb.height), (8 * 28, 4 * 28));
+        let (mut s, mut t) = (Sight::new(100, Arc::default(), patches_bf16).unwrap(), Fake { len: 3, ..Fake::default() });
+        let picture = PictureInput { start: 2, id: id(9, 4, 8), pixels: Pixels::New(rgb.data, bytes()) };
+        let mut m = ReqMedia::new(&[5; 35], vec![picture], Some(&mut s.store)).unwrap().unwrap();
+        assert_eq!(run(&mut s, &mut t, &mut [(1, &mut m)], true), Seen::Going);
+        assert_eq!((t.begun[0].0, t.begun[0].1, t.patches.len()), (8, 16, 8 * 16 * PATCH_VALUES));
+        // The four corners: patches go row by row over the picture, colours one after the other within a frame.
+        let value = |v: u8| (f32::from(v) - 127.5) / 127.5;
+        for (patch, colour) in [(0, [255, 0, 10]), (15, [0, 255, 20]), (7 * 16, [30, 40, 255]), (8 * 16 - 1, [200, 180, 0])] {
+            for frame in 0..2 {
+                for (c, v) in colour.into_iter().enumerate() {
+                    let got = f32::from_bits(u32::from(t.patches[patch * PATCH_VALUES + (3 * frame + c) * 196]) << 16);
+                    assert!((got - value(v)).abs() < 0.003, "patch {patch}, frame {frame}, colour {c}: {got}");
+                }
+            }
+        }
+        let lane = m.lane();
+        assert_eq!(lane.rows.iter().map(|r| (r.start, r.n)).collect::<Vec<_>>(), [(2, 32)]);
+        assert_eq!((lane.plan.rows, lane.plan.delta), ((0..34).map(|i| [i; 3]).collect(), 0), "one position for each token");
     }
 
     #[test]

@@ -31,7 +31,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, names, prefill as pf};
+use dgx_kernels::{dense, names, prefill as pf};
 
 mod bf16_gate;
 use bf16_gate::*;
@@ -195,7 +195,7 @@ fn report(arm: &str, m: usize, outs: &[Vec<u16>]) -> usize {
 fn hc_up_repeat() {
     let reps: usize = std::env::var("HCU_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(REPS);
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     let e = Env { ctx, module, stream };
     println!(

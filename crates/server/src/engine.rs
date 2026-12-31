@@ -107,6 +107,45 @@ pub enum EngineEvent {
 
 pub type RequestId = u64;
 
+/// What the client of a streaming request has been sent, for an engine that lets a prompt wait until the others can read on.
+/// The route writes it and the engine reads it, without a lock. A request that does not stream leaves it as it is.
+#[cfg(dgx_muse)]
+#[derive(Debug, Default)]
+pub struct Shown {
+    streams: std::sync::atomic::AtomicBool,
+    /// Text has gone out since the last [`Self::handled`].
+    fresh: std::sync::atomic::AtomicBool,
+    seen: std::sync::atomic::AtomicU32,
+    handled: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(dgx_muse)]
+impl Shown {
+    /// The client reads the answer while it is written.
+    pub fn streams(&self) {
+        self.streams.store(true, Ordering::Release);
+    }
+
+    /// An event with text of the answer, or with a tool call, has been sent: not a header, a role or a ping.
+    pub fn text(&self) {
+        self.fresh.store(true, Ordering::Relaxed);
+    }
+
+    /// The answer's first `n` tokens are handled: what they show has been sent.
+    pub fn handled(&self, n: u32) {
+        if self.fresh.swap(false, Ordering::Relaxed) {
+            self.seen.store(n, Ordering::Relaxed);
+        }
+        self.handled.store(n, Ordering::Release);
+    }
+
+    /// The tokens handled, and the count at the last text (0: none yet). None: the request does not stream.
+    pub fn look(&self) -> Option<(u32, u32)> {
+        let handled = self.handled.load(Ordering::Acquire);
+        self.streams.load(Ordering::Acquire).then(|| (handled, self.seen.load(Ordering::Relaxed)))
+    }
+}
+
 /// One running generation. Dropping it cancels the request.
 pub struct RequestHandle {
     pub id: RequestId,
@@ -117,11 +156,35 @@ pub struct RequestHandle {
     cached: Option<Arc<AtomicUsize>>,
     /// The prompt's length in tokens (see [`Self::with_prompt_tokens`]).
     prompt: usize,
+    /// See [`Shown`]. An engine that does not read it has its own one here.
+    #[cfg(dgx_muse)]
+    shown: Arc<Shown>,
 }
 
 impl RequestHandle {
     pub fn new(id: RequestId, events: mpsc::UnboundedReceiver<EngineEvent>, engine: Arc<dyn Engine>) -> Self {
-        Self { id, events, engine, done: false, cached: None, prompt: 0 }
+        Self {
+            id,
+            events,
+            engine,
+            done: false,
+            cached: None,
+            prompt: 0,
+            #[cfg(dgx_muse)]
+            shown: Arc::default(),
+        }
+    }
+
+    /// Attaches the cell that the engine reads.
+    #[cfg(dgx_muse)]
+    pub fn with_shown(mut self, cell: Arc<Shown>) -> Self {
+        self.shown = cell;
+        self
+    }
+
+    #[cfg(dgx_muse)]
+    pub fn shown(&self) -> Arc<Shown> {
+        self.shown.clone()
     }
 
     /// Attaches the cell in which the engine stores, when it admits the
@@ -160,6 +223,14 @@ impl RequestHandle {
     pub fn cancel(&mut self) {
         if !self.done {
             self.engine.cancel(self.id);
+            self.done = true;
+        }
+    }
+
+    /// Ends the generation because the answer is complete, e.g. at a stop string: [`Engine::finish`].
+    pub fn finish(&mut self) {
+        if !self.done {
+            self.engine.finish(self.id);
             self.done = true;
         }
     }
@@ -328,6 +399,11 @@ pub trait Engine: Send + Sync + 'static {
     fn submit(self: Arc<Self>, req: GenerateRequest) -> anyhow::Result<RequestHandle>;
     /// Stops a generation and frees its slot; idempotent.
     fn cancel(&self, id: RequestId);
+    /// Stops a generation whose answer is complete: as [`cancel`](Self::cancel), but an engine with a prefix cache may
+    /// keep what the request computed for the next turn.
+    fn finish(&self, id: RequestId) {
+        self.cancel(id);
+    }
     /// Requests currently generating (the `vllm:num_requests_running` gauge).
     fn running(&self) -> usize;
     /// Requests admitted but not yet generating.

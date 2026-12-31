@@ -76,6 +76,8 @@
 
 use std::path::PathBuf;
 
+#[cfg(dgx_muse)]
+extern crate dgx_muse as dgx_engine;
 use dgx_engine::Options;
 
 // The three copies of the padded vocabulary width agree (dgx-server does not depend on dgx-engine).
@@ -87,8 +89,11 @@ use dgx_serving::{CudaEngine, WorkerConfig, config};
 /// steps at a time.
 const STEP_ROWS: usize = 4096;
 
+#[cfg(not(dgx_muse))]
 #[path = "../../../engine/src/bin/common/load.rs"]
 mod load;
+#[cfg(dgx_muse)]
+use dgx_engine::load;
 
 fn main() -> anyhow::Result<()> {
     // Settings first, before any thread: the command line, the environment and the config file.
@@ -125,7 +130,7 @@ fn main() -> anyhow::Result<()> {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(std::env::var("HOME")? + "/.cache/dgxer/qwen38-flash-next.dgxw"),
     };
-    // Defaults: 262,144-token context, 8 lanes, 16 snapshots, 600K KV tokens.
+    // Defaults: 262,144-token context, 8 lanes, 16 snapshots (32 with Muse), 600K KV tokens.
     let max_ctx: usize = cfg.parse("max_model_len")?;
     let lanes: usize = cfg.parse("lanes")?;
     let snapshots: usize = cfg.parse("snapshots")?;
@@ -160,6 +165,18 @@ fn main() -> anyhow::Result<()> {
     vision.max_decoded_bytes = cfg.parse("vision_max_decoded_bytes")?;
 
     let ckpt = ckpt.ok_or_else(|| anyhow::anyhow!("no checkpoint; pass --checkpoint"))?;
+    #[cfg(dgx_muse)] // first, so that another model is refused by its name and not for a file that differs
+    load::check_model(&ckpt)?;
+    if dgx_shapes::IS_MUSE {
+        config::check_muse(&cfg)?;
+    } else {
+        config::check_no_drafter(&cfg)?;
+    }
+    #[cfg(dgx_muse)]
+    let drafter = {
+        let path = |name: &str| cfg.given(name).filter(|p| !p.is_empty()).map(std::path::Path::new);
+        load::check_drafter_files(path("drafter_checkpoint"), path("drafter_packed"))?.map(|(dir, file)| (dir.to_path_buf(), file.to_path_buf()))
+    };
     // Read before the model loads, so a bad key file fails at once.
     let api_key = dgx_server::auth::load_api_key(api_key, api_key_file.as_deref())?;
     let hosts = dgx_server::auth::HostNames::new(dgx_server::auth::own_host_name().as_deref(), &host, cfg.str("allowed_hosts"))
@@ -179,15 +196,37 @@ fn main() -> anyhow::Result<()> {
         s.stop = conf_stop.unwrap_or(s.stop);
         s.cum_stop = cum_stop.unwrap_or(s.cum_stop);
     }
+    // Muse Glimmer's own rules: with the drafter's files every lane drafts as deep as the drafter goes, without them nobody does.
+    #[cfg(dgx_muse)]
+    if let (Some(s), None, true) = (wc.spec.as_mut(), fixed, drafter.is_some()) {
+        s.max_depth = dgx_engine::round_forward::DRAFTER_DEPTH;
+    }
     // The round runs every lane's verify rows in one forward: DGX_ROUND_ROWS rows (default 64; 32, 40 or 48;
     // above 32, padded row tiers). Without speculation, nonspec_max_rows (default 8).
-    let max_rows = if wc.spec.is_some() { dgx_spec::round::round_rows_env() } else { cfg.parse("nonspec_max_rows")? };
-    if wc.spec.is_some() {
+    // Muse Glimmer's rounds have a row for each lane and each draft, up to the 64 of its kernels, and none of the settings below.
+    let max_rows = match wc.spec {
+        #[cfg(dgx_muse)]
+        Some(s) => dgx_engine::round_forward::most_rows(lanes, s.max_depth),
+        #[cfg(not(dgx_muse))]
+        Some(_) => dgx_spec::round::round_rows_env(),
+        None => cfg.parse("nonspec_max_rows")?,
+    };
+    if dgx_shapes::IS_MUSE {
+        eprintln!("dgx-serve-cuda: muse rounds: {}", match wc.spec {
+            Some(s) if s.max_depth > 0 => format!("shared, {lanes} lanes, up to {} drafts for each and {max_rows} rows together", s.max_depth),
+            Some(_) => format!("shared, one row for each of {lanes} lanes, no drafts"),
+            None => "off, one token per lane per step".into(),
+        });
+    } else if wc.spec.is_some() {
         // Log the round this server runs in one line, and refuse a copy-flags / row-cap pair whose rounds
         // can never reach the cap (such a pair would otherwise run at 32 rows without saying so).
         use dgx_spec::round::{copy_flags_env, round_config_line, row_reach, RowReach};
         let flags = copy_flags_env();
         let copy_on = dgx_engine::copy_index::CopyConfig::from_env()?.enabled;
+        if copy_on {
+            // The round's setup refuses the same, but only after the weights are loaded.
+            dgx_engine::copy_index::copy_lanes_check(lanes, dgx_engine::copy_index::copy_max_lanes()).map_err(|e| anyhow::anyhow!(e))?;
+        }
         eprintln!("dgx-serve-cuda: {}", round_config_line(flags, max_rows, copy_on));
         match row_reach(flags, max_rows, copy_on) {
             RowReach::Full => {}
@@ -224,12 +263,30 @@ fn main() -> anyhow::Result<()> {
     let seq_rows = opts.seq_rows;
     // The pages a lane holds past its length must cover its rounds in flight (one line on failure).
     dgx_serving::page_reserve_covers(seq_rows, dgx_sched::sched::round_tokens())?;
+    if let Some(s) = &wc.spec {
+        dgx_serving::rounds_fit(s.max_depth, lanes, max_rows, dgx_sched::sched::round_tokens())?;
+    }
     let (usable, margin) = (dgx_serving::usable_context(max_ctx, seq_rows), dgx_serving::context_margin(seq_rows));
     if cfg.check_memory {
         // A server of the other model would give a number for this checkpoint: it is refused as at a start.
         load::check_model(&ckpt)?;
+        #[cfg(dgx_muse)]
+        {
+            let sum = dgx_muse::size::examine(&ckpt, &packed, drafter.as_ref().map(|(dir, file)| (dir.as_path(), file.as_path())), &opts, dgx_serving::start_memory::sight(&vision))?;
+            println!("memory_needed_bytes = {}", sum.needed());
+            for (part, bytes) in sum.parts {
+                println!("memory_part_{part} = {bytes}");
+            }
+            println!("memory_pool_pages = {}", sum.pool_pages);
+            println!("memory_context_pages = {}", sum.context_pages);
+            println!("memory_page_tokens = {}", dgx_engine::PAGE);
+            for line in sum.refusal.iter().flat_map(|text| text.lines()) {
+                println!("memory_refusal = {line}");
+            }
+        }
         // The number the start check below turns on, from the same settings, before anything is loaded, and what that
         // check would say now if it refused.
+        #[cfg(not(dgx_muse))]
         if let Some(sum) = dgx_serving::start_memory::examine(&vision, &ckpt, &packed, &opts, wc.pass_rows, STEP_ROWS)? {
             println!("memory_needed_bytes = {}", sum.needed);
             for (part, bytes) in sum.parts {
@@ -250,32 +307,50 @@ fn main() -> anyhow::Result<()> {
     // exhaust it.
     let round_bound = wc.pass_rows.min(max_ctx).max(max_rows);
     let precision = cfg.str("qwen4_dense_precision").to_string();
-    // A picture's patches are 16 x 16 pixels; the tower takes them in squares of four.
+    // The tower takes a picture's patches (dgx_server::vision::PATCH pixels a side) in squares of four.
     let most_patches = vision.enabled.then(|| vision.most_patches());
     let pass_rows = wc.pass_rows;
     let engine = CudaEngine::start_with_tower(
         move || {
             // With image input on, before anything is loaded or allocated: the pool, the tower, the engine's other
             // buffers and the pictures must fit too.
-            let memory = dgx_serving::start_memory::check(&vision, &dir, &packed, &opts, pass_rows, STEP_ROWS)?;
+            #[cfg(not(dgx_muse))]
+            let memory = dgx_serving::start_memory::check(&vision, &dir, &packed, &opts, pass_rows, STEP_ROWS)?.map(|m| (m.tower, m.pictures));
+            #[cfg(dgx_muse)] // the same two parts of its own sum
+            let memory = {
+                let _ = pass_rows;
+                let drafter = drafter.as_ref().map(|(dir, file)| (dir.as_path(), file.as_path()));
+                let sum = dgx_serving::start_memory::check(&vision, &dir, &packed, drafter, &opts)?;
+                sum.map(|s| (s.part("images"), s.part("reading")))
+            };
             // Before the model: a checkpoint without the tower's shard fails at once, with the file's name.
             // This host copy (under 1 GiB) lives until the tower is on the GPU, and never adds to the sum the check
             // made: by then the loader's 1 GiB of staging, which the check counts, is freed again, and the prompt
             // pass buffers and the pictures, which it counts too, do not exist yet.
+            #[cfg(not(dgx_muse))]
             let tower_weights = most_patches.map(|_| dgx_loader::vision::load(&dir)).transpose()?;
+            #[cfg(not(dgx_muse))]
             let e = load::engine_from_dgxw_with_round_bound(&dir, &packed, opts, round_bound)?;
+            #[cfg(dgx_muse)] // the bound is for the table of the Qwen models
+            let e = {
+                let _ = round_bound;
+                load::engine_with_drafter(&dir, &packed, drafter.as_ref().map(|(dir, file)| (dir.as_path(), file.as_path())), opts)?
+            };
             // The pack's dense format must be the setting's (Qwen4); the manifest is known only once the pack is read.
             config::check_dense_pack(&precision, dgx_shapes::IS_QWEN4, e.weights.manifest.dense_bf16()).map_err(dgx_engine::Error::Other)?;
-            let (Some(w), Some(most), Some(memory)) = (tower_weights, most_patches, memory) else { return Ok((e, None)) };
+            let (Some(most), Some((tower_bytes, picture_bytes))) = (most_patches, memory) else { return Ok((e, None)) };
             use dgx_engine::vision::VisionTower;
-            let tower = VisionTower::new(&e.ctx, &e.module, w, most, STEP_ROWS, dgx_kernels::vision::PosSum::EachStep)?;
+            #[cfg(dgx_muse)] // reads its weights itself, piece by piece
+            let tower = VisionTower::new(&e.ctx, &e.module, &dir, most)?;
+            #[cfg(not(dgx_muse))]
+            let tower = VisionTower::new(&e.ctx, &e.module, tower_weights.expect("loaded with image input on"), most, STEP_ROWS, dgx_kernels::vision::PosSum::EachStep)?;
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             eprintln!(
                 "dgx-serve-cuda: vision on: pictures of up to {} pixels, {:.2} GiB for the tower and the pictures' rows, \
                  up to {:.2} GiB of host memory for pictures being read",
-                most * 256,
-                gib(memory.tower),
-                gib(memory.pictures)
+                most * (dgx_server::vision::PATCH * dgx_server::vision::PATCH) as usize,
+                gib(tower_bytes),
+                gib(picture_bytes)
             );
             Ok((e, Some(tower)))
         },
@@ -291,7 +366,7 @@ fn main() -> anyhow::Result<()> {
         eprintln!(
             "dgx-serve-cuda: prefill quantum {} ms per decode round ({})",
             wc.prefill_quantum_ms,
-            if wc.prefill_first { "inactive: prefill first" } else { "QSA layers cut between selection groups of 4096 rows" }
+            if wc.prefill_first { "inactive: prefill first" } else if dgx_shapes::IS_MUSE { "whole layers" } else { "QSA layers cut between selection groups of 4096 rows" }
         );
     }
     eprintln!("dgx-serve-cuda: first round ahead {}", if wc.first_round_ahead { "on (a started lane's first round queues before the next pass)" } else { "off" });

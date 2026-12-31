@@ -43,14 +43,14 @@ pub const NV_SCALES: usize = dgx_shapes::PLE_HEAD / 16;
 /// Bytes per row in the NVFP4 row file: codes, scales, then zero bytes up to a multiple of 16 (96 at Qwen3.8, 80 at
 /// Qwen4), so that the gather kernels read whole 16-byte words. Qwen3.8 copies its rows into 160-byte cache slots.
 pub const NV_ROW_BYTES: usize = (NV_CODES + NV_SCALES).next_multiple_of(16);
-const _: () = assert!(NV_ROW_BYTES == if dgx_shapes::IS_QWEN4 { 80 } else { 96 }, "NVFP4 PLE row bytes per model");
+const _: () = assert!(dgx_shapes::IS_MUSE || NV_ROW_BYTES == if dgx_shapes::IS_QWEN4 { 80 } else { 96 }, "NVFP4 PLE row bytes per model");
 /// O_DIRECT alignment for offset, length and buffer address.
 pub const DIRECT_ALIGN: usize = 4096;
 // A row must fit in the two pages `DirectBuf` holds, wherever it starts. (256 divides 4096, but a shard's
 // first row sits at an arbitrary 8-byte offset in its file, so a row may still straddle a page.)
 const _: () = assert!(ROW_BYTES <= DIRECT_ALIGN, "a PLE row must span at most two O_DIRECT pages");
 const _: () = assert!(crate::hash::NUM_HEADS == dgx_shapes::NGRAM_HEADS, "the hasher's heads are the shapes' n-gram heads");
-const _: () = assert!(ROW_BYTES == if dgx_shapes::IS_QWEN4 { 256 } else { 160 }, "PLE row bytes per model");
+const _: () = assert!(dgx_shapes::IS_MUSE || ROW_BYTES == if dgx_shapes::IS_QWEN4 { 256 } else { 160 }, "PLE row bytes per model");
 
 const SHARD_PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
 

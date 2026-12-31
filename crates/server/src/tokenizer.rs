@@ -4,17 +4,26 @@ use std::path::Path;
 
 use tokenizers::Tokenizer as HfTokenizer;
 
+use crate::vision::{PICTURE_END, PICTURE_START, PICTURE_TOKEN};
+
 /// Vocabulary width of the model's logits (lm_head rows); larger than the
 /// tokenizer's own vocabulary, which ends at the last added token.
-pub const MODEL_VOCAB: u32 = 248_320;
+pub const MODEL_VOCAB: u32 = dgx_shapes::PADDED_VOCAB as u32;
 
 /// Placeholder tokens that stand for pixel or audio embeddings. The chat
 /// template emits the vision ones for image and video content parts; user
 /// text can spell any of them. With no embeddings behind them the model reads
 /// garbage, so encoding replaces each with its spelling as ordinary text.
+#[cfg(not(dgx_muse))]
 pub const MEDIA_TOKENS: [&str; 8] = [
     "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>",
     "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>",
+];
+/// Muse Glimmer's names for them. A chat prompt cannot spell one as a token; a completion prompt's text can.
+#[cfg(dgx_muse)]
+pub const MEDIA_TOKENS: [&str; 8] = [
+    "<|image|>", "<|video|>", "<|patch|>", "<|image_start|>", "<|image_end|>",
+    "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>",
 ];
 
 /// How a long text is encoded, so that encoding can stop at a limit and its memory does not grow with the text. Sizes in
@@ -34,14 +43,15 @@ struct Pieces {
 const PIECES: Pieces = Pieces { whole: 4 << 20, piece: 1 << 20, longest: 4 << 20 };
 
 /// The first place at or after `from` where `text` can be cut without a change of its ids: after a newline before a
-/// visible ASCII character, or between an ASCII letter and an ASCII digit. The split patterns of both models always
-/// end a match there, and normalization never joins characters across it.
+/// visible ASCII character other than `/`, or between an ASCII letter and an ASCII digit. The split patterns of all models
+/// always end a match there (Muse Glimmer's lets a `/` go on after punctuation and newlines), and normalization never
+/// joins characters across it.
 fn next_cut(text: &[u8], from: usize) -> Option<usize> {
     (from.max(1)..text.len()).find(|&i| is_cut(text[i - 1], text[i]))
 }
 
 fn is_cut(a: u8, b: u8) -> bool {
-    (a == b'\n' && b.is_ascii_graphic()) || (a.is_ascii_alphabetic() && b.is_ascii_digit()) || (a.is_ascii_digit() && b.is_ascii_alphabetic())
+    (a == b'\n' && b.is_ascii_graphic() && b != b'/') || (a.is_ascii_alphabetic() && b.is_ascii_digit()) || (a.is_ascii_digit() && b.is_ascii_alphabetic())
 }
 
 pub struct Tokenizer {
@@ -60,6 +70,7 @@ pub struct Tokenizer {
     /// The same tokenizer with no added tokens, for segments whose control-token names are plain text
     /// ([`encode_segments`](Self::encode_segments)); loaded only for Qwen4 ([`load_data_mode`](Self::load_data_mode)).
     data: Option<HfTokenizer>,
+    /// The token that ends a turn: `<|im_end|>`, or Muse Glimmer's `<|eot|>`.
     pub im_end: u32,
     pub endoftext: u32,
 }
@@ -70,7 +81,8 @@ impl Tokenizer {
         let mut special_ids: Vec<u32> =
             hf.get_added_tokens_decoder().into_iter().filter(|(_, t)| t.special).map(|(id, _)| id).collect();
         special_ids.sort_unstable();
-        let id = |s: &str| hf.token_to_id(s).ok_or_else(|| anyhow::anyhow!("tokenizer has no {s}"));
+        // Qwen's name of the token, then Muse Glimmer's.
+        let id = |qwen: &str, muse: &str| hf.token_to_id(qwen).or_else(|| hf.token_to_id(muse)).ok_or_else(|| anyhow::anyhow!("tokenizer has no {qwen}"));
         // "<|", the name and "|>" encoded apart: none of the three pieces is an
         // added token, so the result is plain text that decodes to the name.
         let plain = |s: &str| hf.encode(s, false).map(|e| e.get_ids().to_vec()).unwrap_or_default();
@@ -83,7 +95,7 @@ impl Tokenizer {
             .collect();
         media.sort_unstable_by_key(|m| m.0);
         let can_cut = hf.get_added_tokens_decoder().values().all(|t| next_cut(t.content.as_bytes(), 0).is_none() && !t.lstrip && !t.rstrip);
-        Ok(Self { can_cut, im_end: id("<|im_end|>")?, endoftext: id("<|endoftext|>")?, hf, special_ids, media, data: None })
+        Ok(Self { can_cut, im_end: id("<|im_end|>", "<|eot|>")?, endoftext: id("<|endoftext|>", "<|end_of_text|>")?, hf, special_ids, media, data: None })
     }
 
     /// Builds the data-mode tokenizer from `path` (the tokenizer.json this tokenizer was loaded from): the file's
@@ -140,8 +152,8 @@ impl Tokenizer {
     }
 
     /// [`encode_segments_up_to`](Self::encode_segments_up_to) for a prompt with pictures. `pictures` holds, ascending,
-    /// each picture's segment index and token count; that segment becomes `<|vision_start|>`, the count of
-    /// `<|image_pad|>` ids and `<|vision_end|>`, whatever its text (a picture segment is the only source of these
+    /// each picture's segment index and token count; that segment becomes [`PICTURE_START`], the count of
+    /// [`PICTURE_TOKEN`] ids and [`PICTURE_END`], whatever its text (a picture segment is the only source of these
     /// ids: [`encode`](Self::encode) gives their spellings). Returns the ids and, per picture reached before `limit`,
     /// the index of its first pad id.
     pub fn encode_segments_with_pictures(
@@ -158,10 +170,10 @@ impl Tokenizer {
             }
             if let Some(&(_, n)) = next.next_if(|p| p.0 == at) {
                 let id = |s: &str| self.hf.token_to_id(s).ok_or_else(|| anyhow::anyhow!("the tokenizer has no {s}"));
-                ids.push(id("<|vision_start|>")?);
+                ids.push(id(PICTURE_START)?);
                 offsets.push(ids.len());
-                ids.extend(std::iter::repeat_n(id("<|image_pad|>")?, n));
-                ids.push(id("<|vision_end|>")?);
+                ids.extend(std::iter::repeat_n(id(PICTURE_TOKEN)?, n));
+                ids.push(id(PICTURE_END)?);
                 continue;
             }
             let left = limit - ids.len();
@@ -198,8 +210,8 @@ impl Tokenizer {
     /// [`encode`](Self::encode) for a prompt rendered with image sentinels
     /// ([`crate::vision::VisionTemplate`]): the text between sentinels is
     /// encoded as `encode` does (placeholder spellings stay text), and sentinel
-    /// k becomes `<|vision_start|>`, `tokens[k]` `<|image_pad|>` ids and
-    /// `<|vision_end|>`. Returns the ids and, per image, the index of its first
+    /// k becomes [`PICTURE_START`], `tokens[k]` [`PICTURE_TOKEN`] ids and
+    /// [`PICTURE_END`]. Returns the ids and, per image, the index of its first
     /// pad id. The text must hold exactly `tokens.len()` sentinels.
     pub fn encode_with_media(&self, text: &str, sentinel: &str, tokens: &[usize]) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
         self.encode_with_media_masked(text, sentinel, tokens, None, usize::MAX)
@@ -217,7 +229,7 @@ impl Tokenizer {
         limit: usize,
     ) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
         let id = |s: &str| self.hf.token_to_id(s).ok_or_else(|| anyhow::anyhow!("the tokenizer has no {s}"));
-        let (start, pad, end) = (id("<|vision_start|>")?, id("<|image_pad|>")?, id("<|vision_end|>")?);
+        let (start, pad, end) = (id(PICTURE_START)?, id(PICTURE_TOKEN)?, id(PICTURE_END)?);
         let pieces: Vec<&str> = text.split(sentinel).collect();
         anyhow::ensure!(
             pieces.len() == tokens.len() + 1,

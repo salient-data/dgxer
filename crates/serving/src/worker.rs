@@ -15,11 +15,13 @@ use dgx_spec::round::{ERR_CATCHUP, ERR_ROWS, LERR_CATCHUP, LERR_NONFINITE};
 use dgx_spec::sample::SampleSeq;
 use tokio::sync::mpsc;
 
-use crate::admit_gate::{AdmitGate, Mark, PARK, Wake, park};
+use crate::admit_gate::{AdmitGate, Mark, PARK, Wake, gather, park};
 use crate::pictures::{ReqMedia, Seen, Sight, gives_way};
 use crate::tower::{GpuTower, OnStream};
 use crate::robust::Robust;
 use crate::sample::{self, Rng};
+#[cfg(dgx_muse)]
+use crate::text_first::{LOOK_LIMIT, LaneText, TextFirst, piece_first};
 
 /// DGX_SERVE_DEBUG=1: a line per admission, pass, start, finished round and stop.
 fn debug() -> bool {
@@ -249,13 +251,34 @@ pub struct SpecConfig {
 /// stall against prefill first). Qwen3.8 builds keep prefill
 /// first and 8192 until their own check. [`WorkerConfig::default`] stays prefill first with 8192 on both models: it is
 /// the library and test default, and the server sets both fields from its settings.
-pub const SERVER_PREFILL_FIRST: bool = !dgx_shapes::IS_QWEN4;
+/// Muse builds interleave too, by time ([`SERVER_PREFILL_QUANTUM_MS`]).
+// Only a test reads it: it compares the setting's default in config.rs with this value.
+#[allow(dead_code)]
+pub const SERVER_PREFILL_FIRST: bool = !dgx_shapes::IS_QWEN4 && !dgx_shapes::IS_MUSE;
+/// dgx-serve-cuda's default of the setting `prefill_quantum_ms`. On Muse a pass at 260,000 tokens takes more than 4 s, so a fixed number of layers a round
+/// cannot keep the other sessions' waits short.
+// Only a test reads it: it compares the setting's default in config.rs with this value.
+#[allow(dead_code)]
+pub const SERVER_PREFILL_QUANTUM_MS: &str = if dgx_shapes::IS_MUSE { "500" } else { "0" };
+/// With the prefill quantum: a pass's end runs directly behind its last piece, without a round between them. On Muse it is the drafter's keys, some 24 ms.
+/// The other models give it a round of its own, because it can wait for the n-gram table.
+const PASS_END_JOINS: bool = dgx_shapes::IS_MUSE;
 /// See [`SERVER_PREFILL_FIRST`].
 pub const SERVER_PREFILL_ROWS_PER_ROUND: usize = if dgx_shapes::IS_QWEN4 { 65536 } else { 8192 };
 
+/// The default of the setting `vision_steps_per_round`, for each model on its own: 2 on Qwen4, where it was measured; one
+/// step where it was not.
+pub const fn vision_steps_default(model: dgx_shapes::Family) -> usize {
+    use dgx_shapes::Family::{Muse, Qwen4, Qwen38};
+    match model {
+        Qwen4 => 2,
+        Qwen38 | Muse => 1,
+    }
+}
+
 impl Default for WorkerConfig {
     fn default() -> Self {
-        Self { prefill_rows_per_round: 8192, prefill_first: true, pass_rows: 16384, spec: None, pack_admission: false, admit_window: std::time::Duration::from_millis(2), drain_at_pass: false, first_round_ahead: false, queue: QueueLimits::default(), real_vocab: dgx_engine::VOCAB, prefill_quantum_ms: 0.0, vision_steps_per_round: 1 }
+        Self { prefill_rows_per_round: 8192, prefill_first: true, pass_rows: 16384, spec: None, pack_admission: false, admit_window: std::time::Duration::from_millis(2), drain_at_pass: false, first_round_ahead: false, queue: QueueLimits::default(), real_vocab: dgx_engine::VOCAB, prefill_quantum_ms: 0.0, vision_steps_per_round: vision_steps_default(dgx_shapes::FAMILY) }
     }
 }
 
@@ -338,8 +361,10 @@ impl PrefillQuantum {
         let layout = Layout::new((0..eng.layer_count()).map(|l| if eng.layer_is_qsa(l) { LayerKind::Qsa } else { LayerKind::Gdn }).collect());
         // Only a prompt's first planned piece holds the table layer: a later pass runs it inside its end piece.
         let table = eng.table_layer().map(|layer| TableWait { layer, ms_per_row: TableWait::QWEN4_GB10_MS_PER_ROW });
-        let cfg = PlanConfig { t_q_ms, pass_rows, row_align: dgx_engine::PREFILL_SELECT_ROWS, cut: QsaCut::SelectGroups, table };
-        let pacer = Pacer::new(layout, LayerModel::QWEN4_GB10, cfg);
+        // A chunk as long as a pass: Muse's engine never cuts a layer.
+        let (model, row_align) = if dgx_shapes::IS_MUSE { (LayerModel::MUSE_GB10, pass_rows) } else { (LayerModel::QWEN4_GB10, dgx_engine::PREFILL_SELECT_ROWS) };
+        let cfg = PlanConfig { t_q_ms, pass_rows, row_align, cut: QsaCut::SelectGroups, table };
+        let pacer = Pacer::new(layout, model, cfg);
         let clock = eng.stream_event().ok().and_then(|e| eng.stream.synchronize().ok().map(|()| (e, unix_now())));
         PrefillQuantum { pacer, grant: false, left: 0, row_end: None, open: None, timing: VecDeque::new(), ends: 0, end_worst_ms: 0.0, cut_calls: 0, last_host_ms: 0.0, scale_span: None, first: Vec::new(), clock }
     }
@@ -463,13 +488,32 @@ struct Req {
     refusals: u64,
     /// The prompt's pictures.
     media: Option<Box<ReqMedia>>,
+    /// What the client has been sent. None: a test's request.
+    #[cfg(dgx_muse)]
+    shown: Option<Arc<dgx_server::engine::Shown>>,
 }
 
 impl Req {
     fn new(id: RequestId, r: GenerateRequest, tx: mpsc::UnboundedSender<EngineEvent>, cached: Arc<AtomicUsize>, ticket: WaitTicket) -> Self {
         let seed = r.params.seed.unwrap_or(id.wrapping_mul(0x2545f4914f6cdd1d));
         let arrived = admit_trace().then(std::time::Instant::now);
-        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket), arrived, refusals: 0, media: None }
+        Self {
+            id,
+            prompt: r.prompt,
+            params: r.params,
+            grammar: r.grammar,
+            tx,
+            emitted: 0,
+            generated: Vec::new(),
+            rng: Rng::new(seed),
+            cached,
+            ticket: Some(ticket),
+            arrived,
+            refusals: 0,
+            media: None,
+            #[cfg(dgx_muse)]
+            shown: None,
+        }
     }
 
     fn end(&self, reason: FinishReason) {
@@ -575,6 +619,13 @@ fn fail_messages(msgs: impl IntoIterator<Item = Msg>, msg: &str) -> usize {
     n
 }
 
+/// Fails the requests that have no lane yet: a follow-up that waits for its last turn's lane to stop is one of them.
+fn fail_queued(reqs: impl IntoIterator<Item = Req>, msg: &str) {
+    for r in reqs {
+        r.fail(msg.to_string());
+    }
+}
+
 /// Whether an open pass hands control back to the worker's loop between two pieces, beyond the yields to decode rounds.
 ///
 /// `client_gone`: an open prompt's client has left or cancelled it, so the loop must cancel it before more of it runs.
@@ -629,6 +680,9 @@ struct Worker {
     layer_credit: usize,
     /// The prefill quantum; None (the default) leaves the schedule to `layer_credit`.
     quantum: Option<PrefillQuantum>,
+    /// Whether a piece of the open prompt waits until the other sessions have text to read ([`crate::text_first`]). None: off.
+    #[cfg(dgx_muse)]
+    text_first: Option<TextFirst>,
     /// Holds admission while the front request waits for KV pages and nothing has changed ([`AdmitGate`]).
     gate: AdmitGate,
     /// The front request's deferral for KV pages and its bounded backfill ([`KvDeferral`]).
@@ -870,6 +924,36 @@ fn decode_page_swap_from_env() -> anyhow::Result<bool> {
     Ok(on)
 }
 
+/// DGX_MUSE_TEXT_FIRST: unset, 1 or true (the default) lets a piece of a prompt wait until the other sessions have text to
+/// read ([`crate::text_first`]); 0 or false is the order without that rule. Anything else is an error. A way back and a test's
+/// control, not one of the server's settings. `pieces`: the prompt runs in timed pieces between rounds; else there is nothing
+/// to order, and the rule is off.
+#[cfg(dgx_muse)]
+fn text_first_from_env(pieces: bool) -> anyhow::Result<Option<TextFirst>> {
+    let on = match std::env::var("DGX_MUSE_TEXT_FIRST") {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(v) => match dgx_model::parse_flag(&v) {
+            Some(b) => b,
+            None => anyhow::bail!("DGX_MUSE_TEXT_FIRST={v:?}: expected unset, 1, 0, true or false"),
+        },
+        Err(e) => anyhow::bail!("DGX_MUSE_TEXT_FIRST: {e}"),
+    };
+    let rule = (on && pieces).then(TextFirst::default);
+    eprintln!("dgx-serve-cuda: text first {}", if rule.is_some() { "on" } else { "off" });
+    Ok(rule)
+}
+
+/// The lanes that decode for a client that reads a stream and is still there.
+#[cfg(dgx_muse)]
+fn lane_texts(lanes: &[Option<Running>]) -> Vec<LaneText> {
+    let text = |(lane, r): (usize, &Option<Running>)| {
+        let r = r.as_ref().filter(|r| matches!(r.kind, Kind::Round { stopping: None }) && !r.req.tx.is_closed())?;
+        let (handled, seen) = r.req.shown.as_ref()?.look()?;
+        Some(LaneText { lane, id: r.req.id, sent: r.req.emitted, handled, seen })
+    };
+    lanes.iter().enumerate().filter_map(text).collect()
+}
+
 /// DGX_HEALTH_CLEAN_ROUNDS: rounds that must finish with no device error after a worker reset before
 /// /health stops saying degraded. Unset: 100; an integer from 1 to 1,000,000,000; anything else is an error.
 fn health_clean_rounds_from_env() -> anyhow::Result<u32> {
@@ -919,10 +1003,15 @@ pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Rec
     sched.cache.set_decode_page_swap(decode_page_swap_from_env()?);
     let mr = match cfg.spec {
         Some(s) => {
-            assert!(2 * (s.max_depth as usize + 1) <= round_tokens(), "draft depth beyond the page margin (DGX_ROUND_TOKENS)");
+            crate::rounds_fit(s.max_depth, lanes, dgx_spec::round::round_rows_env(), round_tokens())?;
+            #[cfg(not(dgx_muse))]
             let max_ctx = eng.options().max_ctx;
+            #[cfg(not(dgx_muse))]
             let cs = dgx_engine::rope::cos_sin_table(max_ctx + 16, s.rope_theta);
             // The catch-up covers a round's rows: 32, or DGX_ROUND_ROWS (48 or 64).
+            #[cfg(dgx_muse)]
+            let head = dgx_engine::round_forward::Drafter;
+            #[cfg(not(dgx_muse))]
             let head = dgx_spec::draft::DraftHead::new_pooled(&eng.ctx, &eng.module, &eng.weights, &cs, dgx_spec::round::round_rows_env(), max_ctx)?;
             let mut mr = MultiRound::new_batch(&mut eng, head, s.max_depth, s.batch, s.stop)?;
             if s.cum_stop > 0.0 {
@@ -942,6 +1031,8 @@ pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Rec
         m.driver.stamp_log = Some(Vec::new());
     }
     let quantum = (cfg.prefill_quantum_ms > 0.0 && !cfg.prefill_first).then(|| PrefillQuantum::new(&eng, cfg.pass_rows, cfg.prefill_quantum_ms));
+    #[cfg(dgx_muse)]
+    let text_first = text_first_from_env(quantum.is_some() && mr.is_some())?;
     let mut w = Worker {
         inbox: rx,
         early: Vec::new(),
@@ -956,6 +1047,8 @@ pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Rec
         pf: Vec::new(),
         layer_credit: 0,
         quantum,
+        #[cfg(dgx_muse)]
+        text_first,
         gate: AdmitGate::default(),
         kv_defer: KvDeferral::default(),
         admit_last: None,
@@ -974,6 +1067,8 @@ pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Rec
         #[cfg(feature = "debug-poison")]
         debug: DebugHooks::from_env()?,
     };
+    // Before the loop, which waits for the first request.
+    counts.show_pool(w.sched.pool_use());
     // Warm-up done: /health answers 200 from here on (while this thread runs).
     counts.ready.store(true, Ordering::Release);
     // The worker outlives a panic of its loop: dropping it would free device memory, which can wait on the stream for ever.
@@ -993,9 +1088,28 @@ fn exit_code(e: &anyhow::Error) -> i32 {
     if e.downcast_ref::<ResetFailed>().is_some() { crate::EXIT_WORKER_RESET_FAILED } else { crate::EXIT_WORKER_STOPPED }
 }
 
+/// Adds the messages in the channel to `msgs`; false: the channel is closed. `burst`: nobody is served, but the insert
+/// checks of finished turns still run, so the loop did not sleep on the channel. A new request then waits this long for
+/// the rest of its burst, as after a sleep. Without it the first one starts a pass alone and the others wait for its end.
+fn take_queued(inbox: &std_mpsc::Receiver<Msg>, msgs: &mut Vec<Msg>, burst: Option<std::time::Duration>) -> bool {
+    loop {
+        match inbox.try_recv() {
+            Ok(m) => msgs.push(m),
+            Err(std_mpsc::TryRecvError::Empty) => break,
+            Err(std_mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
+    if let Some(limit) = burst
+        && msgs.iter().any(|m| matches!(m, Msg::Submit(..)))
+    {
+        gather(inbox, msgs, limit);
+    }
+    true
+}
+
 /// The worker's loop. It returns Ok when the server has closed the channel, and an error when it cannot go on.
 fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
-    let mut pool = dgx_sched::PoolUse::default();
+    let mut pool = w.sched.pool_use();
     let loop_trace = dgx_ple::trace::ple_trace();
     if loop_trace || admit_trace() {
         dgx_ple::trace::init();
@@ -1004,7 +1118,11 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
         if let Some(why) = w.ple_failure() {
             w.reader_failed(why);
         }
-        let host_idle = w.waiting.is_empty() && w.seeing.is_empty() && w.pf.is_empty() && w.lanes.iter().all(Option::is_none) && w.pending.iter().all(Option::is_none) && w.prompt_pending.iter().all(Option::is_none);
+        let at_rest = w.waiting.is_empty() && w.seeing.is_empty() && w.pf.is_empty() && w.lanes.iter().all(Option::is_none);
+        let host_idle = at_rest && w.pending.iter().all(Option::is_none) && w.prompt_pending.iter().all(Option::is_none);
+        // Batch admission: how long the first request that finds nobody served waits for the rest of its burst. A message
+        // that a prefill has left for the loop has waited already.
+        let mut burst = (at_rest && w.early.is_empty() && w.packing()).then_some(w.cfg.admit_window);
         let mut msgs = std::mem::take(&mut w.early);
         if msgs.is_empty() && host_idle && !w.mr.as_ref().is_some_and(|m| m.busy()) {
             counts.progress.working(false);
@@ -1013,13 +1131,8 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
                 Err(_) => return Ok(()),
             }
             counts.progress.working(true);
-            // Batch admission: requests of a burst reach the channel a few ms apart;
-            // wait for them so that they share the first pass.
-            if w.packing() {
-                let until = std::time::Instant::now() + w.cfg.admit_window;
-                while let Ok(m) = w.inbox.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
-                    msgs.push(m);
-                }
+            if let Some(limit) = burst.take() {
+                gather(&w.inbox, &mut msgs, limit);
             }
         }
         // The front request is held and nothing decodes: what it waits for (pages, or the answer of its last turn's
@@ -1039,12 +1152,8 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
         // Rounds in flight: no waiting here. The round driver needs prompt polls (the
         // next round's PLE rows go to the reader when a round publishes, a draft
         // token's rows as soon as it is sampled), so the loop spins like multi_check.
-        loop {
-            match w.inbox.try_recv() {
-                Ok(m) => msgs.push(m),
-                Err(std_mpsc::TryRecvError::Empty) => break,
-                Err(std_mpsc::TryRecvError::Disconnected) => return Ok(()),
-            }
+        if !take_queued(&w.inbox, &mut msgs, burst) {
+            return Ok(());
         }
         for m in msgs {
             match m {
@@ -1056,6 +1165,10 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
                 Msg::Cancel(id) => {
                     counts.cancel_taken(id);
                     w.cancel(id)?
+                }
+                Msg::Finish(id) => {
+                    counts.finishes.lock().unwrap().retain(|&f| f != id);
+                    w.finish(id)?
                 }
             }
         }
@@ -1091,8 +1204,7 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
         let now = w.sched.pool_use();
         if now != pool {
             pool = now;
-            let (total, free, evictable, promised) = (now.total, now.free, now.evictable, now.promised);
-            *counts.kv_pool.lock().unwrap() = Some(dgx_server::engine::KvPool { total, free, evictable, promised, unreserved: now.unreserved() });
+            counts.show_pool(now);
         }
         if let Some(mr) = &w.mr
             && mr.driver.next_round != w.counted_round
@@ -1139,11 +1251,10 @@ impl Worker {
     fn fail_everything(&mut self, msg: &str) {
         fail_messages(std::mem::take(&mut self.early), msg);
         fail_unread(&self.inbox, msg);
-        // The cancels among those messages do not reach the loop, which would have cleared their notes.
+        // The cancels and finishes among those messages do not reach the loop, which would have cleared their notes.
         self.counts.cancels.lock().unwrap().clear();
-        for r in std::mem::take(&mut self.waiting).into_iter().chain(std::mem::take(&mut self.seeing)) {
-            r.fail(msg.to_string());
-        }
+        self.counts.finishes.lock().unwrap().clear();
+        fail_queued(self.waiting.drain(..).chain(self.seeing.drain(..)), msg);
         for p in self.pf.iter().filter(|p| !p.cancelled) {
             p.req.fail(msg.to_string());
         }
@@ -1258,13 +1369,28 @@ impl Worker {
         Ok(())
     }
 
-    /// Requests whose handle was dropped without a cancel.
+    /// Ends request `id`, whose answer the server has: a running lane as at the model's own stop, so its turn can be
+    /// cached. One that is not running has no answer yet and is cancelled.
+    fn finish(&mut self, id: RequestId) -> anyhow::Result<()> {
+        match running_lane(&self.lanes, id) {
+            Some(l) => self.stop_lane(l, true, FinishReason::Stop),
+            None => self.cancel(id)?,
+        }
+        Ok(())
+    }
+
+    /// Requests whose handle was dropped without a cancel or a finish.
     fn drop_closed(&mut self) -> anyhow::Result<()> {
         let mut ids: Vec<RequestId> = self.waiting.iter().chain(&self.seeing).filter(|r| r.tx.is_closed()).map(|r| r.id).collect();
         ids.extend(self.pf.iter().filter(|p| !p.cancelled && p.req.tx.is_closed()).map(|p| p.req.id));
         ids.extend(
             self.lanes.iter().flatten().filter(|r| r.req.tx.is_closed() && !matches!(r.kind, Kind::Round { stopping: Some(_) })).map(|r| r.req.id),
         );
+        if !ids.is_empty() {
+            // Closed, so a finish sent before has left its note.
+            let finishes = self.counts.finishes.lock().unwrap();
+            ids.retain(|id| !finishes.contains(id));
+        }
         for id in ids {
             self.cancel(id)?;
         }
@@ -1290,6 +1416,10 @@ impl Worker {
     fn received(&mut self, id: RequestId, mut r: GenerateRequest, tx: mpsc::UnboundedSender<EngineEvent>, cached: Arc<AtomicUsize>, ticket: WaitTicket) -> Option<Req> {
         let pictures = std::mem::take(&mut r.pictures);
         let mut req = Req::new(id, r, tx, cached, ticket);
+        #[cfg(dgx_muse)]
+        {
+            req.shown = self.counts.shown_taken(id);
+        }
         if pictures.is_empty() {
             return Some(req);
         }
@@ -1422,8 +1552,8 @@ impl Worker {
             && self.insert_check
         {
             let id = req.id;
-            let pages = self.sched.page_rows[lane].clone();
-            match self.eng.cached_state_finite(&pages, None) {
+            let c = self.sched.to_cache(lane, req.key().len(), None);
+            match self.eng.cached_state_finite(&c.pages, c.rows, &c.snaps) {
                 Ok(true) => {}
                 Ok(false) => {
                     eprintln!("dgx-engine: insert check: lane {lane} request {id}: non-finite value in the state to cache; not cached");
@@ -1740,6 +1870,12 @@ impl Worker {
             if let Some(q) = self.quantum.as_mut() {
                 q.reset();
             }
+            #[cfg(dgx_muse)]
+            {
+                if let Some(rule) = self.text_first.as_mut() {
+                    rule.open(&lane_texts(&self.lanes));
+                }
+            }
             self.begin_pass()?;
         }
         Ok(())
@@ -1811,6 +1947,13 @@ impl Worker {
     /// The open pass's prompts are prefilled: their lanes start decoding, and the
     /// lane of a prompt cancelled inside a packed pass is freed.
     fn finish_prefill(&mut self) -> anyhow::Result<()> {
+        #[cfg(dgx_muse)]
+        {
+            if let (Some(rule), Some(p)) = (&self.text_first, self.pf.first()) {
+                let c = rule.counts();
+                eprintln!("text first: req {}, looks {}, extra rounds {}, late {}, waited {:.1} ms", p.req.id, c.looks, c.extra, c.late, c.waited.as_secs_f64() * 1e3);
+            }
+        }
         let mut started = false;
         for p in std::mem::take(&mut self.pf) {
             if p.cancelled {
@@ -1884,7 +2027,7 @@ impl Worker {
                 let op = mr.start(&self.eng, lane, &req.prompt, seq, depth)?;
                 dbg_line!("start req {} lane {lane}: op {op}{}", req.id, if constrained { ", constrained" } else { "" });
                 let mut req = req;
-                let first = if constrained { first_mask(publish_mask(mr, lane, &mut req)) } else { FirstMask::Published };
+                let first = if constrained { first_mask(publish_mask(mr, lane, &mut req, self.cfg.real_vocab)) } else { FirstMask::Published };
                 place_round_lane(&mut self.lanes, &mut |l| mr.stop(l), lane, Running { req, pos: end, kind: Kind::Round { stopping: None }, dstop }, first);
                 return Ok(());
             }
@@ -1939,16 +2082,18 @@ impl Worker {
             // The prefill quantum's next piece, when the last one is enqueued: the pass's end, a layer up to the new
             // pass's PLE layer (inside an end piece), or planned layers.
             let mut end_piece = false;
+            let at_end = |eng: &Gpu| PASS_END_JOINS && eng.prefill_cursor().is_some_and(|c| c.next_layer >= eng.layer_count());
             if let Some(q) = self.quantum.as_mut() {
                 if q.left == 0 {
                     // The same yield rule as below, with the grant in place of the credit.
-                    if busy && !q.grant && self.eng.prefill_can_interleave() {
+                    if busy && !q.grant && self.eng.prefill_can_interleave() && !at_end(&self.eng) {
                         return Ok(());
                     }
                     let c = self.eng.prefill_cursor().ok_or_else(|| anyhow::anyhow!("prefill quantum: no pass open"))?;
                     let in_end = q.open.as_ref().is_some_and(|o| matches!(o.kind, PieceKind::End | PieceKind::Last));
                     if c.next_layer >= self.eng.layer_count() {
-                        q.grant = false;
+                        // An end that joins has used the last piece's grant. One that came since is for the next pass.
+                        q.grant &= PASS_END_JOINS;
                         end_piece = true;
                         q.open = Some(OpenPiece {
                             kind: PieceKind::End,
@@ -2055,10 +2200,10 @@ impl Worker {
                 }
                 // At most one piece between two decode launches: a grant that came with a round finished while the
                 // piece was enqueued waits for the next call, after the worker launches the next round.
-                if busy && can {
+                if busy && can && !at_end(&self.eng) {
                     return Ok(());
                 }
-                // Idle lanes, or the pass has not joined its PLE round yet: the next piece follows at once (after a
+                // Idle lanes, a pass whose end joins its last piece, or the pass has not joined its PLE round yet: the next piece follows at once (after a
                 // pass's last layer, its end).
                 continue;
             }
@@ -2370,6 +2515,8 @@ impl Worker {
             }
         }
         self.deliver(ev);
+        #[cfg(dgx_muse)]
+        self.piece_before_round()?;
         let max_ctx = self.eng.options().max_ctx;
         // Two rounds of up to seq_rows rows can be in flight, copy rounds included (this
         // was 2 * (max_depth + 1), short of a copy round's 32 rows). A request within the usable
@@ -2419,6 +2566,40 @@ impl Worker {
         let most = if self.seeing.is_empty() { rounds_to_queue(decoding, !self.pf.is_empty(), admitting, due) } else { 1 };
         mr.pump_max(&mut self.eng, most)?;
         Ok(())
+    }
+
+    /// With text first: the granted piece of the open prompt goes behind the round that has just ended, and the caller queues
+    /// the next round behind the piece. Before the lanes' pages grow, because a prompt's last piece starts its lanes.
+    #[cfg(dgx_muse)]
+    fn piece_before_round(&mut self) -> anyhow::Result<()> {
+        let writers = self.lanes.iter().flatten().any(|r| matches!(r.kind, Kind::Round { stopping: None }));
+        let ended = !self.mr.as_ref().is_some_and(|m| m.in_flight() > 0);
+        if !piece_first(self.text_first.is_some(), self.quantum.as_ref().is_some_and(|q| q.grant), ended, writers) {
+            return Ok(());
+        }
+        self.prefill()?;
+        // Not used (a cancel comes first, say): it must not run behind the next round, whose text is not known.
+        if let Some(q) = self.quantum.as_mut() {
+            q.grant = false;
+        }
+        Ok(())
+    }
+
+    /// With text first, after finished rounds: the open prompt's next piece may run only when no round is queued any more and
+    /// the sessions that stream have text to read, or have had their extra rounds.
+    #[cfg(dgx_muse)]
+    fn grant_by_text(&mut self) {
+        if self.pf.is_empty() {
+            return;
+        }
+        let ended = !self.mr.as_ref().is_some_and(|m| m.in_flight() > 0);
+        let lanes = &self.lanes;
+        if let (Some(rule), Some(q)) = (self.text_first.as_mut(), self.quantum.as_mut()) {
+            q.grant = ended && {
+                let now = rule.look(LOOK_LIMIT, || lane_texts(lanes));
+                rule.piece_may_run(&now)
+            };
+        }
     }
 
     /// Hands out the tokens of finished rounds and frees lanes whose STOP applied.
@@ -2516,7 +2697,7 @@ impl Worker {
                 if r.req.grammar.is_some() {
                     let mr = self.mr.as_mut().unwrap();
                     let r = self.lanes[lane].as_mut().unwrap();
-                    match publish_mask(mr, lane, &mut r.req) {
+                    match publish_mask(mr, lane, &mut r.req, self.cfg.real_vocab) {
                         Ok(true) => {}
                         Ok(false) => self.stop_lane(lane, true, FinishReason::GrammarDone),
                         Err(e) => {
@@ -2544,6 +2725,12 @@ impl Worker {
                 }
             }
         }
+        #[cfg(dgx_muse)]
+        {
+            if !ev.rounds.is_empty() {
+                self.grant_by_text();
+            }
+        }
     }
 
     /// With DGX_PROMPT_SNAP: caches the lane's state at the end of its prefill, the
@@ -2559,9 +2746,9 @@ impl Worker {
         if self.insert_check {
             // The check runs on the stream with no wait, in the lane's second slot; poll_inserts caches or
             // rejects the snapshot when it answers (a release of the lane waits for that, release_or_defer).
-            let pages = self.sched.page_rows[lane].clone();
+            let c = self.sched.prompt_end_to_cache(lane, snap);
             let slot = self.lanes.len() + lane;
-            if self.eng.cached_state_check_start(slot, &pages, Some(snap as usize))? {
+            if self.eng.cached_state_check_start(slot, &c.pages, c.rows, &c.snaps)? {
                 self.prompt_pending[lane] = Some(PromptPending { id, snap, started: std::time::Instant::now() });
             } else {
                 // Unreachable: a lane is re-admitted only after its prompt-end check answered (release_or_defer).
@@ -2591,23 +2778,27 @@ impl Worker {
         // here, short of a mismatch), so nothing is cached.
         let Some((len, replay)) = self.mr.as_ref().unwrap().held(lane) else { return Ok(false) };
         let (prompt, out) = (&r.req.prompt, &r.req.generated);
-        // Fed: the prompt and every generated token but the last.
-        let fed = (len as usize).checked_sub(prompt.len());
-        if fed != out.len().checked_sub(1) {
+        let Some(fed) = fed_reply(len as usize, prompt.len(), out.len()) else {
             dbg_line!("turn cache: lane {lane}: device length {len}, host {} + {}; not cached", prompt.len(), out.len());
             return Ok(false);
-        }
+        };
         // Without DGX_PROMPT_SNAP a finished turn takes any slot (a free one, or one evicted from the
         // cache). With it, the lane's own shallowest prefill slot comes before eviction, else the
         // only cached snapshot of a 32K+ prompt, its prompt end, would be evicted to cache the turn. That also
         // caches turns of prompts that fill the pool, within the opt-in only.
-        let slot = if self.prompt_snap { self.sched.alloc_snapshot_for(lane) } else { self.sched.alloc_turn_snapshot(lane) };
+        let committed: Vec<u32> = r.req.key().iter().chain(&out[..fed]).copied().collect();
+        let slot = if self.prompt_snap {
+            self.sched.alloc_snapshot_for(lane)
+        } else if same_turn_waits(&self.pending, &committed) {
+            None // The cache takes a turn once, so no other snapshot is dropped for this one.
+        } else {
+            self.sched.alloc_turn_snapshot(lane, &committed)
+        };
         let Some(snap) = slot else { return Ok(false) };
         if let Err(e) = self.eng.fold_lane(lane, replay).and_then(|()| self.eng.save_snapshot(lane, snap as usize)) {
             self.sched.snaps.release(snap);
             return Err(e.into());
         }
-        let committed: Vec<u32> = r.req.key().iter().chain(&out[..out.len() - 1]).copied().collect();
         // The "turn cache: lane N: cached ..." line prints when the cache takes it (commit_insert), after the check.
         self.insert_lane(lane, r.req.id, committed, prompt.len(), Some((snap, replay)));
         Ok(true)
@@ -2633,12 +2824,12 @@ impl Worker {
         if !self.insert_check {
             return self.commit_insert(lane, &tokens, snap, replay);
         }
-        let pages = self.sched.page_rows[lane].clone();
+        let c = self.sched.to_cache(lane, tokens.len(), snap);
         #[cfg(feature = "debug-poison")]
         if self.debug.poison_insert_lane == Some(lane)
-            && let Some(&last) = pages.last()
+            && let Some(&last) = c.pages.last()
         {
-            // The lane's own tail page (a restored prefix's pages may be shared with cached entries).
+            // The last page that the cache takes (a restored prefix's pages may be shared with cached entries).
             self.debug.poison_insert_lane = None;
             eprintln!("debug-poison: poisoning page {last} of finished lane {lane} (request {id}) before its insert check");
             match self.eng.debug_fill_page(last, 0xff) {
@@ -2646,7 +2837,7 @@ impl Worker {
                 Err(e) => eprintln!("debug-poison: {e:#}"),
             }
         }
-        match self.eng.cached_state_check_start(lane, &pages, snap.map(|s| s as usize)) {
+        match self.eng.cached_state_check_start(lane, &c.pages, c.rows, &c.snaps) {
             Ok(true) => self.pending[lane] = Some(Pending { id, tokens, prompt_len, snap, replay, started: std::time::Instant::now() }),
             Ok(false) => {
                 // Unreachable: a finished lane stays held until its check answers, so its slot is free at its next finish.
@@ -2920,6 +3111,11 @@ fn stop_running(lanes: &mut [Option<Running>], sched: &mut Scheduler, mb: &mut M
     }
 }
 
+/// The lane where request `id` generates; None once it is stopping, or anywhere else.
+fn running_lane(lanes: &[Option<Running>], id: RequestId) -> Option<usize> {
+    lanes.iter().position(|r| r.as_ref().is_some_and(|r| r.req.id == id && !matches!(r.kind, Kind::Round { stopping: Some(_) })))
+}
+
 /// Sends `msg` as an [`EngineEvent::Error`] to every request in a lane that has not ended.
 fn fail_running(lanes: &[Option<Running>], msg: &str) {
     for r in lanes.iter().flatten().filter(|r| !matches!(r.kind, Kind::Round { stopping: Some(_) })) {
@@ -3016,21 +3212,34 @@ fn at_context_end(len: usize, usable: usize) -> bool {
     len >= usable
 }
 
-/// Writes the lane's next-token mask from its grammar and publishes it for the
-/// round after next; false if the grammar allows nothing.
-fn publish_mask(mr: &mut MultiRound, lane: usize, req: &mut Req) -> anyhow::Result<bool> {
-    let g = req.grammar.as_mut().unwrap();
-    let mask = g.mask()?;
-    let words = mask.as_slice();
-    if words.iter().all(|&w| w == 0) {
-        return Ok(false);
+/// Whether a mask (bits, set = allowed) allows an id below `vocab`, the sampled vocabulary. The bits above it do not
+/// count: no sampler chooses those ids, and a grammar's mask can have more bits than the engine's.
+fn allows_something(words: &[u32], vocab: usize) -> bool {
+    let (whole, rest) = (vocab / 32, vocab % 32);
+    words.iter().take(whole).any(|&w| w != 0) || words.get(whole).is_some_and(|w| w & ((1 << rest) - 1) != 0)
+}
+
+/// Writes a grammar's mask into a lane's slot; false, and the slot as it was, if the mask allows no id below `vocab`.
+fn write_mask(words: &[u32], slot: &mut [u32], vocab: usize) -> bool {
+    if !allows_something(words, vocab) {
+        return false;
     }
-    let slot = mr.mask_slot(lane);
     let n = words.len().min(slot.len());
     slot[..n].copy_from_slice(&words[..n]);
     slot[n..].fill(0);
-    mr.publish_mask(lane, req.emitted);
-    Ok(true)
+    true
+}
+
+/// Writes the lane's next-token mask from its grammar and publishes it for the
+/// round after next; false if the grammar allows no id below `vocab`, the sampled vocabulary.
+fn publish_mask(mr: &mut MultiRound, lane: usize, req: &mut Req, vocab: usize) -> anyhow::Result<bool> {
+    let g = req.grammar.as_mut().unwrap();
+    let mask = g.mask()?;
+    let written = write_mask(mask.as_slice(), mr.mask_slot(lane), vocab);
+    if written {
+        mr.publish_mask(lane, req.emitted);
+    }
+    Ok(written)
 }
 
 impl Req {
@@ -3062,6 +3271,19 @@ fn copy_stat_line(t: u32, c: &[u32; dgx_spec::round::CSTAT_WORDS]) -> String {
         h(CSTAT_H_FAIL),
         c[CSTAT_SHORT]
     )
+}
+
+/// Whether another lane's finished turn with these tokens and a snapshot waits for its insert check: the cache is to
+/// take it, and it takes a turn once.
+fn same_turn_waits(pending: &[Option<Pending>], tokens: &[u32]) -> bool {
+    pending.iter().flatten().any(|p| p.snap.is_some() && p.tokens == tokens)
+}
+
+/// The generated tokens that a finished lane has fed, all but the last, when the device's length `len` agrees with the
+/// host's prompt and reply. None: it does not, or there is no reply.
+fn fed_reply(len: usize, prompt: usize, reply: usize) -> Option<usize> {
+    let fed = reply.checked_sub(1)?;
+    (len == prompt + fed).then_some(fed)
 }
 
 /// Per-lane failure and the worker reset's bookkeeping, on the CPU pieces ([`Scheduler`], [`Mailbox`],
@@ -3106,13 +3328,18 @@ mod lane_error_tests {
             let id = self.next_id;
             self.next_id += 1;
             let prompt: Vec<u32> = (0..300u32).map(|i| i.wrapping_mul(7919).wrapping_add(id as u32 * 104_729) % 50_000).collect();
+            self.start_with(id, prompt, round)
+        }
+
+        fn start_with(&mut self, id: u64, prompt: Vec<u32>, round: bool) -> usize {
+            let pos = prompt.len();
             let a = self.sched.admit_reserving(id, &prompt, 64).expect("admitted");
             self.sched.start(&mut self.mb, a.lane, LaneParams::default());
             let (tx, rx) = mpsc::unbounded_channel();
             self.rx[a.lane] = Some(rx);
             let req = Req::new(id, GenerateRequest { prompt, params: SamplingParams::default(), grammar: None, pictures: Vec::new() }, tx, Arc::new(AtomicUsize::new(0)), self.queue.enter().unwrap());
             let kind = if round { Kind::Round { stopping: None } } else { Kind::Step { last: 1 } };
-            self.lanes[a.lane] = Some(Running { req, pos: 300, kind, dstop: true });
+            self.lanes[a.lane] = Some(Running { req, pos, kind, dstop: true });
             a.lane
         }
 
@@ -3187,6 +3414,77 @@ mod lane_error_tests {
         assert!(rig.stops.is_empty(), "no round mailbox for the host decoder");
     }
 
+    /// Starts a request whose client reads a stream, and gives it three tokens.
+    #[cfg(dgx_muse)]
+    fn start_stream(rig: &mut Rig) -> (usize, Arc<dgx_server::engine::Shown>) {
+        let (l, cell) = (rig.start(true), Arc::new(dgx_server::engine::Shown::default()));
+        cell.streams();
+        let r = rig.lanes[l].as_mut().unwrap();
+        r.req.shown = Some(cell.clone());
+        (0..3).for_each(|t| assert_eq!(r.req.emit(t, None), None));
+        (l, cell)
+    }
+
+    #[cfg(dgx_muse)]
+    #[test]
+    fn text_first_reads_the_lanes_that_stream_to_a_client_who_is_there() {
+        let mut rig = Rig::new();
+        let (l, cell) = start_stream(&mut rig);
+        let (stopped, _cell) = start_stream(&mut rig);
+        let (gone, _cell) = start_stream(&mut rig);
+        let plain = rig.start(true);
+        rig.lanes[plain].as_mut().unwrap().req.shown = Some(Arc::default()); // does not stream
+        cell.text();
+        cell.handled(1);
+        cell.handled(2);
+        assert_eq!(lane_texts(&rig.lanes).len(), 3);
+        stop_running(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| 7, stopped, true, FinishReason::Stop);
+        rig.rx[gone] = None;
+        assert_eq!(lane_texts(&rig.lanes), [LaneText { lane: l, id: 100, sent: 3, handled: 2, seen: 1 }]);
+    }
+
+    /// Neither end of a client may hold a piece: one that leaves while the worker waits for its text, and one that stops the
+    /// answer, whose tokens the server no longer handles, while its stream is still open.
+    #[cfg(dgx_muse)]
+    #[test]
+    fn text_first_does_not_wait_for_a_client_that_leaves_or_stops() {
+        let mut rig = Rig::new();
+        let (l, _cell) = start_stream(&mut rig);
+        let mut rule = TextFirst::default();
+        let rx = rig.rx[l].take();
+        let leaves = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(rx);
+        });
+        // A limit that the test would notice: the wait ends because the client has gone.
+        let now = rule.look(std::time::Duration::from_secs(60), || lane_texts(&rig.lanes));
+        leaves.join().unwrap();
+        assert!(now.is_empty() && rule.counts().waited < std::time::Duration::from_secs(30));
+        assert!(rule.piece_may_run(&now));
+        let (l, cell) = start_stream(&mut rig);
+        cell.handled(1);
+        let now = rule.look(LOOK_LIMIT, || lane_texts(&rig.lanes));
+        assert_eq!((now.len(), now[0].lane, now[0].handled), (1, l, 1));
+        assert!(rule.piece_may_run(&now), "the piece goes ahead");
+        assert_eq!((rule.counts().extra, rule.counts().late), (0, 1));
+    }
+
+    /// The parts that need a GPU: the calls come in the order of the model in text_first.rs.
+    #[cfg(dgx_muse)]
+    #[test]
+    fn the_worker_calls_pieces_and_rounds_in_the_order_of_the_model() {
+        let src = include_str!("worker.rs");
+        let body = |from: &str, end: &str| src[src.find(from).unwrap()..].split(end).next().unwrap();
+        let in_order = |body: &str, calls: &[&str]| {
+            let at: Vec<usize> = calls.iter().map(|c| body.find(c).unwrap_or_else(|| panic!("no {c}"))).collect();
+            assert!(at.is_sorted(), "{calls:?}: {at:?}");
+        };
+        in_order(body("fn serve(w: &mut Worker", "\n}\n"), &["w.see()", "w.admit()", "w.prefill()", "w.spec_round()"]);
+        in_order(body("    fn spec_round(&mut self)", "\n    }\n"), &[".poll(", "self.deliver(ev);", "self.piece_before_round()?;", "self.grow(", "mr.pump_max("]);
+        in_order(body("    fn piece_before_round(&mut self)", "\n    }\n"), &["piece_first(", "self.prefill()?;", "q.grant = false;"]);
+        in_order(body("    fn deliver(&mut self", "\n    }\n"), &["q.grant = true;", "ev.tokens.into_iter()", "self.grant_by_text();"]);
+    }
+
     /// The next request of a conversation, as `admit` treats it: None while it waits, else the rows it restores.
     fn follow_up(rig: &mut Rig, pending: &[Option<Pending>], prompt: &[u32]) -> Option<usize> {
         if waits_for_turn(prompt, pending, &rig.lanes) {
@@ -3232,9 +3530,11 @@ mod lane_error_tests {
         assert!(!waits_for_turn(&next[..63], &pending, &rig.lanes));
         // The STOP is applied: the lane's turn goes to the insert check.
         let r = rig.lanes[l].take().unwrap();
-        let snap = rig.sched.alloc_turn_snapshot(l).unwrap();
         let tokens: Vec<u32> = r.req.prompt.iter().chain(&r.req.generated[..99]).copied().collect();
+        let snap = rig.sched.alloc_turn_snapshot(l, &tokens).unwrap();
         pending[l] = Some(Pending { id: r.req.id, tokens: tokens.clone(), prompt_len: 300, snap: Some(snap), replay: 0, started: now });
+        assert!(same_turn_waits(&pending, &tokens), "an equal turn that ends now asks for no slot");
+        assert!(!same_turn_waits(&pending, &tokens[..398]) && !same_turn_waits(&pending, &next));
         assert!(gate.wake(mark(&rig, &pending), now).is_some(), "the applied STOP opens the gate");
         assert_eq!(follow_up(&mut rig, &pending, &next), None, "waits for the check");
         gate.refused(mark(&rig, &pending), now, None);
@@ -3242,8 +3542,49 @@ mod lane_error_tests {
         pending[l] = None;
         rig.sched.finish_completion(&mut rig.mb, l, &tokens, snap);
         rig.sched.on_applied(rig.mb.posted);
+        assert!(!same_turn_waits(&pending, &tokens) && !rig.sched.cache.takes_completion(&tokens), "now the cache itself says so");
         assert!(gate.wake(mark(&rig, &pending), now).is_some(), "the answer opens the gate");
         assert_eq!(follow_up(&mut rig, &pending, &next), Some(399), "the whole turn is restored");
+    }
+
+    /// A stop string ends a turn: the server sends a finish and closes the channel. The lane is found and ends as finished,
+    /// so the next request, which has the prompt but not all generated tokens, waits for it and restores the last boundary.
+    /// The cache holds the fed tokens alone.
+    #[test]
+    fn a_turn_that_a_stop_string_ends_leaves_its_prompt_to_the_next_request() {
+        for by_finish in [true, false] {
+            let mut rig = Rig::new();
+            let prompt: Vec<u32> = (0..5000).collect();
+            let (id, l) = (7, rig.start_with(7, prompt.clone(), true));
+            rig.lanes[l].as_mut().unwrap().req.generated = (0..100).map(|i| 60_000 + i).collect();
+            assert_eq!((running_lane(&rig.lanes, id), running_lane(&rig.lanes, id + 1)), (Some(l), None));
+            assert!(!stop_running(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| 7, l, by_finish, FinishReason::Stop));
+            assert_eq!(running_lane(&rig.lanes, id), None, "stopping");
+            // The client's text ends before the stop string, 90 tokens into the answer.
+            let next: Vec<u32> = prompt.iter().copied().chain((0..90).map(|i| 60_000 + i)).chain(70_000..70_050).collect();
+            let none = [None, None, None, None];
+            let waits = follow_up(&mut rig, &none, &next);
+            rig.lanes[l] = None;
+            release_in(&mut rig.sched, &mut rig.mb, l, by_finish);
+            if by_finish {
+                assert_eq!(waits, None, "waits for the lane to stop");
+                assert_eq!(follow_up(&mut rig, &none, &next), Some(4096));
+                let mut other = next.clone();
+                other[4999] = 1;
+                assert_eq!(follow_up(&mut rig, &none, &other), Some(4096), "no more than whole boundaries");
+            } else {
+                assert_eq!(waits, Some(0), "a client that left has nothing cached");
+            }
+        }
+    }
+
+    /// A turn is cached only when the device's length fits the host's tokens, and never without a reply.
+    #[test]
+    fn a_turn_without_a_reply_or_of_another_length_is_not_cached() {
+        assert_eq!((fed_reply(300, 300, 1), fed_reply(399, 300, 100)), (Some(0), Some(99)));
+        for (len, reply) in [(299, 0), (300, 0), (0, 0), (299, 1), (398, 100), (400, 100)] {
+            assert_eq!(fed_reply(len, 300, reply), None, "length {len}, {reply} generated");
+        }
     }
 
     /// Whatever becomes of the lane, the follow-up is admitted.
@@ -3273,6 +3614,74 @@ mod lane_error_tests {
         assert_eq!(follow_up(&mut rig, &none, &next), None);
         release_everything(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| ());
         assert_eq!(follow_up(&mut rig, &none, &next), Some(0), "reset");
+    }
+
+    /// The worker ends on an error while a follow-up waits for a STOP that no round will apply now: the follow-up gets the
+    /// error, and the queue is empty. (A stop signal ends the process itself; nothing can wait there.)
+    #[test]
+    fn a_waiting_follow_up_gets_the_error_when_the_worker_ends() {
+        let mut rig = Rig::new();
+        let (l, next) = end_turn(&mut rig, true);
+        let none = [None, None, None, None];
+        assert_eq!(follow_up(&mut rig, &none, &next), None, "it waits");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = GenerateRequest { prompt: next, params: SamplingParams::default(), grammar: None, pictures: Vec::new() };
+        let mut waiting = VecDeque::from([Req::new(900, req, tx, Arc::new(AtomicUsize::new(0)), rig.queue.enter().unwrap())]);
+        assert!(rx.try_recv().is_err(), "nothing sent yet");
+        fail_queued(waiting.drain(..), "the engine stopped on an error");
+        fail_running(&rig.lanes, "the engine stopped on an error");
+        assert!(is_error(&rx.try_recv().unwrap(), "the engine stopped on an error"));
+        assert!(rx.is_closed() && waiting.is_empty(), "nothing is left that could wait");
+        assert!(rig.events(l).is_empty(), "the turn that has ended gets no second end");
+        // The worker's own way there needs a GPU: it hands over both of its queues.
+        let src = include_str!("worker.rs");
+        let body = src[src.find("    fn fail_everything(").unwrap()..].split("\n    }\n").next().unwrap();
+        assert!(body.contains("fail_queued(self.waiting.drain(..).chain(self.seeing.drain(..)), msg);"), "{body}");
+    }
+
+    /// The server closes the worker's channel: the loop returns, and the worker is dropped with its queues. No request gets an
+    /// event then, but the stream of each one closes: of one in a lane, of a follow-up that waits for its last turn's lane, and
+    /// of one that was still in the channel. (tests/stopped_engine.rs of dgx-server: a client whose stream closes gets an error.)
+    #[test]
+    fn a_closed_channel_ends_every_request() {
+        // The worker's own way there needs a GPU: the loop returns when the channel is closed, and the end takes the worker itself.
+        let src = include_str!("worker.rs");
+        let body = src[src.find("fn serve(w: &mut Worker").unwrap()..].split("\n}\n").next().unwrap();
+        assert!(body.contains("Err(_) => return Ok(()),") && body.contains("if !take_queued(&w.inbox, &mut msgs, burst) {\n            return Ok(());"), "{body}");
+        let _: fn(Worker) -> anyhow::Result<()> = Worker::shutdown;
+        let mut rig = Rig::new();
+        let running = rig.start(true);
+        let (_, next) = end_turn(&mut rig, true);
+        assert!(waits_for_turn(&next, &[None, None, None, None], &rig.lanes), "it waits");
+        let request = |prompt| GenerateRequest { prompt, params: SamplingParams::default(), grammar: None, pictures: Vec::new() };
+        let ((tx, waits), (unread_tx, unread)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let waiting = VecDeque::from([Req::new(900, request(next), tx, Arc::new(AtomicUsize::new(0)), rig.queue.enter().unwrap())]);
+        let (channel, inbox) = std_mpsc::channel();
+        channel.send(Msg::Submit(901, Box::new(request(vec![1, 2, 3])), unread_tx, Arc::new(AtomicUsize::new(0)), rig.queue.enter().unwrap())).unwrap();
+        let mut streams = [rig.rx[running].take().unwrap(), waits, unread];
+        assert!(streams.iter_mut().all(|rx| matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty))), "all three are open");
+        let lanes = std::mem::take(&mut rig.lanes);
+        let worker = std::thread::spawn(move || {
+            // As the loop: read until the channel is closed, then drop what was read, the queue and the lanes.
+            let mut msgs = Vec::new();
+            while let Ok(m) = inbox.recv() {
+                msgs.push(m);
+            }
+            drop((msgs, waiting, lanes));
+        });
+        drop(channel);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for (i, rx) in streams.iter_mut().enumerate() {
+            loop {
+                match rx.try_recv() {
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => assert!(std::time::Instant::now() < until, "request {i} still waits after 5 s"),
+                    Ok(_) => panic!("request {i} got an event"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        worker.join().unwrap();
     }
 
     /// The parts of the worker's loop that need a GPU: admission and backfill both ask [`waits_for_turn`].
@@ -3374,6 +3783,32 @@ mod lane_error_tests {
         assert!(matches!(got[..], [EngineEvent::Finished(FinishReason::GrammarDone)]), "{got:?}");
         assert!(matches!(rig.lanes[l].as_ref().unwrap().kind, Kind::Round { stopping: Some((_, false)) }));
         assert_eq!(rig.stops, vec![l]);
+    }
+
+    /// A mask counts only below the sampled vocabulary. The ids above it are reserved or padding, and the grammar's
+    /// library keeps one bit more than the engine's vocabulary has.
+    #[test]
+    fn a_mask_that_allows_only_ids_nobody_samples_ends_its_request_alone() {
+        let sampled = dgx_engine::VOCAB - 5;
+        let bit = |id: usize| {
+            let mut words = vec![0u32; dgx_engine::VOCAB / 32 + 1];
+            words[id / 32] |= 1 << (id % 32);
+            words
+        };
+        let mut slot = vec![7u32; dgx_engine::VOCAB.div_ceil(32)];
+        for id in [sampled, dgx_engine::VOCAB - 1, dgx_engine::VOCAB] {
+            assert!(!write_mask(&bit(id), &mut slot, sampled), "{id}");
+            assert!(slot.iter().all(|&w| w == 7), "{id}: the slot is as it was");
+        }
+        let mut rig = Rig::new();
+        let (ends, stays) = (rig.start(true), rig.start(true));
+        place_after_first_mask(&mut rig, ends, first_mask(Ok(write_mask(&bit(sampled), &mut slot, sampled))));
+        assert!(matches!(rig.events(ends)[..], [EngineEvent::Finished(FinishReason::GrammarDone)]));
+        assert!(rig.events(stays).is_empty() && rig.stops == [ends]);
+        for id in [0, 31, 32, sampled - 1] {
+            assert!(write_mask(&bit(id), &mut slot, sampled), "{id}");
+            assert_eq!(slot[..], bit(id)[..slot.len()], "{id}");
+        }
     }
 
     #[test]
@@ -3540,6 +3975,55 @@ mod cancel_in_prefill_tests {
         (Prefilling { lane: 0, req, from: 0, end: 2, snapshots: Vec::new(), pass_rows: 2, cancelled: false, restored_to_end: false }, rx)
     }
 
+    /// The checks of the last turns still run when the next burst arrives, its second request a moment behind the first.
+    #[test]
+    fn a_burst_beside_insert_checks_is_taken_together() {
+        use std::time::{Duration, Instant};
+        let ids = |msgs: &[Msg]| msgs.iter().map(|m| if let Msg::Submit(id, ..) = m { *id } else { 0 }).collect::<Vec<_>>();
+        let burst = |limit: Option<Duration>| {
+            let (stx, srx) = std_mpsc::channel();
+            let (first, second) = (submit(1).0, submit(2).0);
+            stx.send(first).unwrap();
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                stx.send(second).unwrap();
+                stx
+            });
+            let mut msgs = Vec::new();
+            assert!(take_queued(&srx, &mut msgs, limit));
+            drop(sender.join().unwrap());
+            ids(&msgs)
+        };
+        assert_eq!(burst(Some(Duration::from_secs(1))), [1, 2], "nobody is served: both start together");
+        assert_eq!(burst(None), [1], "beside a running answer the loop does not wait");
+
+        // Without a new request there is nothing to wait for: the checks are polled again at once.
+        let (stx, srx) = std_mpsc::channel();
+        let (mut msgs, t0, long) = (Vec::new(), Instant::now(), Some(Duration::from_secs(20)));
+        assert!(take_queued(&srx, &mut msgs, long) && msgs.is_empty());
+        stx.send(Msg::Cancel(7)).unwrap();
+        assert!(take_queued(&srx, &mut msgs, long) && matches!(msgs[..], [Msg::Cancel(7)]));
+        assert!(t0.elapsed() < Duration::from_secs(10), "it waited without a new request");
+        drop(stx);
+        assert!(!take_queued(&srx, &mut msgs, long), "the closed channel is reported");
+    }
+
+    /// The loop's part of it, as source checks: the wait counts the served requests alone, the sleep the checks too.
+    #[test]
+    fn the_loop_waits_for_a_burst_beside_checks_and_sleeps_only_without_them() {
+        const SRC: &str = include_str!("worker.rs");
+        let turn = &SRC[SRC.find("\nfn serve(").unwrap()..];
+        let line = |start: &str| turn.lines().find(|l| l.trim_start().starts_with(start)).unwrap_or_else(|| panic!("not in the loop: {start}"));
+        let rest = line("let at_rest = ");
+        assert!(["w.waiting.is_empty()", "w.seeing.is_empty()", "w.pf.is_empty()", "w.lanes.iter()"].iter().all(|x| rest.contains(x)));
+        assert!(!rest.contains("pending"), "a check that runs is no reason to split a burst");
+        let idle = line("let host_idle = at_rest && ");
+        assert!(idle.contains("w.pending.iter()") && idle.contains("w.prompt_pending.iter()"), "a check needs its polls: no sleep on the channel");
+        assert!(line("let mut burst = ").contains("(at_rest && w.early.is_empty() && w.packing()).then_some(w.cfg.admit_window)"));
+        let at = |s: &str| turn.find(s).unwrap_or_else(|| panic!("not in the loop: {s}"));
+        assert!(at("if let Some(limit) = burst.take()") < at("take_queued(&w.inbox, &mut msgs, burst)"), "one wait for a burst, not two");
+    }
+
     #[test]
     fn an_idle_engines_prompt_gives_way_to_a_cancel() {
         let (stx, srx) = std_mpsc::channel();
@@ -3568,7 +4052,7 @@ mod cancel_in_prefill_tests {
             .iter()
             .map(|m| match m {
                 Msg::Submit(id, ..) => (true, *id),
-                Msg::Cancel(id) => (false, *id),
+                Msg::Cancel(id) | Msg::Finish(id) => (false, *id),
             })
             .collect();
         assert_eq!(got, [(true, 1), (true, 2), (false, 1)]);
@@ -3688,8 +4172,12 @@ mod cancel_in_prefill_tests {
         assert!(body("fail_everything").contains("fail_messages(std::mem::take(&mut self.early), msg)"), "a failure reaches them");
         assert!(SRC.contains("counts.cancel_taken(id);\n                    w.cancel(id)?"), "the loop clears a cancel's note as it takes the message");
         assert!(body("fail_everything").contains("self.counts.cancels.lock().unwrap().clear();"), "a failure drops the messages, so it clears their notes");
+        assert!(body("fail_everything").contains("self.counts.finishes.lock().unwrap().clear();"));
+        assert!(SRC.contains("counts.finishes.lock().unwrap().retain(|&f| f != id);\n                    w.finish(id)?"), "the same for a finish");
+        assert!(body("drop_closed").contains("ids.retain(|id| !finishes.contains(id));"), "a closed channel with a finish on its way is no client that has gone");
         const LIB: &str = include_str!("lib.rs");
         assert!(LIB.contains("self.counts.cancel_sent(id);\n        self.send(Msg::Cancel(id));"), "the note is there before the message, so none stays behind");
+        assert!(LIB.contains("self.counts.finishes.lock().unwrap().push(id);\n        self.send(Msg::Finish(id));"));
     }
 }
 

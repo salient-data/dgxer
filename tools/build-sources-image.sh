@@ -4,6 +4,8 @@
 #
 #   RELEASE=<release> tools/build-sources-image.sh     # tag dgxer:<release>-sources
 #   STAGE_ONLY=/path/ctx tools/build-sources-image.sh  # collect the files in /path/ctx (must not exist); no docker build
+#   Without RELEASE the tag is dgxer:dev-sources, and the tree may hold other files than dgxer's public source. A TAG that
+#   starts like a release's (dgxer:v1.5...) asks for the public source as RELEASE does.
 #
 #   dgxer/      dgxer's source at HEAD, as a git archive: also the kernels, the Dockerfile and every build script
 #   crates/     the Rust crates of Cargo.lock that the executables are built from, as published
@@ -24,6 +26,32 @@ CACHE="${CACHE:-$HOME/.cache/dgxer/image-inputs}"
 STAGE_ONLY="${STAGE_ONLY:-}"
 [[ -z "$STAGE_ONLY" || ! -e "$STAGE_ONLY" ]] || die "STAGE_ONLY=$STAGE_ONLY exists; name a new directory"
 git diff --quiet HEAD || die "the tree has changes that are not committed"
+# The image publishes the whole commit. So a release is built only from a tree that holds dgxer's public source and nothing
+# else, neither in the commit nor beside it. PUBLIC_FILES has every path of the public source, one pattern a line: a new
+# public file that no line fits is refused until it is added here. A file that the .gitignore at the top names is build
+# output or local test data: beside the commit it is left alone, in the commit it is refused.
+PUBLIC_FILES='^(\.gitignore|CHANGELOG\.md|Cargo\.lock|Cargo\.toml|LICENSE|NOTICE|README\.md|SETTINGS\.md|THIRD_PARTY_NOTICES\.md|install\.sh|rust-toolchain\.toml)$
+^crates/[^/]+/(Cargo\.toml|build\.rs)$
+^crates/[^/]+/(examples|src|tests)/.+\.rs$
+^crates/(engine/src/media_positions\.txt|server/src/vision_muse_sizes\.json)$
+^crates/(TEST-FIXTURES\.md|moe/reference/moe_ref\.py|server/docs/vision-image-resize\.md|spec/reference/sample_ref\.py)$
+^docker/(dgxer\.Dockerfile|python/inputs\.tsv|seccomp-io-uring\.json|ubuntu-sources\.tsv)$
+^kernels/.+\.(cu|cuh|def)$
+^recipes/[^/]+\.toml$
+^tools/(build-engine-image|build-image|build-python|build-sources-image|check-recipes|fetch-inputs|prepare-weights|serve-engine)\.sh$
+^tools/(check-image-layers|collect-licenses|csf_decode|ple_repack_nvfp4|qwen4_tokenizer)\.py$
+^tools/install-bins(-muse)?\.txt$
+^tools/weights/([^/]+\.manifest|packs\.tsv)$
+^tools/tests/(install-container/(Dockerfile|check-sass\.sh|run\.sh)|install-golden/[^/]+\.out|install-v1\.9\.sh)$
+^tools/tests/test_(build_image|collect_licenses|install|prepare_weights)\.sh$
+^tools/tests/test_(check_image_layers|csf_decode|cuda_notices)\.py$'
+if [[ "$RELEASE" != dev || "$TAG" =~ :v[0-9]+\.[0-9][^/]*$ ]]; then
+  TRACKED="$(git ls-tree -r --name-only HEAD)" && IGNORED="$(git ls-files --cached --ignored --exclude-from=.gitignore)" \
+    && BESIDE="$(git ls-files --others --exclude-from=.gitignore)" || die "git cannot list the files of this folder"
+  UNKNOWN="$(grep -vE "$PUBLIC_FILES" <<< "$TRACKED")" || (( $? == 1 )) || die "the check against PUBLIC_FILES failed"
+  mapfile -t OTHER < <(printf '%s\n' "$UNKNOWN" "$IGNORED" "$BESIDE" | sed '/^$/d' | LC_ALL=C sort -u)
+  (( ${#OTHER[@]} == 0 )) || die "the image $TAG is built from a clean clone of https://github.com/salient-data/dgxer; not part of it, ${#OTHER[@]} in all: ${OTHER[*]:0:5}. A new public file needs a line in PUBLIC_FILES (tools/build-sources-image.sh)"
+fi
 COMMIT="$(git rev-parse HEAD)"
 bash tools/fetch-inputs.sh docker/python/inputs.tsv "$CACHE"
 bash tools/fetch-inputs.sh docker/ubuntu-sources.tsv "$CACHE/ubuntu"

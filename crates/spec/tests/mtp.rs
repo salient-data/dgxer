@@ -10,7 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, HostBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, names};
+use dgx_kernels::{dense, names};
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_spec::mtp::*;
 use dgx_spec::sample::{MAX_CAND, MODE_GREEDY, MODE_LIST, SampleRow, SampleSeq};
@@ -71,7 +71,7 @@ struct Env {
 
 fn env() -> Env {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let idx = CheckpointIndex::open(&default_checkpoint_dir().expect("checkpoint")).unwrap();
     Env { stream: Stream::new(&ctx).unwrap(), ctx, module, idx, fx: fixture() }
 }

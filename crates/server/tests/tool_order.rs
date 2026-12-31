@@ -67,6 +67,8 @@ fn reversed_parallel_results_render_in_call_order() {
 
 /// Shapes the rule does not cover render as sent: a missing or unknown id,
 /// a duplicate id, or a result count that differs from the call count.
+/// Muse's form is in tests/muse_prompt.rs.
+#[cfg(not(dgx_muse))]
 #[test]
 fn ambiguous_result_runs_render_unchanged() {
     let Some(t) = template() else { return eprintln!("no checkpoint; skipped") };

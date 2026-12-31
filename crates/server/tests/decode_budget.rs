@@ -12,7 +12,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A picture of the largest accepted square, a medium one and a small one.
 const LARGE: u32 = 13_377;
-const MEDIUM: u32 = 2048;
+/// Muse Glimmer's budget has more room beside the largest one, for longer pictures.
+const MEDIUM: u32 = if cfg!(dgx_muse) { 8192 } else { 2048 };
 const SMALL: u32 = 64;
 /// How long a test waits for what must happen, so that a fault ends it.
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -92,7 +93,9 @@ fn largest_of(max_pixels: u64, longest: u32) -> (u64, u64, u64) {
     let area = vision::MAX_SOURCE_PIXELS;
     let mut largest = (0, 0, 0);
     for short in 1..=area.isqrt() {
-        let long = (area / short).min((short as f64 * vision::max_aspect_ratio()) as u64).min(u64::from(longest));
+        let ratio = short as f64 * vision::longest_ratio(max_pixels);
+        let ratio = if cfg!(dgx_muse) { ratio.ceil() as u64 - 1 } else { ratio as u64 };
+        let long = (area / short).min(ratio).min(u64::from(longest));
         for long in (long.saturating_sub(31).max(short)..=long).chain([short]) {
             for (w, h) in [(long, short), (short, long)] {
                 let spec = ImageSpec { width: w as u32, height: h as u32, min_pixels: vision::min_pixels(), max_pixels };
@@ -123,7 +126,9 @@ fn no_accepted_picture_has_a_bound_above_the_budget() {
     }
 }
 
+/// Muse Glimmer has no larger output limit than its default.
 #[tokio::test]
+#[cfg(not(dgx_muse))]
 async fn a_larger_output_limit_raises_the_budget() {
     let (pool, mut started, release) = pool();
     let pool = pool.for_output_limit(i64::MAX as u64);

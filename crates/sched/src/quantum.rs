@@ -402,6 +402,18 @@ impl LayerModel {
     /// error 2.9 % (GDN) and 3.0 % (QSA). A starting point: [`Pacer`] scales it by measured over predicted time.
     pub const QWEN4_GB10: LayerModel = LayerModel { gdn_fixed: 0.0, gdn_row: 2.786141e-3, qsa_fixed: 5.0, qsa_row: 3.566296e-3, qsa_attn: 4.8016e-8 };
 
+    /// Muse Glimmer 1.5 (NVFP4, BF16 cache) on GB10, for passes of 2048 rows. A window layer has the place of a GDN layer and a global layer that of a
+    /// QSA layer: its attention grows with the position. In milliseconds for 2048 rows:
+    ///
+    /// * A window layer takes 19.6. Of these, 16.9 are its products, norms and keys (one traced prompt of 32,000 tokens) and 2.7 its attention (the kernel
+    ///   timed alone).
+    /// * A global layer takes the same 16.9 and its attention. For that stands a line above all known points, 12 and 1.0 for each 1000 positions. The kernel
+    ///   alone took 1.5 at position 0 and 37.4 at 32,768. Above that nothing is measured by itself: a fit gives 261 at 261,000, and one whole prompt of that length
+    ///   agrees with the sum within 4 %.
+    ///
+    /// So the prices are high near the start of a prompt, by up to 12 ms for a global layer. [`Pacer`] raises them when pieces take longer and never lowers them.
+    pub const MUSE_GB10: LayerModel = LayerModel { gdn_fixed: 0.0, gdn_row: 9.5703e-3, qsa_fixed: 0.0, qsa_row: 1.41113e-2, qsa_attn: 4.8828e-7 };
+
     /// Every coefficient times `s`, so every prediction times `s`.
     pub fn scaled(&self, s: f64) -> LayerModel {
         LayerModel { gdn_fixed: self.gdn_fixed * s, gdn_row: self.gdn_row * s, qsa_fixed: self.qsa_fixed * s, qsa_row: self.qsa_row * s, qsa_attn: self.qsa_attn * s }
@@ -1050,6 +1062,46 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Muse as the server plans it: a layer is never cut, because no chunk is smaller than a pass.
+    fn muse(rows: usize, pos0: usize) -> Vec<Piece> {
+        let (layout, cfg) = (Layout::periodic(52, 4), PlanConfig { t_q_ms: 500.0, pass_rows: 2048, row_align: 2048, cut: QsaCut::SelectGroups, table: None });
+        let mut cur = PassCursor::new(rows, pos0);
+        std::iter::from_fn(|| next_piece(&layout, &LayerModel::MUSE_GB10, &cfg, cur).inspect(|p| cur.advance(p))).collect()
+    }
+
+    /// Every pass of a prompt of 262,144 tokens: whole layers, each of them once and in order, and no piece above the budget.
+    #[test]
+    fn muse_pieces_hold_whole_layers_and_fit_the_budget() {
+        let (mut worst, mut most) = (0.0f64, 0);
+        for pos0 in (0..=260_096).step_by(2048) {
+            for rows in [2048, 1000, 64] {
+                let (pieces, mut next) = (muse(rows, pos0), 0);
+                for p in &pieces {
+                    assert_eq!((p.first_layer, p.row_start, p.row_end, p.forced), (next, 0, rows, false), "{rows} rows at {pos0}");
+                    assert!(p.layers > 0 && p.predicted_ms <= 500.0, "{rows} rows at {pos0}: {p:?}");
+                    next += p.layers;
+                    worst = worst.max(p.predicted_ms);
+                }
+                assert_eq!(next, 52, "{rows} rows at {pos0}");
+                most = most.max(pieces.len());
+            }
+        }
+        println!("Muse: the largest piece {worst:.1} ms, at most {most} pieces a pass; a prompt of 32,000 tokens has {}", (0..32_000).step_by(2048).map(|p| muse(2048.min(32_000 - p), p).len()).sum::<usize>());
+        assert!(worst > 400.0);
+    }
+
+    /// The control: sessions at 0 and at 260,000 share a pass. Planned at the first one's position, a piece takes more than a second.
+    #[test]
+    fn muse_plans_a_shared_pass_at_its_furthest_position() {
+        let (layout, m) = (Layout::periodic(52, 4), LayerModel::MUSE_GB10);
+        let worst = |planned_at: usize| {
+            let cost = |p: &Piece| (p.first_layer..p.first_layer + p.layers).map(|l| m.predict_ms(layout.kind(l), 2048, 260_000)).sum::<f64>();
+            muse(2048, planned_at).iter().map(cost).fold(0.0, f64::max)
+        };
+        println!("Muse, a shared pass: {:.0} ms planned at 260,000 and {:.0} ms planned at 0", worst(260_000), worst(0));
+        assert!(worst(260_000) <= 500.0 && worst(0) > 1000.0);
+    }
 
     /// Rows per prefill pass (the pass cap).
     const PASS_ROWS: usize = 16384;

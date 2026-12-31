@@ -12,7 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Function, HostBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_ple::table::{DirectBuf, bf16_to_f32};
 use dgx_ple::{CONTEXT_LEN, NgramHasher, PleTable, RowFormat};
@@ -158,7 +158,7 @@ struct Env {
 
 fn setup() -> Env {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let f = |n| module.function(n).unwrap();
     let idx = CheckpointIndex::open(&default_checkpoint_dir().expect("checkpoint")).unwrap();
     let table = PleTable::open(&idx).unwrap();

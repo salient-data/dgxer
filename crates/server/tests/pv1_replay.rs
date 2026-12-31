@@ -68,9 +68,16 @@ const SYSTEM: &str = "You are a careful senior software engineer. Follow the ins
 
 /// Turn 5 of tool-rename-key (seed 17, thinking on, effort low): two calls
 /// to `edit_file`, which the request does not define.
+#[cfg(not(dgx_muse))]
 const EDIT_FILE_TURN: &str = "<think>\nRename in both files.\n</think>\n\n\
 <tool_call>\n<function=edit_file>\n<parameter=path>\nconfig/defaults.py\n</parameter>\n<parameter=context>\nmax_conn = 16\n</parameter>\n<parameter=replacement>\nmax_connections = 16\n</parameter>\n</function>\n</tool_call>\n\
 <tool_call>\n<function=edit_file>\n<parameter=path>\nconfig/prod.py\n</parameter>\n<parameter=context>\nmax_conn = 64\n</parameter>\n<parameter=replacement>\nmax_connections = 64\n</parameter>\n</function>\n</tool_call>";
+
+/// The same turn as Muse writes it: one message for the reasoning and one for each call.
+#[cfg(dgx_muse)]
+const EDIT_FILE_TURN: &str = " to=self<|message|>\nRename in both files.\n<|eom|>\
+<|start|>assistant to=edit_file<|message|><atem:function_calls>\n<atem:invoke name=\"edit_file\">\n<atem:parameter name=\"path\">config/defaults.py</atem:parameter>\n<atem:parameter name=\"context\">max_conn = 16</atem:parameter>\n<atem:parameter name=\"replacement\">max_connections = 16</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>\
+<|start|>assistant to=edit_file<|message|><atem:function_calls>\n<atem:invoke name=\"edit_file\">\n<atem:parameter name=\"path\">config/prod.py</atem:parameter>\n<atem:parameter name=\"context\">max_conn = 64</atem:parameter>\n<atem:parameter name=\"replacement\">max_connections = 64</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
 
 fn on_low() -> Value {
     json!({"enable_thinking": true, "reasoning_effort": "low"})
@@ -148,6 +155,7 @@ async fn undefined_tool_calls_stream_like_the_non_streaming_reply() {
 /// message per call carrying the client's schema error. The server renders
 /// the arguments as parameters (not as a JSON string) and the error inside
 /// a tool response, then the thinking generation prompt.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn history_with_rejected_undefined_calls_renders_them_as_parameters() {
     let Some((app, tok)) = app("x") else { return eprintln!("no checkpoint; skipped") };
@@ -192,6 +200,7 @@ async fn history_with_rejected_undefined_calls_renders_them_as_parameters() {
 /// python, typescript, edit and multi-turn tool prompts, thinking off and
 /// on-low, including calls to undefined tools and the client's error
 /// replies) renders and tokenizes to its recorded reference prompt_token_ids.
+#[cfg(not(dgx_muse))]
 #[test]
 fn pv1_conversations_render_to_vllms_prompt_tokens() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };

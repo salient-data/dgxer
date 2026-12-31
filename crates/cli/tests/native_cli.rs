@@ -3,8 +3,12 @@
 //! the native prepare, and `status` and `stop` act on a run record (here for a `sleep` process standing in for a
 //! server).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use common::command;
 
 fn repo() -> PathBuf {
     std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap()
@@ -15,7 +19,7 @@ fn repo() -> PathBuf {
 fn program(p: &Path, text: &str) {
     let t = p.with_extension("text");
     std::fs::write(&t, text).unwrap();
-    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    let o = command("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
     assert!(o.success(), "{}", p.display());
 }
 
@@ -28,7 +32,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn dgxer(d: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dgxer"))
+    command(env!("CARGO_BIN_EXE_dgxer"))
         .args(args)
         .current_dir(d)
         .env("XDG_STATE_HOME", d.join("state"))
@@ -80,7 +84,7 @@ echo "fake docker: unexpected: $*" >&2; exit 9
 
 fn dgxer_fake(d: &Path, args: &[&str]) -> Output {
     let path = format!("{}:{}", d.join("bin").display(), std::env::var("PATH").unwrap_or_default());
-    Command::new(env!("CARGO_BIN_EXE_dgxer"))
+    command(env!("CARGO_BIN_EXE_dgxer"))
         .args(args)
         .current_dir(d)
         .env("PATH", path)
@@ -188,7 +192,7 @@ fn a_recorded_containers_server_is_not_listed_as_unrecorded() {
     let bin = d.join("dgx-serve-cuda");
     std::fs::copy("/usr/bin/sleep", &bin).unwrap();
     let container = || {
-        let mut init = Command::new("bash").args(["-c", "\"$0\" 60 & echo $!; wait"]).arg(&bin).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut init = command("bash").args(["-c", "\"$0\" 60 & echo $!; wait"]).arg(&bin).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut l = String::new();
         std::io::BufReader::new(init.stdout.take().unwrap()).read_line(&mut l).unwrap();
         let server: u32 = l.trim().parse().unwrap();
@@ -212,7 +216,7 @@ fn a_recorded_containers_server_is_not_listed_as_unrecorded() {
     let table = text(&dgxer_fake(&d, &["status"])).0;
     let stop = dgxer_fake(&d, &["stop", "--recipe", "qwen38"]);
     for p in [server, other] {
-        let _ = Command::new("kill").arg(p.to_string()).status();
+        let _ = command("kill").arg(p.to_string()).status();
     }
     let _ = (init.wait(), other_init.wait());
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -254,7 +258,7 @@ fn native_is_the_default_and_its_dry_runs_name_the_per_model_build_and_prepare()
         ]
     );
     // A CARGO_ENCODED_RUSTFLAGS in the caller's environment would replace the remap flags: a real build refuses it.
-    let o = Command::new(env!("CARGO_BIN_EXE_dgxer"))
+    let o = command(env!("CARGO_BIN_EXE_dgxer"))
         .args(["build", "--repo", r.to_str().unwrap()])
         .current_dir(&d)
         .env("XDG_STATE_HOME", d.join("state"))
@@ -351,11 +355,11 @@ fn doctor_and_prepare_use_one_hub_folder() {
             let (out, err) = text(&c.output().unwrap());
             out + &err
         };
-        let mut c = Command::new(env!("CARGO_BIN_EXE_dgxer"));
+        let mut c = command(env!("CARGO_BIN_EXE_dgxer"));
         c.args(["doctor", "--recipe", "qwen4"]).current_dir(&d).env("XDG_CONFIG_HOME", d.join("config")).env("XDG_STATE_HOME", d.join("state"));
         let doctor = run(c);
         assert!(doctor.contains(&format!("is not in the Hub cache ({want})")), "{vars:?}: doctor: {doctor}");
-        let mut c = Command::new("bash");
+        let mut c = command("bash");
         c.arg(repo().join("tools/prepare-weights.sh")).args(["--checkpoint", "qwen4", "--dry-run", "--image", "x", "--out"]).arg(d.join("w"));
         let prepare = run(c);
         assert!(prepare.contains(&format!("no Hub snapshot at {want} ")), "{vars:?}: prepare: {prepare}");
@@ -374,7 +378,7 @@ fn doctor_names_allowed_hosts_for_an_open_server_without_a_key() {
     std::fs::create_dir_all(d.join(".config/dgxer")).unwrap();
     std::fs::write(d.join(".config/dgxer/api-key"), "k\n").unwrap();
     let doctor = |set: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_dgxer"));
+        let mut c = command(env!("CARGO_BIN_EXE_dgxer"));
         c.args(["doctor", "--recipe", "qwen4"]).args(set.iter().flat_map(|s| ["--set", s]));
         c.current_dir(&d).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("HOME", &d);
         c.env("XDG_CONFIG_HOME", d.join("config")).env("XDG_STATE_HOME", d.join("state"));
@@ -395,6 +399,8 @@ fn doctor_names_allowed_hosts_for_an_open_server_without_a_key() {
         let out = doctor(set);
         assert!(out.contains("api key") && !out.contains("allowed_hosts"), "{set:?}: {out}");
     }
+    let out = doctor(&["api_key_file=unset", "api_key=zebra"]);
+    assert!(out.lines().any(|l| l.contains("api key") && l.contains("in the recipe (serve.api_key)")) && !out.contains("zebra"), "{out}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -412,7 +418,7 @@ fn the_recipes_disk_need_is_the_preparations() {
     let script = read("tools/prepare-weights.sh");
     let words: Vec<&str> = script.split_whitespace().collect();
     let pack = |bytes: u64| {
-        assert!(words.contains(&format!("DGXW_EST={bytes}").as_str()), "prepare-weights.sh no longer estimates a pack at {bytes} bytes");
+        assert!(["DGXW_EST", "DDGXW_EST"].iter().any(|n| words.contains(&format!("{n}={bytes}").as_str())), "prepare-weights.sh no longer estimates a pack at {bytes} bytes");
         bytes
     };
     let need = [
@@ -421,6 +427,7 @@ fn the_recipes_disk_need_is_the_preparations() {
         ("qwen4", rows(q4, &["tokenizer"]) + pack(22_582_132_736)),
         ("qwen4-bf16", rows(q4, &["tokenizer"]) + pack(25_786_580_992)),
         ("qwen4-fp4local", rows("tools/weights/qwen4-fp4local-fffdb878.manifest", &["tokenizer", "packed"]) + pack(22_582_132_736)),
+        ("muse-nvfp4", pack(15_673_511_936) + pack(1_872_306_176)),
     ];
     let st = dgx_cli::store::Store::load(None).unwrap();
     for (name, bytes) in need {
@@ -454,7 +461,7 @@ fn start_refuses_a_missing_api_key_file_before_anything_starts() {
     let run = |extra: &[&str]| {
         let mut args = vec!["start".to_string(), "--set".into(), format!("prepare.out={}", w.display()), "--serve-bin".into(), d.join("no-bin").display().to_string()];
         args.extend(extra.iter().map(|s| s.to_string()));
-        Command::new(env!("CARGO_BIN_EXE_dgxer"))
+        command(env!("CARGO_BIN_EXE_dgxer"))
             .args(&args)
             .current_dir(&d)
             .env("HOME", &d)
@@ -512,7 +519,7 @@ fn stop_waits_for_a_start_that_has_not_yet_run_its_server() {
     let dir = d.join("state/dgxer/run");
     std::fs::create_dir_all(&dir).unwrap();
     // The stand-in for that start: a shell that holds the lock for 2 s and then becomes the server (sleep).
-    let mut start = Command::new("bash")
+    let mut start = command("bash")
         .args(["-c", r#"exec 9> "$1"; flock 9; echo held; sleep 2; exec sleep 60 9>&-"#, "start"])
         .arg(dir.join("t.start-lock"))
         .stdout(std::process::Stdio::piped())
@@ -521,7 +528,7 @@ fn stop_waits_for_a_start_that_has_not_yet_run_its_server() {
     let mut line = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(start.stdout.take().unwrap()), &mut line).unwrap();
     assert_eq!(line, "held\n");
-    let mut probe = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut probe = command("sleep").arg("60").spawn().unwrap();
     let exe = std::fs::read_link(format!("/proc/{}/exe", probe.id())).unwrap();
     let _ = probe.kill();
     let _ = probe.wait();
@@ -560,7 +567,7 @@ fn start_refuses_a_serve_binary_of_the_other_model() {
 #[test]
 fn status_and_stop_act_on_a_run_record() {
     let d = scratch("record");
-    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut child = command("sleep").arg("60").spawn().unwrap();
     let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
     let rec = serde_json::json!({
         "recipe": "t", "pid": child.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1,
@@ -588,7 +595,7 @@ fn status_and_stop_act_on_a_run_record() {
     assert!(!dir.join("t.json").exists());
 
     // A record whose pid now runs another program is removed without a signal.
-    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut other = command("sleep").arg("60").spawn().unwrap();
     let rec = serde_json::json!({
         "recipe": "u", "pid": other.id(), "exe": "/opt/not/dgx-serve-cuda", "host": "127.0.0.1", "port": 1,
         "log": null, "config": "/c.toml", "started": 0
@@ -665,7 +672,7 @@ fn a_server_is_one_under_both_names() {
     std::fs::write(w.join("p.dgxw"), "").unwrap();
     let bin = d.join("dgx-serve-cuda");
     program(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}'\n");
-    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut child = command("sleep").arg("60").spawn().unwrap();
     let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
     // The record that a release from before the new names wrote.
     let rec = serde_json::json!({
@@ -867,7 +874,7 @@ fn connect_takes_the_context_of_the_running_server() {
     assert_eq!(window(&o).as_deref(), Some("970000"), "{:?}", text(&o));
     let cfg = d.join("serve.toml");
     std::fs::write(&cfg, "port = 18100\nmax_model_len = 200000\n").unwrap();
-    let mut server = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut server = command("sleep").arg("60").spawn().unwrap();
     let exe = std::fs::canonicalize(format!("/proc/{}/exe", server.id())).unwrap();
     let run = d.join("state/dgxer/run");
     std::fs::create_dir_all(&run).unwrap();
@@ -936,8 +943,8 @@ fn a_bad_recipe_file_is_left_out_with_a_warning() {
 fn a_serve_binary_that_only_answers_is_not_a_running_server() {
     let d = scratch("answers");
     let bin = d.join("dgx-serve-cuda");
-    assert!(Command::new("cp").arg("/bin/bash").arg(&bin).status().unwrap().success());
-    let run = |arg: &str| Command::new(&bin).args(["-c", "read x; exit 0", "dgx-serve-cuda", "--config", "/c", arg]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    assert!(command("cp").arg("/bin/bash").arg(&bin).status().unwrap().success());
+    let run = |arg: &str| command(&bin).args(["-c", "read x; exit 0", "dgx-serve-cuda", "--config", "/c", arg]).stdin(std::process::Stdio::piped()).spawn().unwrap();
     let mut all: Vec<_> = ["--check-memory", "--print-config", "--settings-json", "--port"].iter().map(|a| (*a, run(a))).collect();
     for (_, c) in &all {
         while std::fs::read_link(format!("/proc/{}/exe", c.id())).ok().as_deref() != Some(bin.as_path()) {

@@ -14,7 +14,7 @@ use std::mem::{offset_of, size_of_val};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dgx_gpu::{CondKind, Context, DeviceBuffer, Function, GraphExec, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 use dgx_spec::round::RoundState;
 use dgx_spec::sample::{MAX_CAND, MODE_GREEDY, MODE_LIST, SampleRow, SampleSeq};
 
@@ -73,7 +73,7 @@ impl Env {
     fn new() -> Self {
         let gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = Context::new(0).unwrap();
-        let module = Module::load(&ctx, FATBIN).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
         let (late, early) = (module.function(names::LATE_COPY_U32).unwrap(), module.function(names::EARLY_COPY_U32).unwrap());
         Self { stream: Stream::new(&ctx).unwrap(), late, early, module, ctx, _gpu: gpu }
     }

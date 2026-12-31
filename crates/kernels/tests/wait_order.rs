@@ -6,6 +6,9 @@
 //! wait. The kernel then reads unfinished data now and then, and no test of its output shows it reliably. So this test
 //! reads the disassembly: a load of global memory above the wait is allowed only in the kernels that fetch weights early
 //! on purpose. It needs no GPU.
+//!
+//! Muse Glimmer's module has its own form, tests/muse_wait_order.rs.
+#![cfg(not(dgx_muse))]
 
 use std::process::Command;
 
@@ -61,10 +64,11 @@ struct Kernel {
     early: Vec<String>,
 }
 
-/// Whether `op` (an instruction without its predicate) reads global memory, directly or through a generic address.
+/// Whether `op` (an instruction without its predicate) reads global memory, directly or through a generic address. LDGSTS
+/// copies it to shared memory.
 fn reads_global(op: &str) -> bool {
     let name = op.split_whitespace().next().unwrap_or("");
-    ["LDG", "LD", "ATOMG", "ATOM", "SULD", "TLD"].contains(&name.split('.').next().unwrap())
+    ["LDG", "LDGSTS", "LD", "ATOMG", "ATOM", "SULD", "TLD"].contains(&name.split('.').next().unwrap())
 }
 
 /// The kernels in `cuobjdump -sass` output, in its order.
@@ -146,6 +150,8 @@ fn a_load_moved_above_the_wait_is_found() {
     let moved = one([HEAD, PARAM, LOAD, ACQ].concat());
     assert_eq!(moved.early, ["LDG.E.CONSTANT R3, desc[UR10][R2.64]"]);
     assert!(fault(&moved).unwrap().contains("above the wait"));
+    let shared = one([HEAD, &LOAD.replace("LDG.E.CONSTANT R3", "LDGSTS.E [R3]"), ACQ].concat());
+    assert!(fault(&shared).unwrap().contains("the first: LDGSTS.E [R3]"), "a copy from global to shared memory reads too");
     assert!(fault(&one([HEAD, LOAD].concat())).unwrap().contains("no wait"), "a lost wait is found too");
     assert!(fault(&one([HEAD, ACQ, LOAD, ACQ].concat())).unwrap().contains("2 waits"));
     // Early by design, whatever stands above the wait.

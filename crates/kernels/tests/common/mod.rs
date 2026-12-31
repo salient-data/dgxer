@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Module};
-use dgx_kernels::FATBIN;
 
 /// One stale KV token row of `vals` values: FP8 E4M3 NaN (0x7f), or in BF16 NaN alternating with Inf. A reused page
 /// can hold such values past its write position (#736).
@@ -56,7 +55,7 @@ pub fn cow_page(kv: &DeviceBuffer<u8>, want: &[u8], stale: &[u8], src: usize, ds
 
 pub fn setup() -> (Arc<Context>, Arc<Module>) {
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     (ctx, module)
 }
 
@@ -100,8 +99,12 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// Rounds to nearest, ties to even. A NaN stays a NaN: the addition below would carry 0x7fffffff, the GPU's NaN, over to -0.
 pub fn f32_to_bf16(x: f32) -> u16 {
     let u = x.to_bits();
+    if x.is_nan() {
+        return (u >> 16) as u16 | 0x40;
+    }
     ((u + (((u >> 16) & 1) + 0x7fff)) >> 16) as u16
 }
 

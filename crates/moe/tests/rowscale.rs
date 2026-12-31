@@ -260,7 +260,7 @@ fn env() -> Option<Env> {
     }
     let serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     Some(Env { ctx, module, stream, _serial: serial })
 }

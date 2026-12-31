@@ -25,7 +25,7 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, dense::bf16w, dense::x2, names};
+use dgx_kernels::{dense, dense::bf16w, dense::x2, names};
 
 /// Every variant twice: m8 (1, 5, 8), m16 (9, 16), m32 (17, 32).
 const MS: [usize; 7] = [1, 5, 8, 9, 16, 17, 32];
@@ -47,7 +47,7 @@ struct Env {
 fn env() -> Env {
     let serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     Env { ctx, module, stream, _serial: serial }
 }
@@ -68,9 +68,9 @@ fn cfg(threads: u32) -> LaunchConfig {
     LaunchConfig { grid: (dense::GRID, 1, 1), block: (threads, 1, 1), shared_mem_bytes: 0, pdl: true }
 }
 
-/// The `gemv_proj_out_*` launch: PROJ_OUT_GRID blocks (48 at Qwen3.8, 32 at Qwen4).
-fn cfg_po() -> LaunchConfig {
-    LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), ..cfg(dense::PROJ_OUT_THREADS) }
+/// The launch of the `gemv_proj_out_*` kernel `name`.
+fn cfg_po(name: &CStr) -> LaunchConfig {
+    LaunchConfig { grid: (dense::proj_out_grid(name), 1, 1), ..cfg(dense::PROJ_OUT_THREADS) }
 }
 
 // --- data ------------------------------------------------------------------------
@@ -220,15 +220,15 @@ struct Po {
 }
 
 /// A gemv_proj_out-family launch on the residual `res` ([m][HC * PO_N], updated in place); returns it.
-fn proj_out_run(e: &Env, po: &Po, f: &CStr, w: &Dev, res: &[u16], m: usize) -> Vec<u16> {
+fn proj_out_run(e: &Env, po: &Po, name: &CStr, w: &Dev, res: &[u16], m: usize) -> Vec<u16> {
     let rd = upload(&e.ctx, &res[..m * HC * PO_N]);
-    let f = e.module.function(f).unwrap();
+    let f = e.module.function(name).unwrap();
     let (wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp) = (
         w.w.device_ptr(), w.s.device_ptr(), po.x.device_ptr(), PO_K as i32, m as i32, rd.device_ptr(), (HC * PO_N) as i32,
         po.inj.device_ptr(), HC as i32, po.partial.device_ptr(), po.counters.device_ptr(),
     );
     unsafe {
-        dgx_gpu::launch_plus!(e.stream, &f, &cfg_po(), dgx_shapes::IS_QWEN4, 0u64; wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp).unwrap()
+        dgx_gpu::launch_plus!(e.stream, &f, &cfg_po(name), dgx_shapes::IS_QWEN4, 0u64; wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp).unwrap()
     };
     e.stream.synchronize().unwrap();
     assert!(po.counters.to_vec().unwrap().iter().all(|&c| c == 0), "counters not reset");

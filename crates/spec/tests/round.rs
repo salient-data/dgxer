@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use dgx_gpu::{Context, Event, Module, Stream, args, LaunchConfig};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 use dgx_spec::round::{RoundBufs, layout_matches_device};
 use dgx_spec::sample::SampleSeq;
 
@@ -41,7 +41,7 @@ static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn env() -> Env {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let streams = [Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap()];
     Env { ctx, module, streams }
 }

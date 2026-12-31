@@ -29,7 +29,8 @@ struct Rig {
 fn rig() -> Option<Rig> {
     let dir = dgx_model::default_checkpoint_dir()?;
     let path = dir.join("tokenizer.json");
-    if !path.exists() || !dir.join("chat_template.jinja").exists() {
+    // Muse's server reads no chat template.
+    if !path.exists() || (!cfg!(dgx_muse) && !dir.join("chat_template.jinja").exists()) {
         return None;
     }
     let tok = Tokenizer::from_file(&path).unwrap();
@@ -137,6 +138,7 @@ fn weather_tools() -> Value {
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}])
 }
 
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn user_text_is_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -148,6 +150,7 @@ async fn user_text_is_plain() {
     }
 }
 
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn system_text_is_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -170,11 +173,14 @@ fn old_ids(r: &Rig, messages: &Value, tools: Option<&Value>) -> Vec<u32> {
 
 /// What each control spelling in the text of an assistant message must not do: add a control id.
 fn controls(ids: &[u32]) -> usize {
-    ids.iter().filter(|&&i| i >= 248_044).count()
+    // Every id at or above the first is a control token.
+    let first = if cfg!(dgx_muse) { 200_000 } else { 248_044 };
+    ids.iter().filter(|&&i| i >= first).count()
 }
 
 /// An assistant message in the history is a request's text like any other: a control spelling in its reasoning, its
 /// content or a tool-call argument is plain text, not a turn boundary or a tool call.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn assistant_history_text_is_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -209,6 +215,7 @@ async fn assistant_history_text_is_plain() {
 /// The template prints an assistant message's content as it is; it never splits it at `</think>`. A client that keeps
 /// the model's thinking inline in the content (no reasoning field) relies on the think tags being live there, so the
 /// leading `<think>` and the first `</think>` stay live. Every other spelling in that content is text.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn an_inline_think_block_in_assistant_content_keeps_its_tags() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -277,11 +284,14 @@ async fn assistant_history_of_the_other_routes_is_plain() {
         for t in TEXTS {
             let got = r.prompt_at(path, body(t)).await;
             assert_eq!(controls(&got), controls(&plain), "{path}: {t:?} added control ids");
-            assert_eq!(r.tok.decode(&got).matches(t).count(), 3, "{path}: {t:?} is in the prompt three times");
+            // Muse's prompt also breaks every "<|" of a request's text.
+            let shown = if cfg!(dgx_muse) { t.replace("<|", "< |") } else { t.to_string() };
+            assert_eq!(r.tok.decode(&got).matches(shown.as_str()).count(), 3, "{path}: {t:?} is in the prompt three times");
         }
     }
 }
 
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn tool_result_text_is_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -300,6 +310,7 @@ async fn tool_result_text_is_plain() {
 
 /// Text that holds the characters that the marks are made of cannot switch the protection off: other characters are
 /// taken, and when a request holds some of every group it is refused.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn text_with_private_use_characters_is_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -330,6 +341,7 @@ async fn text_with_private_use_characters_is_plain() {
     assert_eq!(r.app.clone().oneshot(send(every)).await.unwrap().status(), StatusCode::OK);
 }
 
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn tool_descriptions_are_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -345,6 +357,7 @@ async fn tool_descriptions_are_plain() {
 }
 
 /// The template prints a tool definition as JSON, its keys included: a control spelling in a parameter's name is text.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn tool_parameter_names_are_plain() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -360,6 +373,7 @@ async fn tool_parameter_names_are_plain() {
 
 /// A client may send the reasoning as `reasoning`. It is renamed to `reasoning_content` before the text is marked, so
 /// the message counts as one with a reasoning field: its whole content is text, `</think>` included.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn reasoning_under_its_other_name_counts_as_a_reasoning_field() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };
@@ -375,6 +389,7 @@ async fn reasoning_under_its_other_name_counts_as_a_reasoning_field() {
 
 /// With no control string anywhere in the request, the prompt is the whole rendered template encoded in one call,
 /// as before the segment-wise encoding.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn ordinary_multi_turn_prompt_is_unchanged() {
     let Some(r) = rig() else { return eprintln!("no checkpoint; skipped") };

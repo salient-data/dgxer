@@ -359,6 +359,13 @@ fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<String>)> {
                 if let Some(d) = t.get("description").filter(|d| !d.is_null()) {
                     f["description"] = d.clone();
                 }
+                // Muse's encoder refuses a deferred function: it must see the flag.
+                #[cfg(dgx_muse)]
+                {
+                    if let Some(d) = t.get("defer_loading") {
+                        f["defer_loading"] = d.clone();
+                    }
+                }
                 out.push(json!({"type": "function", "function": f}));
             }
             // A server tool (web search and the like): nothing this server runs.
@@ -471,7 +478,11 @@ pub(crate) fn chat_body(st: &AppState, req: &Map<String, Value>, generation: boo
     // picks the level: here thinking follows the `thinking` field (or the
     // server default), not the effort, except that effort none turns it off.
     let qwen4_default = (st.cfg.chat_format == crate::api::ChatFormat::Qwen4).then_some(st.cfg.qwen4_default_effort);
+    #[cfg_attr(dgx_muse, allow(unused_variables))]
     let default_thinking = st.cfg.default_template_kwargs.get("enable_thinking").and_then(Value::as_bool).unwrap_or(true);
+    // Muse reasons without being asked: a server default written for another model's template does not turn it down.
+    #[cfg(dgx_muse)]
+    let default_thinking = true;
     let (enable, effort) = thinking_and_effort(thinking, effort, default_thinking, qwen4_default);
     body.insert("chat_template_kwargs".into(), json!({"enable_thinking": enable}));
     if let Some(e) = effort {
@@ -501,6 +512,11 @@ struct LeadTrim {
 
 impl LeadTrim {
     fn apply(&mut self, s: &str) -> Option<String> {
+        // Muse's text goes through as written: it starts with no blank lines of the format's.
+        #[cfg(dgx_muse)]
+        {
+            self.started = true;
+        }
         let s = if self.started { s } else { s.trim_start() };
         if s.is_empty() {
             return None;
@@ -612,6 +628,13 @@ pub async fn messages(State(st): State<Arc<AppState>>, headers: axum::http::Head
 /// request it accepts passes here. A request with thinking disabled ignores
 /// the field, as the hosted API does. Enforced by [`crate::api::think_cap`].
 fn budget_tokens(req: &Map<String, Value>) -> Result<Option<u32>> {
+    // Muse reasons also with thinking disabled, so its caller comes here for such a request too.
+    #[cfg(dgx_muse)]
+    {
+        if req.get("thinking").is_some_and(|t| block_type(t) == "disabled") {
+            return Ok(None);
+        }
+    }
     let Some(v) = req.get("thinking").and_then(|t| t.get("budget_tokens")).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -636,6 +659,9 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     };
     let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // Muse reasons whatever the request says: the reply shows its thinking only to a request that asked for thinking.
+    #[cfg(dgx_muse)]
+    let thinking_asked = req.get("thinking").is_some_and(|t| matches!(block_type(t), "enabled" | "adaptive"));
     // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker
     // (blocking thread). Its errors keep their HTTP status: no byte is sent before this returns.
     let st_b = st.clone();
@@ -663,7 +689,10 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     let id = format!("msg_{}", random_hex());
 
     if !stream {
+        #[cfg(not(dgx_muse))]
         let mut sp = crate::parser::StreamParser::new(opt);
+        #[cfg(dgx_muse)]
+        let mut sp = crate::parser_muse::StreamParser::new(opt);
         let out = drive(&st, handle, stops, |p| {
             match p.id {
                 Some(i) => sp.push(&st.qwen3, &st.tok, i, &p.text),
@@ -677,6 +706,8 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         }
         sp.finish(&st.qwen3, "");
         let parsed = sp.result();
+        #[cfg(dgx_muse)]
+        let parsed = crate::parser::Parsed { reasoning: parsed.reasoning.filter(|_| thinking_asked), ..parsed };
         let mut content = Vec::new();
         if let Some(r) = parsed.reasoning.as_deref().and_then(|r| LeadTrim::default().apply(r)) {
             content.push(json!({"type": "thinking", "thinking": r, "signature": THINKING_SIGNATURE}));
@@ -718,8 +749,23 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     let st2 = st.clone();
     tokio::spawn(async move {
         let _done = done;
-        let mut w = BlockWriter { tx, next_index: 0, open: None, think: LeadTrim::default(), text: LeadTrim::default(), calls_sent: 0, emit_calls: emits_calls(&prep) };
+        let mut w = BlockWriter {
+            tx,
+            next_index: 0,
+            open: None,
+            think: LeadTrim::default(),
+            text: LeadTrim::default(),
+            calls_sent: 0,
+            emit_calls: emits_calls(&prep),
+            #[cfg(dgx_muse)]
+            shown: handle.shown(),
+        };
+        #[cfg(dgx_muse)]
+        w.shown.streams();
+        #[cfg(not(dgx_muse))]
         let mut sp = crate::parser::StreamParser::new(opt);
+        #[cfg(dgx_muse)]
+        let mut sp = crate::parser_muse::StreamParser::new(opt);
         let mut alive = true;
         let watch = w.tx.clone();
         let generation = drive(&st2, handle, stops, |p| {
@@ -731,6 +777,8 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
                 Some(i) => sp.push(&st2.qwen3, &st2.tok, i, &p.text),
                 None => sp.push_text(&st2.qwen3, &p.text),
             };
+            #[cfg(dgx_muse)]
+            let d = Delta { reasoning: d.reasoning.filter(|_| thinking_asked), ..d };
             alive = w.delta(d);
             alive
         });
@@ -746,6 +794,8 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         }
         let d = sp.finish(&st2.qwen3, "");
         let run = out.asks_for_calls(&sp, &d.tool_calls);
+        #[cfg(dgx_muse)]
+        let d = Delta { reasoning: d.reasoning.filter(|_| thinking_asked), ..d };
         if !w.delta(d) {
             return;
         }
@@ -776,6 +826,8 @@ struct BlockWriter {
     text: LeadTrim,
     calls_sent: usize,
     emit_calls: bool,
+    #[cfg(dgx_muse)]
+    shown: Arc<crate::engine::Shown>,
 }
 
 impl BlockWriter {
@@ -819,7 +871,12 @@ impl BlockWriter {
             BlockKind::Thinking => json!({"type": "thinking_delta", "thinking": s}),
             BlockKind::Text => json!({"type": "text_delta", "text": s}),
         };
-        self.send("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": delta}))
+        let sent = self.send("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": delta}));
+        #[cfg(dgx_muse)]
+        if sent {
+            self.shown.text();
+        }
+        sent
     }
 
     fn delta(&mut self, d: Delta) -> bool {
@@ -849,6 +906,8 @@ impl BlockWriter {
             if !ok {
                 return false;
             }
+            #[cfg(dgx_muse)]
+            self.shown.text();
         }
         true
     }

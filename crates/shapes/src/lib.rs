@@ -1,5 +1,5 @@
-//! The model shapes this build serves, generated from `kernels/shapes.def` for the model named by
-//! `DGX_MODEL` at build time. The CUDA kernels compile with the same column, so every Rust size
+//! The model shapes this build serves, generated from the shape file of the model named by `DGX_MODEL` at build time
+//! (`kernels/shapes.def` for both Qwen models, `kernels/muse/shapes.def` for Muse Glimmer). The CUDA kernels compile with the same values, so every Rust size
 //! that mirrors a kernel takes its value from here.
 
 include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
@@ -27,13 +27,23 @@ pub const PLE_BF16: bool = IS_QWEN4;
 /// Bytes of one PLE row as the gather kernel copies it and `ple_kv` reads it (kernels/shapes.cuh
 /// PLE_ROW_BYTES): 160 for Qwen3.8 (FP8), 256 for Qwen4 (BF16).
 pub const PLE_ROW_BYTES: usize = if PLE_BF16 { 2 * PLE_HEAD } else { PLE_HEAD };
-const _: () = assert!(PLE_HEAD == if IS_QWEN4 { 128 } else { 160 }, "PLE row values");
-const _: () = assert!(PLE_ROW_BYTES == if IS_QWEN4 { 256 } else { 160 }, "PLE row bytes");
+const _: () = assert!(IS_MUSE || PLE_HEAD == if IS_QWEN4 { 128 } else { 160 }, "PLE row values");
+const _: () = assert!(IS_MUSE || PLE_ROW_BYTES == if IS_QWEN4 { 256 } else { 160 }, "PLE row bytes");
 
 /// Where this model's test fixtures sit under a crate's `tests/data/`: "" for Qwen3.8 (its fixtures
-/// stay where they always were) and "qwen4/" for Qwen4. Tests build a fixture path as
+/// stay where they always were), "qwen4/" for Qwen4 and "muse/" for Muse Glimmer. Tests build a fixture path as
 /// `{manifest dir}/tests/data/{FIXTURE_SUBDIR}{name}` (crates/TEST-FIXTURES.md).
-pub const FIXTURE_SUBDIR: &str = if IS_QWEN4 { "qwen4/" } else { "" };
+pub const FIXTURE_SUBDIR: &str = match FAMILY {
+    Family::Qwen38 => "",
+    Family::Qwen4 => "qwen4/",
+    Family::Muse => "muse/",
+};
+
+/// Width of a logits row: `vocab_size` of the config, padding included.
+pub const PADDED_VOCAB: usize = match FAMILY {
+    Family::Qwen38 | Family::Qwen4 => 248_320,
+    Family::Muse => 202_048,
+};
 
 /// Whether `MODEL` is `name`. A const fn, because `==` on `&str` is not usable in a const.
 pub const fn model_is(name: &str) -> bool {
@@ -53,6 +63,27 @@ pub const fn model_is(name: &str) -> bool {
 /// This build serves Qwen4. Kernel-mirroring consts use it to pin each model's hand-derived value
 /// beside the formula that computes it (`const _: () = assert!(...)`).
 pub const IS_QWEN4: bool = model_is("qwen4");
+/// This build serves Muse Glimmer: `dgx-muse` is its engine, and `dgx-engine` is empty.
+pub const IS_MUSE: bool = model_is("muse");
+
+/// The models this source can be built for. A choice between models is a `match` on [`FAMILY`], not an `if IS_QWEN4`: a
+/// further model then fails to compile where it needs a value, and never takes another model's without anyone noticing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Qwen38,
+    Qwen4,
+    Muse,
+}
+
+/// The model this build serves.
+pub const FAMILY: Family = if IS_MUSE {
+    Family::Muse
+} else if IS_QWEN4 {
+    Family::Qwen4
+} else {
+    assert!(model_is("qwen38"), "a model without a Family");
+    Family::Qwen38
+};
 
 #[cfg(test)]
 mod tests {

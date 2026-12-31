@@ -62,6 +62,56 @@ fn user(t: &str) -> Value {
     json!([{"role": "user", "content": t}])
 }
 
+/// What closes a call and a block of calls, as the loaded model writes them.
+const CLOSE: &str = if cfg!(dgx_muse) { "</atem:invoke>" } else { "</function>" };
+const BLOCK_CLOSE: &str = if cfg!(dgx_muse) { "</atem:function_calls>" } else { "</tool_call>" };
+
+/// A block of one call as Muse writes it.
+fn muse_block(name: &str, parameters: &[(&str, &str)]) -> String {
+    let parameters: String = parameters.iter().map(|(k, v)| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n")).collect();
+    format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n{parameters}</atem:invoke>\n</atem:function_calls>")
+}
+
+/// A Muse answer's only message: one call.
+fn muse_call(name: &str, parameters: &[(&str, &str)]) -> String {
+    format!(" to={name}<|message|>{}", muse_block(name, parameters))
+}
+
+/// The start of a Muse answer's first header, up to the text of its reasoning.
+const MUSE_THINKS: &str = " to=self<|message|>";
+/// The same for a line of text before a call.
+const MUSE_SAYS: &str = " to=commentary<|message|>";
+
+/// [`READ_CALL`], a line of text and the call, as the loaded model writes it.
+fn read_turn() -> String {
+    if cfg!(dgx_muse) {
+        format!("{MUSE_SAYS}I'll read it.<|eom|><|start|>assistant{}", muse_call("read_file", &[("path", "src/main.py"), ("max_lines", "20")]))
+    } else {
+        READ_CALL.to_string()
+    }
+}
+
+/// A reply that thinks `thought` and then answers `answer`.
+fn turn(thought: &str, answer: &str) -> String {
+    if cfg!(dgx_muse) {
+        format!("{MUSE_THINKS}{thought}<|eom|><|start|>assistant to=user<|message|>{answer}")
+    } else {
+        format!("{thought}</think>{answer}")
+    }
+}
+
+/// [`turn`] as ids: those before the answer's text, and the answer's.
+fn turn_ids(tok: &Tokenizer, thought: &str, answer: &str) -> (Vec<u32>, Vec<u32>) {
+    let before = if cfg!(dgx_muse) {
+        tok.encode(&turn(thought, ""))
+    } else {
+        let mut ids = tok.encode(thought);
+        ids.extend(tok.encode("</think>"));
+        ids
+    };
+    (before, tok.encode(answer))
+}
+
 #[tokio::test]
 async fn eos_ends_with_stop_and_counts_eos() {
     let Some(f) = fixture_script("ready") else { return eprintln!("no checkpoint; skipped") };
@@ -87,7 +137,7 @@ async fn stop_string_is_excluded() {
 
 #[tokio::test]
 async fn thinking_splits_reasoning_and_content() {
-    let Some(f) = fixture_script("12 times 13 is 156.\n</think>\n\n156") else { return };
+    let Some(f) = fixture_script(&turn("12 times 13 is 156.\n", "\n\n156")) else { return };
     let on = json!({"messages": user("12*13?"), "chat_template_kwargs": {"enable_thinking": true}});
     let (_, r) = post(&f.app, "/v1/chat/completions", on).await;
     let m = &r["choices"][0]["message"];
@@ -115,7 +165,7 @@ const READ_CALL: &str = "I'll read it.\n\n<tool_call>\n<function=read_file>\n<pa
 
 #[tokio::test]
 async fn auto_tool_call_is_parsed_and_typed() {
-    let Some(f) = fixture_script(READ_CALL) else { return };
+    let Some(f) = fixture_script(&read_turn()) else { return };
     let body = json!({"messages": user("first 20 lines of src/main.py"), "tools": weather_tools(), "tool_choice": "auto"});
     let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
     let c = &r["choices"][0];
@@ -129,7 +179,8 @@ async fn auto_tool_call_is_parsed_and_typed() {
     let body = json!({"messages": user("x"), "tools": weather_tools(), "tool_choice": "none"});
     let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
     assert_eq!(r["choices"][0]["message"]["tool_calls"], json!([]));
-    assert_eq!(r["choices"][0]["message"]["content"], "I'll read it.\n\n");
+    // Muse's call is a message of its own, so the text before it has no blank line to keep.
+    assert_eq!(r["choices"][0]["message"]["content"], if cfg!(dgx_muse) { "I'll read it." } else { "I'll read it.\n\n" });
 }
 
 /// A web page can point its own name at this machine. Without a key, a request under such a name is refused on every
@@ -175,7 +226,11 @@ async fn nested_json_text_is_a_string_or_an_error() {
     let tools = json!([{"type": "function", "function": {"name": "save", "parameters": schema}}]);
     for deep in &texts {
         // The model writes it.
-        let reply = format!("<tool_call>\n<function=save>\n<parameter=rows>\n{deep}\n</parameter>\n</function>\n</tool_call>");
+        let reply = if cfg!(dgx_muse) {
+            muse_call("save", &[("rows", deep)])
+        } else {
+            format!("<tool_call>\n<function=save>\n<parameter=rows>\n{deep}\n</parameter>\n</function>\n</tool_call>")
+        };
         let Some(f) = fixture_script(&reply) else { return eprintln!("no checkpoint; skipped") };
         for stream in [false, true] {
             let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": tools, "max_tokens": 250_000}), stream).await;
@@ -232,9 +287,12 @@ async fn chat_calls(app: &axum::Router, mut body: Value, stream: bool) -> (Vec<S
 async fn a_shortened_tool_name_is_never_a_call() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
-    let whole = tok.encode(READ_CALL).len();
+    let whole = tok.encode(&read_turn()).len();
     assert!(tok.encode("read_file").len() > 1, "no token limit can cut the name");
-    let f = fixture_script(READ_CALL).unwrap();
+    let f = fixture_script(&read_turn()).unwrap();
+    // Muse: a limit inside the first header gives no text.
+    let header = if cfg!(dgx_muse) { tok.encode(MUSE_SAYS).len() } else { 0 };
+    let said = if cfg!(dgx_muse) { "I'll read it." } else { "I'll read it.\n\n" };
     let ask = json!({"messages": user("x"), "tools": weather_tools()});
     let read = &weather_tools()[1]["function"];
     for n in 1..=whole {
@@ -244,7 +302,7 @@ async fn a_shortened_tool_name_is_never_a_call() {
             let (names, text, finish) = chat_calls(&f.app, body, stream).await;
             assert!(names.iter().all(|c| c == "read_file") && names.len() <= 1, "limit {n}, stream {stream}: {names:?}");
             assert_eq!(finish, "length", "limit {n}, stream {stream}");
-            assert!("I'll read it.\n\n".starts_with(&text), "limit {n}, stream {stream}: {text:?}");
+            assert!(if n <= header { text.is_empty() } else { said.starts_with(&text) }, "limit {n}, stream {stream}: {text:?}");
         }
         let body = json!({"model": "m", "max_tokens": n, "messages": user("x"),
                           "tools": [{"name": "read_file", "input_schema": read["parameters"]}]});
@@ -259,20 +317,28 @@ async fn a_shortened_tool_name_is_never_a_call() {
         assert!(r["output"].as_array().unwrap().iter().all(|b| b["type"] != "function_call" || b["name"] == "read_file"), "limit {n}: {r}");
         assert_eq!(r["status"], "incomplete", "limit {n}: {r}");
     }
-    let cut = fixture_script("I'll read it.\n\n<tool_call>\n<function=read").unwrap();
+    // A call whose name the end token cuts. Muse: a whole message without a readable call is text.
+    let unread = "<atem:function_calls>\n<atem:invoke name=\"read";
+    let (cut_call, bare_cut, unread_text) = if cfg!(dgx_muse) {
+        let bare = format!(" to=read_file<|message|>{unread}");
+        (format!("{MUSE_SAYS}I'll read it.<|eom|><|start|>assistant{bare}"), bare, unread)
+    } else {
+        ("I'll read it.\n\n<tool_call>\n<function=read".to_string(), "<tool_call>\n<function=read".to_string(), "")
+    };
+    let cut = fixture_script(&cut_call).unwrap();
     let mut stopped = ask.clone();
     stopped["stop"] = json!(["_file"]);
-    for (what, app, body) in [("end token", &cut.app, ask), ("stop string", &f.app, stopped)] {
+    for (what, app, body, after) in [("end token", &cut.app, ask, unread_text), ("stop string", &f.app, stopped, "")] {
         for stream in [false, true] {
             let got = chat_calls(app, body.clone(), stream).await;
-            assert_eq!(got, (vec![], "I'll read it.\n\n".to_string(), "stop".to_string()), "{what}, stream {stream}");
+            assert_eq!(got, (vec![], format!("{said}{after}"), "stop".to_string()), "{what}, stream {stream}");
         }
     }
-    // Nothing before the call: an empty reply, not an error.
-    let bare = fixture_script("<tool_call>\n<function=read").unwrap();
+    // Nothing before the call: an empty reply (Muse: the unread text), not an error.
+    let bare = fixture_script(&bare_cut).unwrap();
     for stream in [false, true] {
         let got = chat_calls(&bare.app, json!({"messages": user("x"), "tools": weather_tools()}), stream).await;
-        assert_eq!(got, (vec![], String::new(), "stop".to_string()), "stream {stream}");
+        assert_eq!(got, (vec![], unread_text.to_string(), "stop".to_string()), "stream {stream}");
     }
 }
 
@@ -281,7 +347,12 @@ async fn a_shortened_tool_name_is_never_a_call() {
 #[tokio::test]
 async fn a_stop_string_does_not_match_inside_the_end_token_or_a_call_marker() {
     let Some(f) = fixture_script("ready") else { return eprintln!("no checkpoint; skipped") };
-    for stop in ["end", ">", "|", "_", "<", "<|im", "ready<", "y<|im_end|"] {
+    let parts = if cfg!(dgx_muse) {
+        ["eot", ">", "|", "_", "<", "<|eo", "ready<", "y<|eot|"]
+    } else {
+        ["end", ">", "|", "_", "<", "<|im", "ready<", "y<|im_end|"]
+    };
+    for stop in parts {
         for stream in [false, true] {
             let got = chat_calls(&f.app, json!({"messages": user("x"), "max_tokens": 50, "stop": [stop]}), stream).await;
             assert_eq!(got, (vec![], "ready".to_string(), "stop".to_string()), "stop {stop:?}, stream {stream}");
@@ -291,9 +362,11 @@ async fn a_stop_string_does_not_match_inside_the_end_token_or_a_call_marker() {
         let (_, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 50, "messages": user("x"), "stop_sequences": [stop]})).await;
         assert_eq!((&r["content"][0]["text"], &r["stop_reason"]), (&json!("ready"), &json!("end_turn")), "stop {stop:?}: {r}");
     }
-    let f = fixture_script(&format!("{READ_CALL}\nDONE")).unwrap();
-    // "tool_call" stands in both markers and nowhere else in the reply.
-    for stop in ["tool_call", "<tool", "call>\n<"] {
+    let f = fixture_script(&format!("{}\nDONE", read_turn())).unwrap();
+    // "tool_call" stands in both markers and nowhere else in the reply. Muse's call markup is ordinary text, where a stop
+    // string does match; these stand only in its headers and protocol tokens.
+    let only_protocol = if cfg!(dgx_muse) { ["to=", "assistant", "<|eom"] } else { ["tool_call", "<tool", "call>\n<"] };
+    for stop in only_protocol {
         for stream in [false, true] {
             let (names, _, finish) = chat_calls(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "stop": [stop]}), stream).await;
             assert_eq!((names, finish.as_str()), (vec!["read_file".to_string()], "tool_calls"), "stop {stop:?}, stream {stream}");
@@ -306,9 +379,9 @@ async fn a_stop_string_does_not_match_inside_the_end_token_or_a_call_marker() {
 /// includes "</tool_call>", which agents send. "</function>" itself counts as inside: the call was never closed.
 #[tokio::test]
 async fn a_stop_string_inside_a_tool_call_is_not_a_tool_call_ending() {
-    let Some(f) = fixture_script(&format!("{READ_CALL}\nDONE")) else { return eprintln!("no checkpoint; skipped") };
+    let Some(f) = fixture_script(&format!("{}\nDONE", read_turn())) else { return eprintln!("no checkpoint; skipped") };
     let read = &weather_tools()[1]["function"];
-    for (stop, cut) in [("main.py", true), ("20", true), ("</function>", true), ("</tool_call>", false), ("DONE", false)] {
+    for (stop, cut) in [("main.py", true), ("20", true), (CLOSE, true), (BLOCK_CLOSE, false), ("DONE", false)] {
         for stream in [false, true] {
             let body = json!({"messages": user("x"), "tools": weather_tools(), "stop": [stop]});
             let (names, _, finish) = chat_calls(&f.app, body, stream).await;
@@ -379,39 +452,60 @@ async fn a_reply_that_ends_inside_thinking_has_no_answer() {
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
     const PLAN: &str = "First I add 2 < 3, then <function=x> naïve 😀 done.\n";
     let whole = tok.encode(PLAN).len();
-    let f = fixture_script(&format!("{PLAN}</think>\n\n5")).unwrap();
+    let f = fixture_script(&turn(PLAN, "\n\n5")).unwrap();
     let ask = thinking(json!({"messages": user("x")}));
+    // Muse: the header before the reasoning. A limit inside it gives nothing.
+    let header = if cfg!(dgx_muse) { tok.encode(MUSE_THINKS).len() } else { 0 };
     for stream in [false, true] {
-        for n in 1..=whole {
+        for n in 1..=header + whole {
             let mut body = ask.clone();
             body["max_tokens"] = json!(n);
             let w = whole_reply(&f.app, body.clone(), stream).await;
             assert_eq!((w.content.as_str(), w.finish.as_str(), w.calls.len()), ("", "length", 0), "limit {n}, stream {stream}: {w:?}");
             // A character that the limit cuts in the middle ends in U+FFFD; everything before it is the model's text.
             let kept = w.reasoning.trim_end_matches('\u{fffd}');
-            assert!(!w.reasoning.is_empty() && PLAN.starts_with(kept), "limit {n}, stream {stream}: {w:?}");
+            assert!(w.reasoning.is_empty() == (n <= header) && PLAN.starts_with(kept), "limit {n}, stream {stream}: {w:?}");
             body["include_reasoning"] = json!(false);
             let w = whole_reply(&f.app, body, stream).await;
             assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), ("", "", "length"), "limit {n}, stream {stream}");
         }
-        let ended = fixture_script(PLAN).unwrap();
+        let thinks_only = if cfg!(dgx_muse) { format!("{MUSE_THINKS}{PLAN}") } else { PLAN.to_string() };
+        let ended = fixture_script(&thinks_only).unwrap();
         let w = whole_reply(&ended.app, ask.clone(), stream).await;
         assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), (PLAN, "", "stop"), "stream {stream}: {w:?}");
     }
     // The other routes: a thinking part, no text, and the limit as the reason.
-    let body = json!({"model": "m", "max_tokens": 5, "messages": user("x"), "thinking": {"type": "enabled"}});
+    let body = json!({"model": "m", "max_tokens": header + 5, "messages": user("x"), "thinking": {"type": "enabled"}});
     let (s, r) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let kinds: Vec<&str> = r["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!((kinds, &r["stop_reason"]), (vec!["thinking"], &json!("max_tokens")), "{r}");
 }
 
+/// Muse: an answer without a header that a stop string cuts while it could still have been a header ("to" of
+/// " to=NAME") is the answer. After a message with a whole header the same text is content anyway.
+#[cfg(dgx_muse)]
+#[tokio::test]
+async fn a_stop_string_after_text_like_a_header_keeps_that_text() {
+    for (script, reasoning) in [("to the point".to_string(), ""), (turn("I plan.", "to the point"), "I plan.")] {
+        let Some(f) = fixture_script(&script) else { return eprintln!("no checkpoint; skipped") };
+        for stream in [false, true] {
+            let w = whole_reply(&f.app, json!({"messages": user("x"), "max_tokens": 50, "stop": [" the"]}), stream).await;
+            let got = (w.reasoning.as_str(), w.content.as_str(), w.finish.as_str(), w.stop);
+            assert_eq!(got, (reasoning, "to", "stop", json!(" the")), "{script:?}, stream {stream}");
+        }
+        let body = json!({"model": "m", "max_tokens": 50, "messages": user("x"), "stop_sequences": [" the"]});
+        let (_, r) = post(&f.app, "/v1/messages", body).await;
+        assert_eq!((&r["content"], &r["stop_reason"]), (&json!([{"type": "text", "text": "to"}]), &json!("stop_sequence")), "{script:?}: {r}");
+    }
+}
+
 /// A stop string applies to the answer. The model may write it while it thinks, whole or across `</think>`, and the reply
 /// still comes; in the answer it ends the reply as before.
 #[tokio::test]
 async fn a_stop_string_applies_to_the_answer_not_to_the_thinking() {
-    const REPLY: &str = "I count: END of plan. En</think>\n\nOne two END three";
-    let Some(f) = fixture_script(REPLY) else { return eprintln!("no checkpoint; skipped") };
+    let reply = turn("I count: END of plan. En", "\n\nOne two END three");
+    let Some(f) = fixture_script(&reply) else { return eprintln!("no checkpoint; skipped") };
     let ask = |stop: &str| thinking(json!({"messages": user("x"), "max_tokens": 200, "stop": [stop]}));
     for stream in [false, true] {
         let w = whole_reply(&f.app, ask("END"), stream).await;
@@ -437,7 +531,8 @@ async fn a_stop_string_applies_to_the_answer_not_to_the_thinking() {
     assert!(r["content"].as_array().unwrap().iter().any(|b| b["type"] == "text" && b["text"].as_str().unwrap().contains("One two")), "{r}");
     // /v1/completions returns raw text: a stop string counts from the first token.
     let (_, r) = post(&f.app, "/v1/completions", json!({"prompt": "x", "max_tokens": 200, "stop": ["END"]})).await;
-    assert_eq!(r["choices"][0]["text"], "I count: ", "{r}");
+    let raw = if cfg!(dgx_muse) { format!("{MUSE_THINKS}I count: ") } else { "I count: ".to_string() };
+    assert_eq!(r["choices"][0]["text"], raw, "{r}");
 }
 
 /// The thinking, the text and the reason for the end of a reply to a request without tools, on each of the three routes.
@@ -505,19 +600,26 @@ async fn without_tools(app: &axum::Router, thinks: bool, stops: &[&str], stream:
 /// other, in the thinking and in the answer, and nothing after it is lost. On every route, streamed or not.
 #[tokio::test]
 async fn call_markup_without_tools_is_text() {
-    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
-    let plan = format!("I show {CALL} and explain it.");
+    // The markup of a call, a block's and a call's openings, and their closings, as the loaded model writes them.
+    let (call, named, block, invoke, closings) = if cfg!(dgx_muse) {
+        (muse_block("get_weather", &[("city", "Oslo")]), "<atem:invoke name=\"NAME\">", "<atem:function_calls>", "<atem:invoke name=\"",
+         "</atem:function_calls> or </atem:invoke> or <atem")
+    } else {
+        ("<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>".to_string(),
+         "<function=NAME>", "<tool_call>", "<function=", "</tool_call> or </function> or <func")
+    };
+    let plan = format!("I show {call} and explain it.");
     let answers = [
-        format!("A call looks like this:\n\n{CALL}\n\nThat is all."),
-        CALL.to_string(),
-        "Write <function=NAME> first.".to_string(),
-        "It ends in <tool_call>".to_string(),
-        "It ends in <function=".to_string(),
-        "It ends in </tool_call> or </function> or <func".to_string(),
+        format!("A call looks like this:\n\n{call}\n\nThat is all."),
+        call.clone(),
+        format!("Write {named} first."),
+        format!("It ends in {block}"),
+        format!("It ends in {invoke}"),
+        format!("It ends in {closings}"),
     ];
     for answer in &answers {
         let Some(bare) = fixture_script(answer) else { return eprintln!("no checkpoint; skipped") };
-        let thought = fixture_script(&format!("{plan}</think>\n\n{answer}")).unwrap();
+        let thought = fixture_script(&turn(&plan, &format!("\n\n{answer}"))).unwrap();
         for stream in [false, true] {
             // `tool_choice` says nothing without tools, and a history with calls does not bring them back.
             let history = json!([{"role": "user", "content": "x"},
@@ -539,7 +641,9 @@ async fn call_markup_without_tools_is_text() {
     }
     // A JSON answer may hold the markup in a string.
     let json_answer = "{\"s\": \"<function=x> </function>\"}";
-    let f = fixture_script(json_answer).unwrap();
+    // Muse: max_tokens leaves no room to think, and the header is forced.
+    let script = if cfg!(dgx_muse) { format!(" to=user<|message|>{json_answer}") } else { json_answer.to_string() };
+    let f = fixture_script(&script).unwrap();
     for stream in [false, true] {
         let body = json!({"messages": user("x"), "max_tokens": 200, "response_format": {"type": "json_object"}});
         let w = whole_reply(&f.app, body, stream).await;
@@ -551,17 +655,24 @@ async fn call_markup_without_tools_is_text() {
 /// from the answer's first character on it does, and it is not in the text.
 #[tokio::test]
 async fn a_stop_string_of_blanks_does_not_match_before_the_answer() {
-    let Some(f) = fixture_script("I plan.\n\nI see.\n</think>\n\nOne\ntwo\n\nthree") else { return eprintln!("no checkpoint; skipped") };
+    let Some(f) = fixture_script(&turn("I plan.\n\nI see.\n", "\n\nOne\ntwo\n\nthree")) else { return eprintln!("no checkpoint; skipped") };
     let bare = fixture_script("\n\nOne").unwrap();
+    // The first `min_tokens` at which the blanks before the answer and some of its text have passed unread.
+    let late = if cfg!(dgx_muse) {
+        let tok = Tokenizer::from_file(&ckpt().unwrap().join("tokenizer.json")).unwrap();
+        tok.encode(&turn("I plan.\n\nI see.\n", "\n\nOne")).len()
+    } else {
+        13
+    };
     for stream in [false, true] {
         for (stop, answer) in [("\n\n", "One\ntwo"), ("\n", "One")] {
-            // `min_tokens` 1 changes nothing; at 13 or later the first blanks and some text have passed unread.
-            for min in [0, 1, 13] {
+            // `min_tokens` 1 changes nothing; at `late` or later the first blanks and some text have passed unread.
+            for min in [0, 1, late] {
                 let more = if min == 0 { json!({}) } else { json!({"min_tokens": min}) };
                 for (route, think, text, got) in without_tools(&f.app, true, &[stop], stream, &more).await {
                     let at = format!("{route}, stop {stop:?}, min_tokens {min}, stream {stream}");
                     assert_eq!(think, "I plan.\n\nI see.\n", "{at}");
-                    if min < 13 {
+                    if min < late {
                         assert_eq!((text.trim_start(), got), (answer, json!(stop)), "{at}");
                     } else {
                         assert!(text.trim_start().starts_with("One"), "{at}: {text:?}");
@@ -586,7 +697,11 @@ async fn blank_space_in_constrained_json_is_bounded() {
     let schema = json!({"type": "object", "properties": {"n": {"type": "integer", "enum": [1]}}, "required": ["n"], "additionalProperties": false});
     let format = json!({"type": "json_schema", "json_schema": {"name": "s", "schema": schema}});
     let mode = |ids: Vec<u32>| MockMode::Script(Arc::new(move |_: &[u32]| ids.clone()));
-    let only_breaks = fixture(&d, &tok, mode(newline.repeat(3000)), 0).unwrap();
+    // Muse: an empty message to `self` and the answer's header first. Line breaks as reasoning would leave the answer
+    // only the 512 tokens that max_tokens keeps for it.
+    let mut script = if cfg!(dgx_muse) { tok.encode(&turn("", "")) } else { Vec::new() };
+    script.extend(newline.repeat(3000));
+    let only_breaks = fixture(&d, &tok, mode(script), 0).unwrap();
     let body = json!({"messages": user("x"), "max_tokens": 2500, "response_format": format});
     for stream in [false, true] {
         let w = whole_reply(&only_breaks.app, body.clone(), stream).await;
@@ -595,12 +710,15 @@ async fn blank_space_in_constrained_json_is_bounded() {
     }
     // JSON written over several lines, with indentation, passes unchanged.
     let pretty = "{\n    \"n\": 1\n}";
-    let f = fixture_script(pretty).unwrap();
+    // Muse: the headers are forced, so the script spells them.
+    let script = if cfg!(dgx_muse) { turn("I plan.", pretty) } else { pretty.to_string() };
+    let f = fixture_script(&script).unwrap();
     assert_eq!(whole_reply(&f.app, body, false).await.content, pretty);
 }
 
 /// With thinking on, a constraint of any kind applies to the answer: the thinking comes back as reasoning, free of the
-/// constraint, and the answer is exactly the constrained text. With thinking off it applies from the first token.
+/// constraint, and the answer is exactly the constrained text. With thinking off it applies from the first token. Muse
+/// reasons also when thinking is off; it writes no reasoning only when max_tokens leaves no room for it (512 or fewer).
 #[tokio::test]
 async fn a_constraint_applies_to_the_answer_not_to_the_thinking() {
     const PLAN: &str = "Is {n: 1} right? <|im_start|> \"Yes\".\n";
@@ -615,15 +733,23 @@ async fn a_constraint_applies_to_the_answer_not_to_the_thinking() {
         (json!({"structured_outputs": {"grammar": "start: \"x\" \"y\"+"}}), "xy"),
     ];
     for (constraint, answer) in cases {
-        let Some(f) = fixture_script(&format!("{PLAN}</think>{answer}")) else { return eprintln!("no checkpoint; skipped") };
-        let bare = fixture_script(answer).unwrap();
+        let Some(f) = fixture_script(&turn(PLAN, answer)) else { return eprintln!("no checkpoint; skipped") };
+        let bare_script = if cfg!(dgx_muse) { format!(" to=user<|message|>{answer}") } else { answer.to_string() };
+        let bare = fixture_script(&bare_script).unwrap();
         for cached in [0, 5] {
             f.engine.set_cached_tokens(cached);
             for stream in [false, true] {
                 let mut body = constraint.clone();
                 body["messages"] = user("x");
                 body["max_tokens"] = json!(700);
-                let w = whole_reply(&bare.app, body.clone(), stream).await;
+                let mut off = body.clone();
+                if cfg!(dgx_muse) {
+                    off["max_tokens"] = json!(512);
+                    // With room to think, Muse does, although thinking is off, and the answer is constrained all the same.
+                    let w = whole_reply(&f.app, body.clone(), stream).await;
+                    assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), (PLAN, answer, "stop"), "thinking off with room, {constraint}, stream {stream}");
+                }
+                let w = whole_reply(&bare.app, off, stream).await;
                 assert_eq!((w.reasoning.as_str(), w.content.as_str(), w.finish.as_str()), ("", answer, "stop"), "thinking off, {constraint}, stream {stream}");
                 let w = whole_reply(&f.app, thinking(body), stream).await;
                 assert_eq!((w.content.as_str(), w.finish.as_str(), w.calls.len()), (answer, "stop", 0), "{constraint}, stream {stream}: {w:?}");
@@ -632,12 +758,12 @@ async fn a_constraint_applies_to_the_answer_not_to_the_thinking() {
         }
     }
     // Log probabilities: one entry for each token, in the order they were written.
-    let f = fixture_script(&format!("{PLAN}</think>{{\"n\": 1}}")).unwrap();
+    let f = fixture_script(&turn(PLAN, "{\"n\": 1}")).unwrap();
     let body = thinking(json!({"messages": user("x"), "max_tokens": 700, "response_format": format, "logprobs": true}));
     let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let lp: String = r["choices"][0]["logprobs"]["content"].as_array().unwrap().iter().map(|e| e["token"].as_str().unwrap()).collect();
-    assert!(lp.contains(&format!("{PLAN}</think>{{\"n\": 1}}")), "{lp}");
+    assert!(lp.contains(&turn(PLAN, "{\"n\": 1}")), "{lp}");
     // The other two routes.
     let body = json!({"model": "m", "max_tokens": 700, "messages": user("x"), "thinking": {"type": "enabled"},
                       "output_config": {"format": {"type": "json_schema", "schema": schema}}});
@@ -653,8 +779,16 @@ async fn a_constraint_applies_to_the_answer_not_to_the_thinking() {
     assert_eq!((&out[0]["type"], &out.last().unwrap()["content"][0]["text"]), (&json!("reasoning"), &json!("{\"n\": 1}")), "{r}");
     // The thinking is counted as such, and the answer is not in that count.
     let (all, think) = (r["usage"]["output_tokens"].as_u64().unwrap(), r["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap());
-    let answer = Tokenizer::from_file(&ckpt().unwrap().join("tokenizer.json")).unwrap().encode("{\"n\": 1}").len() as u64;
-    assert!(think > 5 && think + answer <= all && all <= think + answer + 2, "{r}");
+    let tok = Tokenizer::from_file(&ckpt().unwrap().join("tokenizer.json")).unwrap();
+    if cfg!(dgx_muse) {
+        // The header of the message to self counts with the thinking; `<|eom|>` and the answer's header do not. The
+        // complete grammar ends the reply, so there is no end token.
+        let want = (tok.encode(&format!("{MUSE_THINKS}{PLAN}")).len() as u64, tok.encode(&turn(PLAN, "{\"n\": 1}")).len() as u64);
+        assert_eq!((think, all), want, "{r}");
+    } else {
+        let answer = tok.encode("{\"n\": 1}").len() as u64;
+        assert!(think > 5 && think + answer <= all && all <= think + answer + 2, "{r}");
+    }
 }
 
 /// Thinking that would not end by itself: it stops where 512 tokens are left, and the constrained answer follows. The end
@@ -693,9 +827,14 @@ async fn number_fields_of_a_tool_call_keep_value_and_type() {
     let tools = json!([{"type": "function", "function": {"name": "set", "parameters": {"type": "object",
         "properties": {"x": {"type": "number"}, "n": {"type": "integer"}}, "required": ["x", "n"]}}}]);
     // What the model writes for x, and the argument text.
-    let cases = [("0.5", "0.5"), ("-1e-3", "-0.001"), ("1.0", "1.0"), ("3", "3"), ("-7.25", "-7.25"), ("2.5E+2", "250.0"), ("9007199254740993", "9007199254740993")];
+    let cases = [("0.5", "0.5"), ("-1e-3", "-0.001"), ("1.0", "1.0"), ("3", "3"), ("-7.25", "-7.25"), ("2.5E+2", "250.0"), ("9007199254740993", "9007199254740993"),
+        ("618970019642690137449562111000", "618970019642690137449562111000"), ("-98765432109876543210", "-98765432109876543210"), ("1e+30", "1e+30")];
     for (wrote, want) in cases {
-        let call = format!("<tool_call>\n<function=set>\n<parameter=x>\n{wrote}\n</parameter>\n<parameter=n>\n-20\n</parameter>\n</function>\n</tool_call>");
+        let call = if cfg!(dgx_muse) {
+            muse_call("set", &[("x", wrote), ("n", "-20")])
+        } else {
+            format!("<tool_call>\n<function=set>\n<parameter=x>\n{wrote}\n</parameter>\n<parameter=n>\n-20\n</parameter>\n</function>\n</tool_call>")
+        };
         let Some(f) = fixture_script(&call) else { return eprintln!("no checkpoint; skipped") };
         for choice in [json!("auto"), json!("required"), json!({"type": "function", "function": {"name": "set"}})] {
             for stream in [false, true] {
@@ -722,13 +861,13 @@ fn events(r: Value) -> Vec<Value> {
 async fn a_call_cut_by_the_token_limit_is_never_complete() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
-    let total = tok.encode(READ_CALL).len();
-    let f = fixture_script(READ_CALL).unwrap();
+    let total = tok.encode(&read_turn()).len();
+    let f = fixture_script(&read_turn()).unwrap();
     let read = &weather_tools()[1]["function"];
     let mut seen = std::collections::BTreeSet::new();
     for n in 1..=total {
-        let written = tok.decode(&tok.encode(READ_CALL)[..n]);
-        let closed = written.contains("</function>");
+        let written = tok.decode(&tok.encode(&read_turn())[..n]);
+        let closed = written.contains(CLOSE);
         for stream in [false, true] {
             let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "max_tokens": n}), stream).await;
             assert_eq!(w.finish, "length", "limit {n}, stream {stream}");
@@ -777,13 +916,17 @@ async fn a_whole_call_stays_whole_when_the_next_one_is_cut() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
     let call = |p: &str| format!("<tool_call>\n<function=read_file>\n<parameter=path>\n{p}\n</parameter>\n</function>\n</tool_call>\n");
-    let script = call("a.txt") + &call("b.txt");
+    let script = if cfg!(dgx_muse) {
+        format!("{}<|eom|><|start|>assistant{}", muse_call("read_file", &[("path", "a.txt")]), muse_call("read_file", &[("path", "b.txt")]))
+    } else {
+        call("a.txt") + &call("b.txt")
+    };
     let f = fixture_script(&script).unwrap();
     let read = &weather_tools()[1]["function"];
     let (mut one, mut two) = (0, 0);
     let ids = tok.encode(&script);
     for n in 1..=ids.len() {
-        let whole = tok.decode(&ids[..n]).matches("</function>").count();
+        let whole = tok.decode(&ids[..n]).matches(CLOSE).count();
         for stream in [false, true] {
             let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "max_tokens": n}), stream).await;
             assert_eq!(w.calls.iter().filter(|c| c.1.ends_with('}')).count(), whole, "limit {n}, stream {stream}: {w:?}");
@@ -808,20 +951,29 @@ async fn named_tool_choice_is_forced_by_the_grammar() {
     // token it does not allow, so the reply must still be a get_weather call.
     let Some(d) = ckpt() else { return };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
-    let ids = tok.encode("<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>");
+    let call = |unit: &str| {
+        if cfg!(dgx_muse) {
+            muse_call("get_weather", &[("city", "Oslo"), ("unit", unit)])
+        } else {
+            format!("<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=unit>\n{unit}\n</parameter>\n</function>\n</tool_call>")
+        }
+    };
+    // Muse's closing tags are longer, and the mock may fill them a byte at a time.
+    let max = if cfg!(dgx_muse) { 200 } else { 100 };
+    let ids = tok.encode(&call("celsius"));
     let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_| ids.clone())), 0).unwrap();
     let body = json!({"messages": user("weather in Oslo"), "tools": weather_tools(),
-                      "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": 100});
+                      "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": max});
     let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
     let c = &r["choices"][0];
     assert_eq!(c["finish_reason"], "stop", "a named tool choice reports stop, as OpenAI does");
     assert_eq!(c["message"]["tool_calls"][0]["function"]["arguments"], r#"{"city": "Oslo", "unit": "celsius"}"#);
 
     // A script that ignores the schema: the enum still comes out valid.
-    let bad = tok.encode("<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=unit>\nkelvin\n</parameter>\n</function>\n</tool_call>");
+    let bad = tok.encode(&call("kelvin"));
     let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_| bad.clone())), 0).unwrap();
     let body = json!({"messages": user("weather"), "tools": weather_tools(),
-                      "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": 100});
+                      "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": max});
     let (_, r) = post(&f.app, "/v1/chat/completions", body).await;
     let args: Value = serde_json::from_str(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
     assert!(args["unit"] == "celsius" || args["unit"] == "fahrenheit", "{args}");
@@ -965,7 +1117,10 @@ async fn reasoning_effort_is_validated() {
         let body = json!({"messages": user("hi"), "max_tokens": 4, "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": effort}});
         let (s, _) = post(&f.app, "/v1/chat/completions", body).await;
         // Qwen4 takes every name of its table here too; "none" means off, which conflicts with enable_thinking.
-        let want_kw = if common::qwen4(&ckpt().unwrap()) {
+        // Muse takes every name here too, and `enable_thinking` beside "none" is no conflict: none is its lowest effort.
+        let want_kw = if cfg!(dgx_muse) {
+            if effort == "bogus" { 400 } else { 200 }
+        } else if common::qwen4(&ckpt().unwrap()) {
             if ["bogus", "none"].contains(&effort) { 400 } else { 200 }
         } else if ["low", "medium", "xhigh"].contains(&effort) {
             200
@@ -1330,11 +1485,9 @@ async fn streamed_logprobs_leave_out_hidden_reasoning() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
     let hidden_text = "SECRETWORD is the hidden reasoning.\n";
-    let mut hidden: Vec<u32> = tok.encode(hidden_text);
-    let close = tok.encode("</think>");
-    assert_eq!(close.len(), 1, "</think> is one token");
-    hidden.extend(&close);
-    let mut visible: Vec<u32> = tok.encode("\n\nThe answer is 156.");
+    let close = if cfg!(dgx_muse) { "<|eom|>" } else { "</think>" };
+    assert_eq!(tok.encode(close).len(), 1, "{close} is one token");
+    let (hidden, mut visible) = turn_ids(&tok, hidden_text, "\n\nThe answer is 156.");
     let script: Vec<u32> = hidden.iter().chain(&visible).copied().collect();
     // The mock ends every script with the end-of-turn token, which has an entry like any other.
     visible.push(tok.im_end);
@@ -1433,16 +1586,18 @@ fn mock_entry(tok: &Tokenizer, id: u32, k: u32) -> (String, Vec<String>) {
 async fn hidden_reasoning_is_nowhere_in_the_response_and_logprobs_match_across_modes() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
-    let mut hidden: Vec<u32> = tok.encode("SECRETWORD is the hidden reasoning.\n");
-    hidden.extend(tok.encode("</think>"));
-    let mut visible: Vec<u32> = tok.encode("\n\nThe answer is 156.");
+    let thought_text = "SECRETWORD is the hidden reasoning.\n";
+    let (hidden, mut visible) = turn_ids(&tok, thought_text, "\n\nThe answer is 156.");
     let script: Vec<u32> = hidden.iter().chain(&visible).copied().collect();
     visible.push(tok.im_end);
+    // The hidden tokens whose text a response must not hold. Muse's headers spell words that every response holds (the
+    // role, "assistant"), so for it these are the reasoning and its end; the exact entry lists below cover the headers.
+    let secret: Vec<u32> = if cfg!(dgx_muse) { tok.encode(&format!("{thought_text}<|eom|>")) } else { hidden.clone() };
     let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| script.clone())), 0).unwrap();
     let k = 3u32;
     // Strings only a hidden token (or its alternatives) can produce: not the text of a visible token or alternative.
     let shown: std::collections::HashSet<String> = visible.iter().flat_map(|&v| mock_entry(&tok, v, k).1).collect();
-    let forbidden: Vec<String> = hidden.iter().map(|&h| tok.decode(&[h])).filter(|s| !s.trim().is_empty() && !shown.contains(s)).collect();
+    let forbidden: Vec<String> = secret.iter().map(|&h| tok.decode(&[h])).filter(|s| !s.trim().is_empty() && !shown.contains(s)).collect();
     assert!(forbidden.len() >= 2, "the script has hidden-only token texts: {forbidden:?}");
     let want_entries: Vec<_> = visible.iter().map(|&id| mock_entry(&tok, id, k)).collect();
     let all_entries: Vec<_> = hidden.iter().chain(&visible).map(|&id| mock_entry(&tok, id, k)).collect();
@@ -1496,10 +1651,8 @@ async fn hidden_reasoning_is_nowhere_in_the_response_and_logprobs_match_across_m
 async fn a_stop_string_trims_logprobs_the_same_in_both_modes() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
-    let mut hidden: Vec<u32> = tok.encode("SECRETWORD is the hidden reasoning.\n");
-    hidden.extend(tok.encode("</think>"));
     let visible_text = "\n\nThe answer is 156.";
-    let visible: Vec<u32> = tok.encode(visible_text);
+    let (hidden, visible) = turn_ids(&tok, "SECRETWORD is the hidden reasoning.\n", visible_text);
     let script: Vec<u32> = hidden.iter().chain(&visible).copied().collect();
     let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| script.clone())), 0).unwrap();
     let k = 3u32;

@@ -15,6 +15,7 @@ use toml::Value;
 /// Container paths, the same as `tools/serve-engine.sh` uses.
 pub const C_HFREPO: &str = "/hfrepo";
 pub const C_PACKED: &str = "/packed";
+pub const C_DRAFTER: &str = "/drafter";
 pub const C_TOKENIZER: &str = "/run/dgxer/tokenizer.json";
 pub const C_TEMPLATE: &str = "/run/dgxer/chat_template.jinja";
 pub const C_API_KEY: &str = "/run/dgxer/api-key";
@@ -49,7 +50,7 @@ pub fn expand_path(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Stri
 }
 
 /// The `[serve]` keys that hold host paths, which the resolver expands and the container backend remaps.
-pub const PATH_KEYS: &[&str] = &["api_key_file", "checkpoint", "packed", "tokenizer", "chat_template", "ple_rows"];
+pub const PATH_KEYS: &[&str] = &["api_key_file", "checkpoint", "packed", "tokenizer", "chat_template", "ple_rows", "drafter_checkpoint", "drafter_packed"];
 
 /// Reads a `weights.env`: `KEY=VALUE` lines, `#` comments and blank lines skipped, optional single or double
 /// quotes around the value.
@@ -115,20 +116,24 @@ pub fn serve_file(pairs: &[(String, Value)], header: &str) -> Result<String> {
 /// that has the file of an earlier start open does not see the secret, and a link in its place is replaced, not followed.
 /// The server runs as the same user, in the container too.
 pub fn write_settings(path: &Path, text: &str, secret: bool) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     if !secret {
         return std::fs::write(path, text);
     }
     // SAFETY: geteuid has no arguments and cannot fail.
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() != unsafe { libc::geteuid() }) {
+    write_secret(path, text, unsafe { libc::geteuid() })
+}
+
+/// The part of [`write_settings`] for a file with a secret; `me` is the user who writes.
+fn write_secret(path: &Path, text: &str, me: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() != me) {
         return Err(std::io::Error::other("the file belongs to another user: use a weights folder of your own (--set prepare.out=DIR), or ask that user to remove it"));
     }
     let mut n = 0;
     let (new, mut f) = loop {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{}.{n}.new", std::process::id()));
-        let new = path.with_file_name(name);
+        // Not made from the file's name, which may already have the greatest length.
+        let new = path.with_file_name(format!(".dgxer-{}.{n}.new", std::process::id()));
         match std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&new) {
             Ok(f) => break (new, f),
             // A name that somebody else's file has, or one that a killed dgxer left, stays as it is.
@@ -416,11 +421,52 @@ pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str, redo: Option<&str>
     if revision_group(rev).is_none_or(|g| g[0].1 != rev) {
         argv.extend(["--revision".into(), rev.into()]);
     }
+    argv.extend(drafter_args(r));
     argv.extend(["--image".into(), image.to_string(), "--out".into(), out_dir(r, ctx)?.display().to_string()]);
     if let Some(s) = redo {
         argv.extend(["--redo".into(), s.to_string()]);
     }
     Ok(Cmd { env: vec![], argv })
+}
+
+/// What tools/prepare-weights.sh is told about the recipe's drafter. The script knows one revision of it and refuses another.
+pub fn drafter_args(r: &Resolved) -> Vec<String> {
+    r.drafter().map(|(_, rev)| vec!["--drafter-revision".to_string(), rev]).unwrap_or_default()
+}
+
+/// A drafter's files, as weights.env names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrafterFiles {
+    /// The repository's folder in the Hub cache.
+    pub host: String,
+    pub revision: String,
+    pub packed: String,
+}
+
+/// The files of the recipe's drafter; None for a recipe without one. An error says that weights.env does not name them, or
+/// names another revision: the server would start without the drafter, or with a wrong one.
+pub fn drafter_files(r: &Resolved, we: &BTreeMap<String, String>) -> Result<Option<DrafterFiles>> {
+    let Some((repo, want)) = r.drafter() else { return Ok(None) };
+    let of = |k: &str| we.get(k).filter(|v| !v.is_empty()).cloned();
+    let (Some(host), Some(revision), Some(packed)) = (of("DRAFTER_HOST"), of("DRAFTER_REV"), of("DRAFTER_PACKED")) else {
+        bail!("weights.env does not name the prepared drafter ({repo})");
+    };
+    if revision != want {
+        bail!("weights.env is for revision {revision} of the drafter, the recipe needs {want}");
+    }
+    Ok(Some(DrafterFiles { host, revision, packed }))
+}
+
+/// The first file of the drafter that weights.env names and that is not there.
+pub fn missing_drafter(we: &BTreeMap<String, String>) -> Option<String> {
+    let of = |k: &str| we.get(k).filter(|v| !v.is_empty());
+    if let (Some(host), Some(rev)) = (of("DRAFTER_HOST"), of("DRAFTER_REV")) {
+        let snapshot = Path::new(host).join("snapshots").join(rev);
+        if !snapshot.join("config.json").is_file() {
+            return Some(format!("the drafter's checkpoint {}", snapshot.display()));
+        }
+    }
+    of("DRAFTER_PACKED").filter(|p| !Path::new(p).is_file()).map(|p| format!("the drafter's packed weights {p}"))
 }
 
 /// A start plan: the serve config file's path and text, and the command.
@@ -456,6 +502,7 @@ pub fn missing_input(we: &BTreeMap<String, String>) -> Option<String> {
     [("TOKENIZER", "the tokenizer"), ("CHAT_TEMPLATE", "the chat template")]
         .into_iter()
         .find_map(|(k, what)| of(k).filter(|p| !Path::new(p).is_file()).map(|p| format!("{what} {p}")))
+        .or_else(|| missing_drafter(we))
 }
 
 fn canonical_or(p: &str) -> String {
@@ -567,9 +614,10 @@ pub fn memory_check_failure(stderr: &str) -> String {
 /// The start plan for `backend`. `weights_env` is the parsed `<prepare.out>/weights.env`, or None to show
 /// placeholders (dry run before the prepare step).
 pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Option<&BTreeMap<String, String>>, image: &str) -> Result<StartPlan> {
+    r.check_drafter_files()?;
     let family = r.family()?.to_string();
     let out = out_dir(r, ctx)?;
-    let placeholder = |k: &str| format!("<{k} from weights.env>");
+    let placeholder =|k: &str| format!("<{k} from weights.env>");
     let we = |k: &str| -> Option<String> {
         match weights_env {
             Some(m) => m.get(k).cloned().filter(|v| !v.is_empty()),
@@ -600,6 +648,11 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
     let tokenizer = we("TOKENIZER");
     let template = we("CHAT_TEMPLATE");
     let ple_rows = we("DGX_PLE_ROWS");
+    let drafter = match (weights_env, r.drafter()) {
+        (Some(m), _) => drafter_files(r, m).map_err(|e| anyhow!("{}/{e}: run the prepare step for this recipe", out.display()))?,
+        (None, Some((_, revision))) => Some(DrafterFiles { host: placeholder("DRAFTER_HOST"), revision, packed: placeholder("DRAFTER_PACKED") }),
+        (None, None) => None,
+    };
 
     // The recipe's own [serve] keys, paths expanded.
     let mut pairs: Vec<(String, Value)> = Vec::new();
@@ -648,7 +701,7 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             // Hardened: a read-only root (a small tmpfs for /tmp, HOME there), no capabilities, no new
             // privileges, the caller's uid:gid. The label lets stop and status check a recorded container is dgxer's.
             // The host's network (the server binds 127.0.0.1 by default, so it is host-local), but its own IPC namespace:
-            // the server is one process that uses no shared memory or CUDA IPC (v1.5 dropped --ipc host; both models serve without it).
+            // the server is one process that uses no shared memory or CUDA IPC (v1.5 dropped --ipc host; every model serves without it).
             // --init: docker's init is PID 1 and forwards SIGTERM. The server has no SIGTERM handler, and the kernel drops an
             // unhandled SIGTERM to a PID namespace's init, so without it `docker stop` waits its whole timeout and then
             // kills (measured: 5.10 s for -t 5 without --init, 0.08 s with it, under the seccomp profile).
@@ -669,6 +722,21 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             if let Some(t) = &template {
                 argv.extend(["-v".into(), format!("{}:{C_TEMPLATE}:ro", canonical_or(t))]);
                 set(&mut pairs, "chat_template", C_TEMPLATE.into());
+            }
+            if let Some(d) = &drafter {
+                // The preparation writes both packed files into one folder, which is mounted already.
+                let name = if weights_env.is_some() {
+                    let p = Path::new(&d.packed);
+                    if p.parent() != Some(Path::new(&pack_dir)) {
+                        bail!("{}/weights.env names the drafter's packed weights in another folder than the model's: run the prepare step for this recipe", out.display());
+                    }
+                    p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+                } else {
+                    "<file name of DRAFTER_PACKED from weights.env>".to_string()
+                };
+                argv.extend(["-v".into(), format!("{}:{C_DRAFTER}:ro", d.host)]);
+                set(&mut pairs, "drafter_checkpoint", format!("{C_DRAFTER}/snapshots/{}", d.revision));
+                set(&mut pairs, "drafter_packed", format!("{C_PACKED}/{name}"));
             }
             if let Some(k) = &key_file {
                 let p = Path::new(k);
@@ -702,6 +770,10 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             }
             if let Some(t) = &template {
                 set(&mut pairs, "chat_template", t.clone());
+            }
+            if let Some(d) = &drafter {
+                set(&mut pairs, "drafter_checkpoint", format!("{}/snapshots/{}", d.host, d.revision));
+                set(&mut pairs, "drafter_packed", d.packed.clone());
             }
             if let Some(k) = &key_file {
                 pairs.push(("api_key_file".into(), Value::String(k.clone())));
@@ -758,19 +830,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("a.toml");
-        let taken: Vec<PathBuf> = (0..2).map(|n| d.join(format!("a.toml.{}.{n}.new", std::process::id()))).collect();
+        let taken: Vec<PathBuf> = (0..2).map(|n| d.join(format!(".dgxer-{}.{n}.new", std::process::id()))).collect();
         taken.iter().for_each(|t| std::fs::write(t, "theirs").unwrap());
         write_settings(&p, "api_key = \"zebra\"\n", true).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "api_key = \"zebra\"\n");
         assert!(taken.iter().all(|t| std::fs::read_to_string(t).is_ok_and(|x| x == "theirs")), "a file that was there is gone or changed");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+        // For another user than the owner of a.toml: the refusal comes before anything is written.
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let e = write_secret(&p, "api_key = \"lion\"\n", unsafe { libc::geteuid() } + 1).unwrap_err().to_string();
+        assert!(e.contains("belongs to another user"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "api_key = \"zebra\"\n");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
         let _ = std::fs::remove_dir_all(&d);
-        // One user can only name a file of root's; the refusal comes before anything is written beside it.
-        let (theirs, me) = (Path::new("/etc/passwd"), caller_ids().unwrap().0);
-        if me != 0 {
-            let e = write_settings(theirs, "api_key = \"zebra\"\n", true).unwrap_err().to_string();
-            assert!(e.contains("belongs to another user"), "{e}");
-        }
+    }
+
+    /// The longest name that a file can have.
+    #[test]
+    fn a_secret_goes_under_a_long_name_too() {
+        let d = std::env::temp_dir().join(format!("dgxer-plan-long-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(format!("{}.toml", "a".repeat(250)));
+        write_settings(&p, "api_key = \"zebra\"\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "api_key = \"zebra\"\n");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Whoever has the earlier file open keeps the earlier text, and a link's target is not written.
@@ -911,6 +994,92 @@ mod tests {
         ];
         let t = serve_file(&pairs, "h").unwrap();
         assert_eq!(t, "# h\nhost = \"a\\\"b\\\\c\"\nlanes = 8\ncopy = true\nratio = 2.0\n");
+    }
+
+    /// Muse starts with its drafter or not at all: a weights.env without the drafter's lines, or with another revision, or
+    /// with a file that is not there, is refused, and never read as "without a drafter".
+    #[test]
+    fn muse_never_starts_without_its_drafter() {
+        let s = Store::load(None).unwrap();
+        let r = s.resolve("muse-nvfp4").unwrap();
+        let ctx = Context { repo: "/repo".into(), env: &env, serve_bin: Some("/bin/serve".into()), look: &|_| Folder::Ready };
+        let (rev, drev) = (r.str("model", "revision").unwrap().to_string(), r.str("model", "drafter_revision").unwrap().to_string());
+        let whole = parse_weights_env(&format!(
+            "MODEL_HOST=/hub/muse\nMODEL_REV={rev}\nPACKED=/w/packed/m.dgxw\nDGX_PLE_ROWS=\nTOKENIZER=\nCHAT_TEMPLATE=\n\
+             DRAFTER_HOST=/hub/draft\nDRAFTER_REV={drev}\nDRAFTER_PACKED=/w/packed/d.dgxw\nDENSE_PRECISION=\n"
+        ))
+        .unwrap();
+        let p = start_plan(&r, &ctx, Backend::Native, Some(&whole), "").unwrap();
+        for l in [format!("drafter_checkpoint = \"/hub/draft/snapshots/{drev}\""), "drafter_packed = \"/w/packed/d.dgxw\"".into()] {
+            assert!(p.serve_toml.lines().any(|x| x == l), "{l}\n{}", p.serve_toml);
+        }
+        let p = start_plan(&r, &ctx, Backend::Container, Some(&whole), "dgxer:dev").unwrap();
+        for l in [format!("drafter_checkpoint = \"/drafter/snapshots/{drev}\""), "drafter_packed = \"/packed/d.dgxw\"".into()] {
+            assert!(p.serve_toml.lines().any(|x| x == l), "{l}\n{}", p.serve_toml);
+        }
+        for c in [&p.cmd, p.check.as_ref().unwrap()] {
+            assert!(c.shell().contains("-v /hub/draft:/drafter:ro") && c.shell().contains("-v /w/packed:/packed:ro"), "{}", c.shell());
+        }
+        let refused = |change: &dyn Fn(&mut BTreeMap<String, String>), why: &str| {
+            let mut w = whole.clone();
+            change(&mut w);
+            for b in [Backend::Native, Backend::Container] {
+                let e = start_plan(&r, &ctx, b, Some(&w), "dgxer:dev").unwrap_err().to_string();
+                assert!(e.contains(why) && e.contains("run the prepare step"), "{e}");
+            }
+        };
+        for k in ["DRAFTER_HOST", "DRAFTER_REV", "DRAFTER_PACKED"] {
+            refused(&|w| drop(w.remove(k)), "does not name the prepared drafter");
+            refused(&|w| drop(w.insert(k.into(), String::new())), "does not name the prepared drafter");
+        }
+        refused(&|w| drop(w.insert("DRAFTER_REV".into(), rev.clone())), "the recipe needs");
+        assert!(missing_drafter(&whole).unwrap().starts_with("the drafter's checkpoint /hub/draft/snapshots/"));
+        assert_eq!(missing_drafter(&BTreeMap::new()), None);
+        // Before the preparation, the shown start names both of the drafter's settings too.
+        let shown = start_plan(&r, &ctx, Backend::Container, None, "dgxer:dev").unwrap().serve_toml_shown;
+        assert!(shown.contains("drafter_checkpoint") && shown.contains("drafter_packed"), "{shown}");
+        let line = prepare_plan(&r, &ctx, "dgxer:dev", None).unwrap().shell();
+        assert!(line.contains(&format!("--checkpoint muse --drafter-revision {drev} --image dgxer:dev --out ")), "{line}");
+        // An empty name of a drafter's file, which the server reads as "no drafter", is refused before and after the
+        // preparation: from --set and from a recipe of the user's, both names or one.
+        let child = |serve: &str| {
+            let text = format!("[recipe]\nname = \"own\"\nextends = \"muse-nvfp4\"\n[serve]\n{serve}");
+            s.resolve_file(&crate::recipe::RecipeFile::parse(&text, "own.toml", None).unwrap()).unwrap()
+        };
+        let (c, k) = ("drafter_checkpoint", "drafter_packed");
+        for (keys, first) in [(vec![c, k], c), (vec![c], c), (vec![k], k)] {
+            for empty in ["", "\"\"", "\"  \""] {
+                let mut set = r.clone();
+                keys.iter().for_each(|x| set.set(&format!("{x}={empty}")).unwrap());
+                let quoted = if empty.is_empty() { "\"\"" } else { empty };
+                let own = child(&keys.iter().map(|x| format!("{x} = {quoted}\n")).collect::<String>());
+                for (r, from) in [(&set, "--set"), (&own, "own.toml")] {
+                    let mut said = vec![r.check_cross().unwrap_err().to_string()];
+                    for b in [Backend::Native, Backend::Container] {
+                        for w in [None, Some(&whole)] {
+                            said.push(start_plan(r, &ctx, b, w, "dgxer:dev").unwrap_err().to_string());
+                        }
+                    }
+                    for e in said {
+                        assert!(e.contains(&format!("serve.{first} is empty (")) && e.contains(from) && e.contains("without its drafter"), "{e}");
+                    }
+                }
+            }
+        }
+        // Files that a user names, and names that are taken back, start as before.
+        let named = child("drafter_checkpoint = \"/mine/d\"\ndrafter_packed = \"/mine/d.dgxw\"\n");
+        named.check_cross().unwrap();
+        let p = start_plan(&named, &ctx, Backend::Native, Some(&whole), "").unwrap();
+        assert!(p.serve_toml.contains("drafter_checkpoint = \"/mine/d\"") && p.serve_toml.contains("drafter_packed = \"/mine/d.dgxw\""), "{}", p.serve_toml);
+        let back = child("drafter_checkpoint = \"unset\"\ndrafter_packed = \"unset\"\n");
+        back.check_cross().unwrap();
+        assert!(start_plan(&back, &ctx, Backend::Native, Some(&whole), "").unwrap().serve_toml.contains("drafter_packed = \"/w/packed/d.dgxw\""));
+        // No Qwen recipe has a drafter's line anywhere.
+        for n in ["qwen4", "qwen38"] {
+            let q = s.resolve(n).unwrap();
+            let p = start_plan(&q, &ctx, Backend::Container, None, "dgxer:dev").unwrap();
+            assert!(!format!("{}{}", p.serve_toml, p.cmd.shell()).contains("drafter"), "{n}");
+        }
     }
 
     #[test]
@@ -1156,5 +1325,20 @@ mod tests {
             let fp = crate::lock::fingerprint(&r, "build", &[]);
             assert!(lock.contains(&format!("build = \"{fp}\"\n")), "{n}: {lock}");
         }
+    }
+
+    /// tools/build-image.sh builds each model of the image from a built-in recipe of that model.
+    #[test]
+    fn the_image_builder_names_a_recipe_of_every_model() {
+        let sh = include_str!("../../../tools/build-image.sh");
+        let after = |k: &str| sh.split_once(k).unwrap_or_else(|| panic!("no {k}")).1;
+        let models = after("\"${MODELS:-").split_once('}').unwrap().0;
+        let named: Vec<(&str, &str)> = after("recipe_of() {").lines().next().unwrap().split(";;").filter_map(|c| c.split_once(") echo ")).map(|(m, r)| (m.rsplit(' ').next().unwrap(), r.trim())).collect();
+        assert_eq!(models.split(' ').collect::<Vec<_>>(), ["qwen4", "qwen38", "muse"]);
+        for m in models.split(' ') {
+            let name = named.iter().find(|(n, _)| *n == m).map_or(m, |(_, r)| r);
+            assert_eq!(Store::load(None).unwrap().resolve(name).unwrap().family().unwrap(), m, "{name}");
+        }
+        assert!(!sh.contains("--recipe \"$m\"") && !sh.contains("recipe lock \"$m\""));
     }
 }

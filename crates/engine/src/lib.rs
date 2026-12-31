@@ -33,8 +33,8 @@ pub mod copy_index;
 pub mod ple_rows;
 pub mod media;
 mod prefill;
-pub use prefill::{PREFILL_SELECT_ROWS, PfTopk, PrefillCursor, pf_topk_check_totals, pf_topk_choice};
-mod staging;
+pub use prefill::{PREFILL_SELECT_ROWS, PfTopk, PrefillCursor, pf_topk_check_totals, pf_topk_from, pf_topk_setting};
+pub mod staging;
 pub mod rope;
 pub mod weight_names;
 pub mod round_forward;
@@ -42,7 +42,7 @@ pub mod vision;
 
 use std::sync::Arc;
 
-use dgx_gpu::{CondKind, Context, DeviceBuffer, Event, Function, GraphExec, HostBuffer, LaunchConfig, Module, Stream, WaitCond, args, sys::CUdeviceptr};
+use dgx_gpu::{CondKind, Context, DeviceBuffer, Event, Function, GraphExec, HostBuffer, LaunchConfig, Module, Stream, args, sys::CUdeviceptr};
 use dgx_kernels::{KernelModule, dense, names};
 use dgx_loader::Weights;
 use dgx_model::{TextConfig, config::LayerType};
@@ -50,6 +50,8 @@ use dgx_moe::{MoeKernels, MoeScratch};
 
 pub use ple_rows::PleRows;
 mod pool;
+mod insert_check;
+use insert_check::{PAGE_GROUPS, Paged};
 pub use pool::pool_bytes;
 mod working;
 pub use working::{PROCESS_BYTES, Working, working, working_bytes};
@@ -78,10 +80,10 @@ const PLE_NV_STRIDE: usize = 1552;
 /// Bytes of one e8 token in the PLE gather buffer: NGRAM_HEADS rows of PLE_ROW_BYTES (ple::TOKEN_BYTES in kernels/ple.cu).
 /// Qwen3.8: 16 x 160 = 2560 (FP8); Qwen4: 16 x 256 = 4096 (BF16). The NVFP4 tokens are smaller (1536) and use the same buffer.
 const PLE_TOKEN_BYTES: usize = dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_ROW_BYTES;
-const _: () = assert!(PLE_TOKEN_BYTES == if dgx_shapes::IS_QWEN4 { 4096 } else { 2560 }, "PLE token bytes");
+const _: () = assert!(dgx_shapes::IS_MUSE || PLE_TOKEN_BYTES == if dgx_shapes::IS_QWEN4 { 4096 } else { 2560 }, "PLE token bytes");
 /// Threads of `ple_gather`, one uint4 each: NGRAM_HEADS x (PLE_ROW_BYTES / 16) = 160 (Qwen3.8), 256 (Qwen4).
 pub(crate) const PLE_GATHER_THREADS: u32 = (dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_ROW_BYTES / 16) as u32;
-const _: () = assert!(PLE_GATHER_THREADS == if dgx_shapes::IS_QWEN4 { 256 } else { 160 }, "ple_gather threads");
+const _: () = assert!(dgx_shapes::IS_MUSE || PLE_GATHER_THREADS == if dgx_shapes::IS_QWEN4 { 256 } else { 160 }, "ple_gather threads");
 /// Bytes of one e8 token of FP8 rows at Qwen4 (`ple_gather_f8`): NGRAM_HEADS rows of PLE_HEAD (128) bytes = 2048
 /// (ple::TOKEN_BYTES_F8). The e8 buffer is sized for the larger BF16 token ([`PLE_TOKEN_BYTES`]) and holds either.
 const PLE_TOKEN_BYTES_F8: usize = dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_HEAD;
@@ -743,6 +745,8 @@ impl Engine {
         };
         let staging = staging::Staging::new(&ctx)?;
         let mtp = weights.ptr("mtp.fc_hidden").is_some();
+        // In host memory, a few MB for all lanes: not in pool_bytes.
+        let lane_list = insert_check::list_len(nq, ng, pages_per_lane, n_snap);
         let st = State {
             gdn_state: zeros(&ctx, ng * lanes * GDN_STATE)?,
             gdn_conv: zeros(&ctx, ng * lanes * GDN_CONV)?,
@@ -766,15 +770,15 @@ impl Engine {
             snap_ring: zeros(&ctx, (n_snap * nq * RING).max(1))?,
             snap_hist: zeros(&ctx, (n_snap * HIST).max(1))?,
             snapshots: n_snap,
-            // Every region list of one check, end to end: pages per paged buffer, plus one snapshot's slots.
-            nf_regions: zeros(&ctx, (2 * nq + 2) * pages + 2 * ng + nq + 1)?,
+            // Every region list of one check, end to end: the paged buffers, then each snapshot's slots.
+            nf_regions: zeros(&ctx, insert_check::list_len(nq, ng, pages, n_snap))?,
             nf_flag: zeros(&ctx, 1)?,
             // Two check slots per lane (a finished turn, a prompt end); each covers at most one lane's page row
-            // (pages_per_lane) and one snapshot.
+            // (pages_per_lane) and all snapshots.
             sync_ev: Event::new(&ctx)?,
             nf_lane: (0..2 * lanes)
                 .map(|_| -> Result<NfLane> {
-                    Ok(NfLane { regions: HostBuffer::alloc_zeroed(&ctx, (2 * nq + 2) * pages_per_lane + 2 * ng + nq + 1)?, flag: HostBuffer::alloc_zeroed(&ctx, 1)?, done: Event::new(&ctx)? })
+                    Ok(NfLane { regions: HostBuffer::alloc_zeroed(&ctx, lane_list)?, flag: HostBuffer::alloc_zeroed(&ctx, 1)?, done: Event::new(&ctx)? })
                 })
                 .collect::<Result<Vec<_>>>()?,
             mtp,
@@ -1174,13 +1178,13 @@ impl Engine {
         Ok(())
     }
 
-    /// The prefix cache's insert check (non-finite containment): whether every element of KV pages `pages`
-    /// (each QSA layer's keys/values and compressed keys, and the MTP layer's) and of snapshot `snap` (GDN state and
-    /// conv, the QSA rings, the MTP ring) is finite. Runs after the work already on the stream and waits for it. A
-    /// page is scanned whole, so a stale non-finite value past the written rows of a partial last page also counts
-    /// (the cache then skips that turn: safe, at worst a missed restore). The PLE history (token-derived) is not scanned.
-    pub fn cached_state_finite(&mut self, pages: &[u32], snap: Option<usize>) -> Result<bool> {
-        let scans = self.nf_scans(pages, snap);
+    /// The prefix cache's insert check (non-finite containment): whether every element of what the cache is about to
+    /// take is finite. That is the first `rows` rows in the KV pages `pages` (each QSA layer's keys/values and compressed
+    /// keys, and the MTP layer's) and every snapshot of `snaps` (GDN state and conv, the QSA rings, the MTP ring). Runs
+    /// after the work already on the stream and waits for it. Rows past `rows` are not read: they can hold a value of an
+    /// earlier request, and nothing reads them before they are written. The PLE history (token-derived) is not scanned.
+    pub fn cached_state_finite(&mut self, pages: &[u32], rows: usize, snaps: &[usize]) -> Result<bool> {
+        let scans = self.nf_scans(pages, rows, snaps);
         // One upload of every list, end to end (synchronous; the previous check's scans finished before it returned).
         let all: Vec<u32> = scans.iter().flat_map(|s| s.3.iter().copied()).collect();
         if all.is_empty() {
@@ -1194,16 +1198,16 @@ impl Engine {
     }
 
     /// [`cached_state_finite`](Self::cached_state_finite) without waiting (the worker's insert check): enqueues
-    /// the scans of `pages` and snapshot `snap` on the stream after the work already there (the lane's last round, its
+    /// the scans of `rows` rows in `pages` and of snapshots `snaps` on the stream after the work already there (the lane's last round, its
     /// fold and snapshot copy), with check slot `slot`'s own region list and flag word in mapped host memory, then
     /// records the slot's event. [`cached_state_check_poll`](Self::cached_state_check_poll) reads the answer once the
     /// event has completed. There are two slots per lane ([`check_slots`](Self::check_slots)): the worker uses slot `lane`
     /// for a finished turn and slot `lanes + lane` for a prompt end. One check per slot at a time: false (nothing
     /// enqueued) if the slot's previous check is still running. `pages` must fit one lane's page row (at most
     /// `pages_per_lane` pages).
-    pub fn cached_state_check_start(&mut self, slot: usize, pages: &[u32], snap: Option<usize>) -> Result<bool> {
+    pub fn cached_state_check_start(&mut self, slot: usize, pages: &[u32], rows: usize, snaps: &[usize]) -> Result<bool> {
         assert!(slot < self.st.nf_lane.len());
-        let scans = self.nf_scans(pages, snap);
+        let scans = self.nf_scans(pages, rows, snaps);
         let n: usize = scans.iter().map(|s| s.3.len()).sum();
         let nl = &mut self.st.nf_lane[slot];
         if !nl.done.query()? {
@@ -1255,37 +1259,32 @@ impl Engine {
         Ok(Some(f == 0))
     }
 
-    /// The insert check's scans: (base, bytes per region, kind, region list), empty lists dropped.
-    fn nf_scans(&self, pages: &[u32], snap: Option<usize>) -> Vec<(u64, usize, u32, Vec<u32>)> {
-        let kv_kind = if self.opts.kv_fp8 { 0u32 } else { 1 };
-        let ix_kind = if self.opts.ix_fp8 { 0u32 } else { 1 };
-        let kv_elem = if self.opts.kv_fp8 { 1 } else { 2 };
-        let ix_elem = if self.opts.ix_fp8 { 1 } else { 2 };
+    /// The insert check's scans: (base, bytes per region, kind, region list), empty lists dropped. One scan covers every
+    /// layer of a buffer.
+    fn nf_scans(&self, pages: &[u32], rows: usize, snaps: &[usize]) -> Vec<(u64, usize, u32, Vec<u32>)> {
+        // Kind 0: FP8, 1: BF16.
+        let form = |fp8: bool| if fp8 { (0u32, 1) } else { (1, 2) };
         let n_qsa = self.qsa_index.iter().flatten().count();
         let n_gdn = self.gdn_index.iter().flatten().count();
-        // (base, bytes per region, kind, region list)
         let mut scans: Vec<(u64, usize, u32, Vec<u32>)> = Vec::new();
-        if !pages.is_empty() {
-            assert!(pages.iter().all(|&p| (p as usize) < self.st.pages));
-            for qi in 0..n_qsa {
-                let (kv, ck, _, _, _) = self.qsa_ptrs_at(qi, 0);
-                scans.push((kv, 2 * PAGE * KV_ROW * kv_elem, kv_kind, pages.to_vec()));
-                scans.push((ck, 16 * 128 * ix_elem, ix_kind, pages.to_vec()));
-            }
-            if self.st.mtp {
-                scans.push((self.st.mtp_kv.device_ptr(), 2 * PAGE * KV_ROW * 2, 1, pages.to_vec()));
-                scans.push((self.st.mtp_ck.device_ptr(), 16 * 128 * 2, 1, pages.to_vec()));
-            }
+        let mut paged = |layers: usize, kv: u64, ck: u64, (kv_kind, kv_elem): (u32, usize), (ix_kind, ix_elem): (u32, usize)| {
+            let r = Paged::new(layers, self.st.pages, pages, rows);
+            scans.push((kv, 2 * PAGE * KV_ROW * kv_elem, kv_kind, r.whole.clone()));
+            scans.push((ck, PAGE_GROUPS * 128 * ix_elem, ix_kind, r.whole));
+            scans.push((kv, 2 * dgx_shapes::HEAD_DIM * kv_elem, kv_kind, r.rows));
+            scans.push((ck, 128 * ix_elem, ix_kind, r.groups));
+        };
+        paged(n_qsa, self.st.kv.device_ptr(), self.st.ck.device_ptr(), form(self.opts.kv_fp8), form(self.opts.ix_fp8));
+        if self.st.mtp {
+            paged(1, self.st.mtp_kv.device_ptr(), self.st.mtp_ck.device_ptr(), form(false), form(false));
         }
-        if let Some(k) = snap {
-            assert!(k < self.st.snapshots);
-            let slots = |layers: usize| (0..layers).map(|l| (k * layers + l) as u32).collect::<Vec<_>>();
-            scans.push((self.st.snap_state.device_ptr(), GDN_STATE * 2, 1, slots(n_gdn)));
-            scans.push((self.st.snap_conv.device_ptr(), GDN_CONV * 2, 1, slots(n_gdn)));
-            scans.push((self.st.snap_ring.device_ptr(), RING * 2, 1, slots(n_qsa)));
-            if self.st.mtp {
-                scans.push((self.st.snap_mtp_ring.device_ptr(), RING * 2, 1, slots(1)));
-            }
+        assert!(snaps.iter().all(|&k| k < self.st.snapshots));
+        let slots = |layers: usize| snaps.iter().flat_map(|&k| (0..layers).map(move |l| (k * layers + l) as u32)).collect::<Vec<_>>();
+        scans.push((self.st.snap_state.device_ptr(), GDN_STATE * 2, 1, slots(n_gdn)));
+        scans.push((self.st.snap_conv.device_ptr(), GDN_CONV * 2, 1, slots(n_gdn)));
+        scans.push((self.st.snap_ring.device_ptr(), RING * 2, 1, slots(n_qsa)));
+        if self.st.mtp {
+            scans.push((self.st.snap_mtp_ring.device_ptr(), RING * 2, 1, slots(1)));
         }
         scans.retain(|s| !s.3.is_empty());
         scans
@@ -1511,8 +1510,8 @@ impl Engine {
     }
 
     /// Waits for the work queued on the engine stream, as `stream.synchronize()` does, unless the PLE reader fails
-    /// first. A forward or prefill pass waits on the device for the reader's ready counter (`wait_value32` on
-    /// `ple.ready_ptr()`); once the reader has failed, that counter never moves, so a blocking sync would never
+    /// first. A forward or prefill pass waits on the device for the reader's round
+    /// (`ple.wait_round`); once the reader has failed, that wait never passes, so a blocking sync would never
     /// return and the worker would never send its requests their errors. This
     /// polls the stream ([`dgx_ple::wait`]) and returns `Error::Other("PLE reader: ...")` on a failure; the serving
     /// worker's check_reader then fails every request and exits for a restart.
@@ -1768,8 +1767,7 @@ impl Engine {
             let (big, ldbig) = (self.b.x.device_ptr() + (r0 * XW * 2) as u64, XW as i32);
             let (ip, ldi) = (self.b.inj_attn.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64, dgx_shapes::HC as i32);
             let (part, ctr) = (self.b.po_part.device_ptr(), self.b.po_ctr.device_ptr());
-            // PROJ_OUT_GRID blocks (KSPLIT x row groups), not dense::GRID: Qwen4 launches 32, not 48.
-            let cfg = self.cfg((dense::PROJ_OUT_GRID, 1, 1), dense::PROJ_OUT_THREADS, 0);
+            let cfg = self.cfg((dense::proj_out_grid(self.k.dense_names.proj_out[dense::variant(r)]), 1, 1), dense::PROJ_OUT_THREADS, 0);
             unsafe {
                 dgx_gpu::launch_plus!(self.stream, &self.k.proj_out[dense::variant(r)], &cfg, q4, rs;
                     wp, sp, xp, ldx, mm, big, ldbig, ip, ldi, part, ctr)?
@@ -1948,7 +1946,7 @@ impl Engine {
         unsafe {
             // Join the reader's round: every row's slot written, then release it.
             if !self.spec {
-                self.stream.wait_value32(self.ple.ready_ptr(), n, WaitCond::Geq)?;
+                self.ple.wait_round(&self.stream)?;
             }
             let gcfg = self.cfg((r as u32, 1, 1), gather_threads, 0);
             if nv4 {
@@ -2110,6 +2108,138 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+extern crate self as dgx_engine;
+#[cfg(test)]
+#[path = "bin/common/load.rs"]
+#[allow(dead_code)]
+mod load;
+
+/// The insert check on the GPU: it reads the rows and snapshots that the cache takes, all of them and nothing else.
+#[cfg(test)]
+mod insert_check_gpu {
+    use super::*;
+
+    /// Sets `n` BF16 or 2 x `n` FP8 elements at `at`, after the work on the stream.
+    fn fill(e: &Engine, at: u64, n: usize, bits: u16) {
+        let rc = unsafe { dgx_gpu::sys::cuMemsetD16Async(at, bits, n, e.stream.raw()) };
+        assert_eq!(rc, dgx_gpu::sys::CUresult::CUDA_SUCCESS);
+    }
+
+    /// Both forms of the check, which must agree.
+    fn finite(e: &mut Engine, pages: &[u32], rows: usize, snaps: &[usize]) -> bool {
+        let now = e.cached_state_finite(pages, rows, snaps).unwrap();
+        assert!(e.cached_state_check_start(0, pages, rows, snaps).unwrap());
+        e.stream.synchronize().unwrap();
+        assert_eq!(e.cached_state_check_poll(0).unwrap(), Some(now));
+        now
+    }
+
+    /// NaN in both formats: 0xffff as BF16, and as two FP8 codes.
+    const NAN: u16 = 0xffff;
+
+    #[test]
+    #[ignore = "launches CUDA: run under the GPU lock"]
+    fn it_reads_what_the_cache_takes_and_nothing_else() {
+        let path = |name: &str| std::path::PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")));
+        let opts = Options { max_ctx: 40_960, snapshots: 4, ..Options::default() };
+        let mut e = load::engine_from_dgxw_in(&path("DGX_CHECKPOINT"), &path("DGX_TEST_DGXW"), opts).unwrap();
+        // 150 rows: two full pages, 22 rows in page 9, five complete groups there. Page 4 is a round's margin.
+        let (pages, rows) = ([7u32, 3, 9, 4], 150);
+        assert!(finite(&mut e, &pages, rows, &[0, 1, 2, 3]), "all zero");
+        let (nq, ng) = (e.qsa_index.iter().flatten().count(), e.gdn_index.iter().flatten().count());
+        let (kv, ix) = (if e.opts.kv_fp8 { 1 } else { 2 }, if e.opts.ix_fp8 { 1 } else { 2 });
+        // (name, base, layers, bytes of a head's row, bytes of a key)
+        let mut paged = vec![("target", e.st.kv.device_ptr(), e.st.ck.device_ptr(), nq, 2 * dgx_shapes::HEAD_DIM * kv, 128 * ix)];
+        if e.st.mtp {
+            paged.push(("draft", e.st.mtp_kv.device_ptr(), e.st.mtp_ck.device_ptr(), 1, 2 * dgx_shapes::HEAD_DIM * 2, 256));
+        }
+        let (mut cases, pool) = (0, e.st.pages);
+        for (name, kvp, ckp, layers, row, key) in paged {
+            for l in [0, layers / 2, layers - 1] {
+                let page = |p: usize| (l * pool + p) as u64;
+                for h in 0..dgx_shapes::NKV {
+                    // (page, row in the page, whether the cache takes it): the last element of the row's keys and values.
+                    for (p, r, takes) in [(7, 0, true), (3, 63, true), (9, 0, true), (9, 21, true), (9, 22, false), (9, 63, false), (4, 0, false), (5, 0, false)] {
+                        for end in [row / 2, row] {
+                            let at = kvp + (page(p) * (dgx_shapes::NKV * PAGE) as u64 + (h * PAGE + r) as u64) * row as u64 + end as u64 - 2;
+                            fill(&e, at, 1, NAN);
+                            assert_eq!(finite(&mut e, &pages, rows, &[]), !takes, "{name} layer {l}, KV head {h}, page {p}, row {r}, end {end}");
+                            fill(&e, at, 1, 0);
+                            cases += 1;
+                        }
+                    }
+                }
+                for (p, g, takes) in [(7, 0, true), (3, 15, true), (9, 4, true), (9, 5, false), (4, 0, false)] {
+                    let at = ckp + (page(p) * insert_check::PAGE_GROUPS as u64 + g) * key as u64;
+                    fill(&e, at, 1, NAN);
+                    assert_eq!(finite(&mut e, &pages, rows, &[]), !takes, "{name} layer {l}, page {p}, compressed key {g}");
+                    fill(&e, at, 1, 0);
+                    cases += 1;
+                }
+            }
+        }
+        // A snapshot of the prefill (2) beside the turn's own (0).
+        let mut parts = vec![("state", e.st.snap_state.device_ptr(), ng, GDN_STATE), ("conv", e.st.snap_conv.device_ptr(), ng, GDN_CONV), ("ring", e.st.snap_ring.device_ptr(), nq, RING)];
+        if e.st.mtp {
+            parts.push(("draft ring", e.st.snap_mtp_ring.device_ptr(), 1, RING));
+        }
+        for (name, base, layers, n) in parts {
+            for l in [0, layers - 1] {
+                let at = base + (((2 * layers + l + 1) * n - 1) * 2) as u64;
+                fill(&e, at, 1, NAN);
+                for (snaps, ok) in [(&[0usize, 1, 3][..], true), (&[0, 2], false), (&[2, 0], false), (&[2], false)] {
+                    assert_eq!(finite(&mut e, &pages, rows, snaps), ok, "{name}, layer {l}, snapshots {snaps:?}");
+                    cases += 1;
+                }
+                fill(&e, at, 1, 0);
+            }
+        }
+        assert!(finite(&mut e, &pages, rows, &[0, 1, 2, 3]), "every fill was taken back");
+        println!("insert check: {cases} cases, {nq} attention and {ng} GDN layers");
+
+        // The time beside the check of before: one launch a layer, whole pages with the margin, one snapshot.
+        let long: Vec<u32> = (0..514).collect();
+        let before = |e: &Engine| {
+            let mut s = Vec::new();
+            for l in 0..nq {
+                let (k, c, _, _, _) = e.qsa_ptrs_at(l, 0);
+                s.push((k, 2 * PAGE * KV_ROW * kv, 1 - e.opts.kv_fp8 as u32, long.clone()));
+                s.push((c, 16 * 128 * ix, 1 - e.opts.ix_fp8 as u32, long.clone()));
+            }
+            if e.st.mtp {
+                s.push((e.st.mtp_kv.device_ptr(), 2 * PAGE * KV_ROW * 2, 1, long.clone()));
+                s.push((e.st.mtp_ck.device_ptr(), 16 * 128 * 2, 1, long.clone()));
+            }
+            s.extend(e.nf_scans(&[], 0, &[0]));
+            s
+        };
+        let time = |e: &mut Engine, scans: &[(u64, usize, u32, Vec<u32>)]| {
+            let all: Vec<u32> = scans.iter().flat_map(|s| s.3.iter().copied()).collect();
+            e.st.nf_regions.copy_from_host(&all).unwrap();
+            let mut t: Vec<f64> = (0..21)
+                .map(|_| {
+                    e.stream.synchronize().unwrap();
+                    let t0 = std::time::Instant::now();
+                    e.nf_launch(scans, e.st.nf_regions.device_ptr(), e.st.nf_flag.device_ptr()).unwrap();
+                    e.stream.synchronize().unwrap();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.remove(0);
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        };
+        let rows = 512 * PAGE + 22;
+        let lists = [("before", before(&e)), ("now", e.nf_scans(&long, rows, &[0])), ("now, 4 snapshots", e.nf_scans(&long, rows, &[0, 1, 2, 3])), ("before", before(&e)), ("now", e.nf_scans(&long, rows, &[0]))];
+        let t: Vec<f64> = lists.iter().map(|(_, s)| time(&mut e, s)).collect();
+        for ((name, s), t) in lists.iter().zip(&t) {
+            println!("insert check of {rows} rows, {name}: {} launches, {t:.3} ms (median of 20)", s.len());
+        }
+        assert!(t[1].min(t[4]) <= 1.1 * t[0].min(t[3]), "the check got slower: {t:?}");
     }
 }
 

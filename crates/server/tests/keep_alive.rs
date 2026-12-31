@@ -113,11 +113,13 @@ async fn streamed_request_errors_keep_their_status() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
     let engine = dgx_server::mock_engine(&tok, MockMode::Echo { eos_after_echo: true }, Duration::ZERO).unwrap();
-    let app = dgx_server::api::router(dgx_server::app_state(&d, engine, "qwen3.8-flash-next", 64).unwrap());
-    let long = "word ".repeat(200);
+    // Muse's own system message is longer than 64 tokens: a limit that low would refuse every chat request.
+    let (limit, words) = if cfg!(dgx_muse) { (512, 1000) } else { (64, 200) };
+    let app = dgx_server::api::router(dgx_server::app_state(&d, engine, "qwen3.8-flash-next", limit).unwrap());
+    let long = "word ".repeat(words);
     let (s, _) = events(&app, "/v1/chat/completions", json!({"messages": [{"role": "user", "content": long}], "stream": true})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "/v1/chat/completions");
-    let (s, _) = events(&app, "/v1/completions", json!({"prompt": "word ".repeat(200), "stream": true})).await;
+    let (s, _) = events(&app, "/v1/completions", json!({"prompt": "word ".repeat(words), "stream": true})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "/v1/completions");
     let (s, _) = events(&app, "/v1/messages", json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": long}], "stream": true})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "/v1/messages");

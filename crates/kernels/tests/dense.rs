@@ -16,7 +16,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, names};
+use dgx_kernels::{dense, names};
 use dgx_model::CheckpointIndex;
 
 const H: usize = dgx_shapes::HIDDEN;
@@ -132,7 +132,7 @@ struct Env {
 fn env() -> Env {
     let serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     let dir = dgx_model::default_checkpoint_dir().expect("checkpoint directory");
     let ckpt = CheckpointIndex::open(&dir).expect("checkpoint index");
@@ -222,9 +222,9 @@ fn cfg(threads: u32, smem: u32) -> LaunchConfig {
     LaunchConfig { grid: (dense::GRID, 1, 1), block: (threads, 1, 1), shared_mem_bytes: smem, pdl: true }
 }
 
-/// The `gemv_proj_out_*` launch: PROJ_OUT_GRID blocks (48 at Qwen3.8, as GRID; 32 at Qwen4).
+/// The `gemv_proj_out_m*` launch.
 fn cfg_po(threads: u32, smem: u32) -> LaunchConfig {
-    LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), ..cfg(threads, smem) }
+    LaunchConfig { grid: (dense::proj_out_grid(names::GEMV_PROJ_OUT[0]), 1, 1), ..cfg(threads, smem) }
 }
 
 /// Asserts that every M gives bit-identical rows (the reduction order does not

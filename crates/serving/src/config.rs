@@ -168,6 +168,12 @@ fn check_moe_w4a16(v: &str) -> Result<(), String> {
     dgx_moe::prefill::w4a16_from(Some(v), false).map(|_| ())
 }
 
+/// `DGX_PF_TOPK`: the reader's own rule (dgx_engine, pf_topk_from): unset or "" the default of the loaded kernels, rc,
+/// sb, check; anything else is refused.
+fn check_pf_topk(v: &str) -> Result<(), String> {
+    dgx_engine::pf_topk_from(Some(v)).map(|_| ())
+}
+
 /// `DGX_SNAP_RETENTION`: the reader's own rule (dgx_sched::sched::Retention::from_setting): unset or "" the model's
 /// default, lru, recent2; anything else is refused.
 fn check_snap_retention(v: &str) -> Result<(), String> {
@@ -199,6 +205,8 @@ pub static SETTINGS: &[Setting] = &[
     row("checkpoint", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:96 (main); crates/model/src/lib.rs:55 (default_checkpoint_dir)", "Checkpoint directory (config.json, tokenizer). Unset: the Hugging Face cache snapshot of the built-in revision.").existed(),
     row("model", Kind::Str, "qwen3.8-flash-next", B, "crates/serving/src/bin/dgx-serve-cuda.rs:100 (main)", "Model name the API reports and accepts."),
     row("packed", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:101 (main)", "Packed weight file (.dgxw). Unset: $HOME/.cache/dgxer/qwen38-flash-next.dgxw."),
+    row("drafter_checkpoint", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/muse/src/load.rs (check_drafter_files)", "Muse Glimmer only: checkpoint directory of its drafter. Set it together with drafter_packed. Unset: no drafts."),
+    row("drafter_packed", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/muse/src/load.rs (check_drafter_files)", "Muse Glimmer only: the drafter's packed weight file (.dgxw). Set it together with drafter_checkpoint. Unset: no drafts."),
     row("chat_template", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Chat template file (Jinja). Unset: chat_template.jinja in the checkpoint directory."),
     row("tokenizer", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files)", "Tokenizer file (Hugging Face tokenizer.json format). Unset: tokenizer.json in the checkpoint directory."),
     row("qwen4_default_effort", Kind::Enum(&["off", "low", "high", "xhigh"]), "high", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body)", "Qwen4 only: the reasoning effort when a request sets neither reasoning_effort nor enable_thinking."),
@@ -215,28 +223,28 @@ pub static SETTINGS: &[Setting] = &[
     row("queue_timeout_s", float(0.0, 1e9), "0", E, "crates/server/src/engine.rs:202 (QueueLimits::from_env)", "Seconds a request may wait for a lane before it ends with 503; 0: no timeout.").existed(),
     // ── image input ──
     row("vision", Kind::Bool, "false", B, "crates/serving/src/bin/dgx-serve-cuda.rs:132 (main)", "Accept images (data: URIs) on the chat, Anthropic and Responses routes."),
-    row("vision_max_image_pixels", int(1, BIG), "16777216", B, "crates/serving/src/bin/dgx-serve-cuda.rs:133 (main)", "Largest image the model sees, in pixels; a larger one is made smaller. At least vision_min_pixels."),
+    row("vision_max_image_pixels", int(1, BIG), if dgx_shapes::IS_MUSE { "3211264" } else { "16777216" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:133 (main)", "Largest image the model sees, in pixels; a larger one is made smaller. At least vision_min_pixels."),
     row("vision_max_decoded_bytes", int(1, BIG), "4294967296", B, "crates/serving/src/bin/dgx-serve-cuda.rs:134 (main)", "Most bytes of pixels one request's images may take together, at 3 bytes a pixel (4 GiB); over it, 400."),
     row("vision_min_pixels", int(1, BIG), "65536", E, "crates/server/src/vision.rs:62 (min_pixels)", "Smallest resized image in pixels (the preprocessor's min_pixels); smaller images are scaled up."),
     row("vision_max_aspect", float(1.0, 1e6), "200.0", E, "crates/server/src/vision.rs:68 (max_aspect_ratio)", "Largest accepted ratio of an image's long side to its short side."),
-    row("vision_steps_per_round", int(1, 4), "1", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Steps of the vision tower queued beside each decode round while a picture is read. More steps read a picture sooner and slow running answers meanwhile. No effect while nothing decodes and no prompt is read."),
+    row("vision_steps_per_round", int(1, 4), if dgx_shapes::IS_QWEN4 { "2" } else { "1" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Steps of the vision tower queued beside each decode round while a picture is read. More steps read a picture sooner and slow running answers meanwhile. No effect while nothing decodes and no prompt is read. Default 2 on Qwen4 builds, 1 on the others."),
     // ── scheduler and admission ──
     row("lanes", int(1, 64), "8", B, "crates/serving/src/bin/dgx-serve-cuda.rs:107 (main)", "Concurrent sequences (at most MAX_LANES, 64)."),
-    row("snapshots", int(0, BIG), "16", B, "crates/serving/src/bin/dgx-serve-cuda.rs:108 (main)", "Prefix-cache snapshot slots (about 59 MB each)."),
+    row("snapshots", int(0, BIG), if dgx_shapes::IS_MUSE { "32" } else { "16" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:108 (main)", "Prefix-cache snapshot slots: about 59 MB each on Qwen3.8, 33 MB on Qwen4, 126 MB on Muse. Default 32 on Muse builds, 16 on the others."),
     row("kv_tokens", int(0, BIG), "600000", B, "crates/serving/src/bin/dgx-serve-cuda.rs:109 (main)", "KV page pool shared by the lanes, in tokens (at least one lane's context)."),
-    row("pass_rows", int(dgx_sched::SNAP_EVERY as i64, BIG), "16384", B, "crates/serving/src/bin/dgx-serve-cuda.rs:115 (main)", "Most prompt rows in one layer-major prefill pass, at least 2048."),
+    row("pass_rows", int(dgx_sched::SNAP_EVERY as i64, BIG), if dgx_shapes::IS_MUSE { "2048" } else { "16384" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:115 (main)", "Most prompt rows in one layer-major prefill pass, at least 2048."),
     row("prefill_rows_per_round", int(0, BIG), if dgx_shapes::IS_QWEN4 { "65536" } else { "8192" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:113 (main)", "With prefill_first off: prefill row-layers per decode round. Default 65536 on Qwen4 builds, 8192 on Qwen3.8 (worker.rs SERVER_PREFILL_ROWS_PER_ROUND)."),
-    row("prefill_first", Kind::Bool, if dgx_shapes::IS_QWEN4 { "false" } else { "true" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:114 (main)", "A prompt's passes run to their end while lanes decode; false interleaves them with rounds. Default false on Qwen4 builds (interleaved), true on Qwen3.8 (worker.rs SERVER_PREFILL_FIRST).").with_aliases(&[Alias { flag: "--prefill-interleave", value: Some("false") }]),
+    row("prefill_first", Kind::Bool, if dgx_shapes::IS_QWEN4 || dgx_shapes::IS_MUSE { "false" } else { "true" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:114 (main)", "A prompt's passes run to their end while lanes decode; false interleaves them with rounds. Default false on Qwen4 and Muse builds (interleaved), true on Qwen3.8 (worker.rs SERVER_PREFILL_FIRST).").with_aliases(&[Alias { flag: "--prefill-interleave", value: Some("false") }]),
     row("pack_admission", Kind::Bool, "true", B, "crates/serving/src/bin/dgx-serve-cuda.rs:112 (main)", "Prefill prompts that arrive together in one packed pass (speculative rounds only)."),
     row("admit_window_ms", float(0.0, 1e12), "2", B, "crates/serving/src/bin/dgx-serve-cuda.rs:116 (main)", "With pack_admission: milliseconds to wait after an idle wake for the rest of a burst."),
     row("first_round_ahead", Kind::Bool, "false", B, "crates/serving/src/bin/dgx-serve-cuda.rs:122 (main)", "After a pass starts lanes, queue their first round before the next pass opens (speculative rounds only)."),
-    row("prefill_quantum_ms", float(0.0, 1e6), "0", B, "crates/serving/src/bin/dgx-serve-cuda.rs:131 (main)", "With prefill_first off: the GPU time in milliseconds of prefill enqueued between decode rounds, planned per piece from a per-layer cost model and corrected by measured piece times; a long prompt's QSA layers are cut between indexer selection groups to fit. 0: off (rows per round decide)."),
+    row("prefill_quantum_ms", float(0.0, 1e6), if dgx_shapes::IS_MUSE { "500" } else { "0" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:131 (main)", "With prefill_first off: the GPU time in milliseconds of prefill enqueued between decode rounds, planned per piece from a per-layer cost model and corrected by measured piece times; a long prompt's QSA layers are cut between indexer selection groups to fit. 0: off (rows per round decide)."),
     row("reserve_max_new", int(0, BIG), "16384", E, "crates/sched/src/sched.rs:47 (reserve_max_new)", "Most new tokens admission reserves KV pages for at a time (min(max_tokens, this)); a lane past it renews by the same chunk when the pool covers it. At or above max_ctx every answer is reserved in full; printed in the kv reservation and kv renewal lines."),
     row("round_tokens", int(32, 65536), "32", E, "crates/sched/src/sched.rs:34 (round_tokens)", "Page margin ahead of a lane's known length, in tokens: two queued rounds of a draft; at least 32 and 2 x (draft depth + 1)."),
     row("default_lanes", int(1, 64), "6", E, "crates/sched/src/lane.rs:26 (default_lanes)", "Lanes of LaneTable::new / Scheduler::new (library default only; the server passes lanes)."),
     row("turn_cache", Kind::Bool, "true", E, "crates/serving/src/worker.rs:495 (run)", "Cache a finished turn's state as a completion for the conversation's next request.").existed(),
     row("prompt_snap", Kind::Bool, "false", E, "crates/serving/src/worker.rs:368 (prompt_snap_from_env)", "Cache each prompt's end state and turn on keep-turns eviction.").existed(),
-    row("snap_retention", Kind::Str, "", E, "crates/serving/src/worker.rs:383 (retention_from_env)", "Snapshot retention: unset or \"\" the model's default (recent2 on both models: Qwen4 builds since their first release, and Qwen3.8 builds since v1.1 (was lru)); lru least recently used; recent2 each session keeps its two newest snapshots, and sessions with a common beginning count as separate ones; any other value fails at start.").existed().checked(check_snap_retention),
+    row("snap_retention", Kind::Str, "", E, "crates/serving/src/worker.rs:383 (retention_from_env)", "Snapshot retention: unset or \"\" the model's default (recent2 on every model: Qwen4 and Muse Glimmer builds since their first release, and Qwen3.8 builds since v1.1 (was lru)); lru least recently used; recent2 each session keeps its two newest snapshots, and sessions with a common beginning count as separate ones. When these fill every slot, a finished turn or a new prompt takes its own session's older one, or the one of another session that costs the fewest tokens to read again (long unused ones count as cheaper). Any other value fails at start.").existed().checked(check_snap_retention),
     row("decode_page_swap", Kind::Bool, "true", E, "crates/serving/src/worker.rs:404 (decode_page_swap_from_env)", "A prefill-written copy of a cached block replaces a page the decode kernels wrote, so restores match; false keeps the old."),
     row("health_clean_rounds", int(1, 1_000_000_000), "100", E, "crates/serving/src/worker.rs:419 (health_clean_rounds_from_env)", "After any worker reset, /health's body says degraded until this many rounds have finished with no device error; 1 to 1,000,000,000."),
     row("cache_insert_check", Kind::Bool, "true", E, "crates/serving/src/worker.rs:342 (insert_check_from_env)", "A finished turn's pages and snapshot are scanned for non-finite values before the prefix cache takes them; false inserts them all unchecked."),
@@ -264,7 +272,7 @@ pub static SETTINGS: &[Setting] = &[
     row("round_watchdog_s", int(1, 86400), "10", E, "crates/engine/src/round_forward.rs:48 (round_watchdog)", "Seconds SpecRound waits on a stuck round, a drain or the last PLE round before failing."),
     row("round_watchdog_long_s", int(1, 86400), "20", E, "crates/engine/src/round_forward.rs:53 (round_watchdog_long)", "Seconds MultiRound::drain waits for the rounds in flight before failing."),
     // ── copy drafts ──
-    row("copy", Kind::Bool, "true", E, "crates/engine/src/copy_index.rs:104 (CopyConfig::from_env)", "Copy drafts (n-gram continuations of the lane's own text) in speculative rounds; up to copy_max_lanes lanes.").existed(),
+    row("copy", Kind::Bool, if dgx_shapes::IS_MUSE { "false" } else { "true" }, E, "crates/engine/src/copy_index.rs:104 (CopyConfig::from_env)", "Copy drafts (n-gram continuations of the lane's own text) in speculative rounds; up to copy_max_lanes lanes.").existed(),
     row("copy_match", int(1, 32), "12", E, "crates/engine/src/copy_index.rs:107 (CopyConfig::from_env)", "Copy drafts: match length K.").existed(),
     row("copy_width", Kind::Str, "15,31", E, "crates/engine/src/copy_index.rs:110 (CopyConfig::from_env)", "Copy drafts: first width, or W0,WMAX the first and the widest (at most 31).").existed().checked(check_copy_width),
     row("copy_buckets_log2", int(0, 24), "19", E, "crates/engine/src/copy_index.rs:115 (CopyConfig::from_env)", "Copy drafts: log2 of the index buckets per lane (19: 17 MiB a lane at 262,144 tokens).").existed(),
@@ -280,10 +288,10 @@ pub static SETTINGS: &[Setting] = &[
     row("copy_silent_rounds", int(0, 1000), "2", E, "crates/spec/src/round.rs:178 (CopyTuning::from_env)", "Rounds a lane's copy lookup stays silent after a copy with fewer than copy_c_min accepted."),
     row("min_tier_rows", int(33, 64), "40", E, "crates/spec/src/round.rs:113 (min_tier_rows)", "With copy_first bit 8: rounds of 33 to this many rows trim copied drafts back to 32 (was RND_MIN_TIER_ROWS)."),
     // ── engine forward and MoE ──
-    row("kv_bf16", Kind::Bool, "false", B, "crates/serving/src/bin/dgx-serve-cuda.rs:130 (main)", "Keep the target layers' KV cache in BF16 instead of FP8 (doubles its bytes per token)."),
+    row("kv_bf16", Kind::Bool, if dgx_shapes::IS_MUSE { "true" } else { "false" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:130 (main)", "Keep the target layers' KV cache in BF16 instead of FP8 (doubles its bytes per token)."),
     row("grid_stride", Kind::Bool, "true", E, "crates/engine/src/lib.rs:252 (Engine options)", "Grid-stride forward kernels.").existed(),
     row("hc_fuse", Kind::Bool, "true", E, "crates/engine/src/prefill.rs:486 (prefill)", "Fused hyper-connection kernels in prefill.").existed(),
-    row("pf_topk", Kind::Enum(&["rc", "sb", "check"]), "rc", E, "crates/engine/src/prefill.rs:76 (pf_topk_choice)", "Prefill top-512 selector: rc, sb, or check (diagnostic: both, compared).").existed(),
+    row("pf_topk", Kind::Str, "", E, "crates/engine/src/prefill.rs (pf_topk_choice)", "Prefill top-512 selector: unset or \"\" the default of the loaded kernels (sb for the Qwen models since v1.13; Muse Glimmer has no such selector); rc, the selector before v1.13; sb, the same selection in one pass; check (diagnostic: both, compared); any other value fails at load.").existed().checked(check_pf_topk),
     row("moe_w4a16", Kind::Str, "", E, "crates/moe/src/prefill.rs:308 (MoE prefill buffers)", "W4A16 MoE prefill: unset or \"\" the model's default (on for Qwen4 builds since 2026-12-14, off for Qwen3.8); 0/off/false/no off (W4A4, with option B where the pack has it); 1/on/true/yes on; warp the warp variant; any other value fails at load.").existed().checked(check_moe_w4a16),
     row("moe_w4a16_tiled_min", int(0, BIG), "0", E, "crates/moe/src/prefill.rs:241 (MoE prefill buffers)", "W4A16 MoE prefill: rows from which the tiled kernel runs.").existed(),
     row("moe_residual", Kind::Presence, "false", E, "crates/moe/src/prefill.rs:236 (MoE prefill buffers)", "MoE prefill residual path (presence-tested).").existed(),
@@ -370,7 +378,7 @@ pub fn settings_json() -> String {
     let retired: Vec<&str> = RETIRED.iter().map(|(n, _)| *n).collect();
     let out = json!({
         "version": SETTINGS_JSON_VERSION,
-        "family": if dgx_shapes::IS_QWEN4 { "qwen4" } else { "qwen38" },
+        "family": dgx_shapes::MODEL,
         "settings": rows,
         "retired": retired,
     });
@@ -459,7 +467,7 @@ pub fn check_value(s: &Setting, text: &str) -> Result<String, String> {
 }
 
 /// Existing variables whose reader documents an empty value as unset: `resolve` accepts it for them.
-const EMPTY_ENV_MEANS_UNSET: &[&str] = &["snap_retention", "moe_w4a16", "round_soft_ms"];
+const EMPTY_ENV_MEANS_UNSET: &[&str] = &["snap_retention", "pf_topk", "moe_w4a16", "round_soft_ms"];
 
 /// Existing path variables that an empty value leaves unset, as if absent: v1's tools/prepare-weights.sh writes
 /// `DGX_PLE_ROWS=` into an nvfp4 weights.env to clear a value an fp4local weights.env left in the shell, and the
@@ -669,6 +677,63 @@ pub fn check_dense_pack(value: &str, is_qwen4: bool, pack_bf16: bool) -> Result<
     }
 }
 
+/// A Qwen model has no drafter of its own files: its drafts come from its own weights. Refused at startup, so that nobody believes that the files are in use.
+pub fn check_no_drafter(cfg: &Resolved) -> anyhow::Result<()> {
+    match ["drafter_checkpoint", "drafter_packed"].into_iter().find(|n| !cfg.str(n).is_empty()) {
+        Some(name) => Err(anyhow!("{name} = {}: only Muse Glimmer has a drafter with files of its own; leave it unset", cfg.str(name))),
+        None => Ok(()),
+    }
+}
+
+/// The most drafts of a round that Muse Glimmer's drafter gives: 15 places behind the last token.
+const MUSE_DRAFTS: u32 = 15;
+
+/// The most sessions that the drafter serves at once, and the most prompt rows of one pass.
+const MUSE_DRAFTER_LANES: usize = 8;
+const MUSE_PASS_ROWS: usize = 4096;
+
+/// What a Muse Glimmer server cannot do, asked for by name: refused at startup, before anything is loaded, with the
+/// reason. The other settings of drafts and of the n-gram table have no effect there.
+pub fn check_muse(cfg: &Resolved) -> anyhow::Result<()> {
+    let no = |name: &str, why: &str| Err(anyhow!("{name} = {}: Muse Glimmer {why}", cfg.str(name)));
+    if cfg.flag("copy") {
+        return no("copy", "has no copy drafts; leave copy off");
+    }
+    if !cfg.flag("kv_bf16") {
+        return no("kv_bf16", "keeps its keys and values in BF16 only; leave kv_bf16 on");
+    }
+    // One of the two files alone is refused where they are read (crates/muse/src/load.rs).
+    let drafter = ["drafter_checkpoint", "drafter_packed"].into_iter().any(|n| !cfg.str(n).is_empty());
+    match cfg.opt::<u32>("fixed_depth")?.unwrap_or(0) {
+        0 => {}
+        _ if !drafter => return no("fixed_depth", "drafts only with drafter_checkpoint and drafter_packed; set both, or leave it unset"),
+        d if d > MUSE_DRAFTS => return no("fixed_depth", &format!("has a drafter that gives at most {MUSE_DRAFTS} drafts")),
+        _ => {}
+    }
+    if cfg.opt::<u32>("batch_depth")?.is_some_and(|d| d > 0) {
+        return no("batch_depth", "drafts equally deep for one lane and for several; leave it unset");
+    }
+    for name in ["conf_stop", "batch_conf_stop", "cum_stop"] {
+        if cfg.opt::<f32>(name)?.is_some_and(|p| p > 0.0) {
+            return no(name, "gets all drafts of a round at once, so there are none that it could stop; leave it unset");
+        }
+    }
+    if drafter && !cfg.flag("spec") {
+        return no("spec", "drafts only in shared rounds; leave spec on, or unset drafter_checkpoint and drafter_packed");
+    }
+    if drafter && cfg.parse::<usize>("lanes")? > MUSE_DRAFTER_LANES {
+        return no("lanes", &format!("has a drafter for at most {MUSE_DRAFTER_LANES} lanes; set lanes to {MUSE_DRAFTER_LANES} or less, or unset drafter_checkpoint and drafter_packed"));
+    }
+    if cfg.parse::<usize>("pass_rows")? > MUSE_PASS_ROWS {
+        return no("pass_rows", &format!("reads at most {MUSE_PASS_ROWS} rows of a prompt in one pass; set {MUSE_PASS_ROWS} or less"));
+    }
+    let most = dgx_spec::round::EXACT_ROWS;
+    if cfg.flag("spec") && cfg.parse::<usize>("lanes")? > most {
+        return no("lanes", &format!("decodes at most {most} lanes together"));
+    }
+    Ok(())
+}
+
 /// The text a setting's value is written to its variable as; None removes the variable.
 fn env_text(s: &Setting, text: &str) -> Option<String> {
     match s.kind {
@@ -856,6 +921,7 @@ impl Resolved {
 /// # Errors
 /// A line that is not `key = value`, a table header, a key that is not lowercase letters, digits and `_`, a bare
 /// word that is not a boolean or a number (a string needs quotes), an unterminated string, or a key given twice.
+/// The error names the line and the setting, not the value.
 pub fn parse_file(text: &str) -> Result<Vec<(String, String, usize)>, String> {
     let mut out: Vec<(String, String, usize)> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
@@ -870,7 +936,7 @@ pub fn parse_file(text: &str) -> Result<Vec<(String, String, usize)>, String> {
         let (key, rest) = line.split_once('=').ok_or_else(|| format!("line {n}: expected key = value"))?;
         let key = key.trim();
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
-            return Err(format!("line {n}: {key:?} is not a setting name (lowercase letters, digits and _)"));
+            return Err(format!("line {n}: what stands before the = is not a setting name (lowercase letters, digits and _)"));
         }
         let value = parse_file_value(rest.trim()).map_err(|e| format!("line {n}: {key}: {e}"))?;
         if let Some((_, _, first)) = out.iter().find(|(k, _, _)| k == key) {
@@ -896,7 +962,7 @@ fn parse_file_value(v: &str) -> Result<String, String> {
                     Some('n') => s.push('\n'),
                     Some('t') => s.push('\t'),
                     Some('r') => s.push('\r'),
-                    Some(c) => return Err(format!("unsupported escape \\{c}")),
+                    Some(_) => return Err("a backslash stands only before \", \\, n, t or r".to_string()),
                     None => return Err("unterminated string".to_string()),
                 },
                 Some(c) => s.push(c),
@@ -904,7 +970,7 @@ fn parse_file_value(v: &str) -> Result<String, String> {
         }
         let rest = chars.as_str().trim();
         if !rest.is_empty() && !rest.starts_with('#') {
-            return Err(format!("unexpected {rest:?} after the string"));
+            return Err("something stands after the string".to_string());
         }
         return Ok(s);
     }
@@ -918,7 +984,7 @@ fn parse_file_value(v: &str) -> Result<String, String> {
     let numeric = bare.bytes().any(|b| b.is_ascii_digit())
         && bare.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'e' | b'E'));
     if !numeric {
-        return Err(format!("{bare:?}: a string needs double quotes"));
+        return Err("not a number, true or false; a string needs double quotes".to_string());
     }
     Ok(bare.replace('_', ""))
 }
@@ -937,6 +1003,9 @@ mod tests {
         ("checkpoint", ""),
         ("model", "qwen3.8-flash-next"),
         ("packed", ""),
+        // Added for Muse Glimmer (v1.13): new; no earlier value.
+        ("drafter_checkpoint", ""),
+        ("drafter_packed", ""),
         // Added for Qwen4: before these settings the files were always the checkpoint directory's.
         ("chat_template", ""),
         ("tokenizer", ""),
@@ -957,26 +1026,30 @@ mod tests {
         ("max_waiting", "256"),
         ("queue_timeout_s", "0"),
         ("vision", "false"),
-        ("vision_max_image_pixels", "16777216"),
+        ("vision_max_image_pixels", if dgx_shapes::IS_MUSE { "3211264" } else { "16777216" }),
         ("vision_max_decoded_bytes", "4294967296"),
         ("vision_min_pixels", "65536"),
         ("vision_max_aspect", "200.0"),
         // Added for v1.12: new. Before it the tower always queued one step beside a round.
-        ("vision_steps_per_round", "1"),
+        // Since v1.13 two steps on Qwen4.
+        ("vision_steps_per_round", if dgx_shapes::IS_QWEN4 { "2" } else { "1" }),
         ("lanes", "8"),
-        ("snapshots", "16"),
+        // Muse (v1.13): eight long sessions need two slots each, and as many again for shared beginnings.
+        ("snapshots", if dgx_shapes::IS_MUSE { "32" } else { "16" }),
         ("kv_tokens", "600000"),
-        ("pass_rows", "16384"),
+        // Muse Glimmer (v1.13): its own values for pass_rows, copy and kv_bf16, new with the model.
+        ("pass_rows", if dgx_shapes::IS_MUSE { "2048" } else { "16384" }),
         // Until v1.1 both models prefilled first with 8192 rows per round. Since v1.1 Qwen4 builds interleave at 65536.
         // Qwen3.8 keeps the old values.
         ("prefill_rows_per_round", if dgx_shapes::IS_QWEN4 { "65536" } else { "8192" }),
-        ("prefill_first", if dgx_shapes::IS_QWEN4 { "false" } else { "true" }),
+        // Muse interleaves by time, see prefill_quantum_ms.
+        ("prefill_first", if dgx_shapes::IS_QWEN4 || dgx_shapes::IS_MUSE { "false" } else { "true" }),
         ("pack_admission", "true"),
         ("admit_window_ms", "2"),
         // Added for first-round-ahead (12-15): new, off; no earlier value.
         ("first_round_ahead", "false"),
         // Added for the prefill quantum: new, off; no earlier value.
-        ("prefill_quantum_ms", "0"),
+        ("prefill_quantum_ms", if dgx_shapes::IS_MUSE { "500" } else { "0" }),
         ("reserve_max_new", "16384"),
         ("round_tokens", "32"),
         ("default_lanes", "6"),
@@ -1014,7 +1087,7 @@ mod tests {
         ("rounds_queued", "2"),
         ("round_watchdog_s", "10"),
         ("round_watchdog_long_s", "20"),
-        ("copy", "true"),
+        ("copy", if dgx_shapes::IS_MUSE { "false" } else { "true" }),
         ("copy_match", "12"),
         ("copy_width", "15,31"),
         ("copy_buckets_log2", "19"),
@@ -1029,10 +1102,10 @@ mod tests {
         ("copy_proven_den", "3"),
         ("copy_silent_rounds", "2"),
         ("min_tier_rows", "40"),
-        ("kv_bf16", "false"),
+        ("kv_bf16", if dgx_shapes::IS_MUSE { "true" } else { "false" }),
         ("grid_stride", "true"),
         ("hc_fuse", "true"),
-        ("pf_topk", "rc"),
+        ("pf_topk", ""),
         ("moe_w4a16", ""),
         ("moe_w4a16_tiled_min", "0"),
         ("moe_residual", "false"),
@@ -1090,6 +1163,74 @@ mod tests {
         assert!(why(&[], &[], None).is_none(), "the defaults pass");
     }
 
+    /// Each thing that a Muse server cannot do is refused by its setting's name and with a reason, from the command line,
+    /// the environment and the file. The values that it does have are accepted when they are given by name.
+    #[test]
+    fn a_muse_server_refuses_what_it_cannot_do() {
+        const OWN: [&str; 2] = ["--no-copy", "--kv-bf16"]; // the defaults of a Muse build, given by name for the others
+        let see = |more: &[&str], env: &[(&str, &str)], file: Option<&str>| {
+            let mut a: Vec<&str> = OWN.iter().copied().filter(|o| !more.contains(&o.replace("--no-", "--").as_str()) && !more.contains(&o.replace("--", "--no-").as_str())).collect();
+            a.extend(more);
+            // A Qwen build's own default is above Muse's limit.
+            if !more.contains(&"--pass-rows") {
+                a.extend(["--pass-rows", "2048"]);
+            }
+            check_muse(&run(&a, env, file).unwrap()).map_err(|e| e.to_string())
+        };
+        assert_eq!(see(&[], &[], None), Ok(()));
+        assert_eq!(see(&["--fixed-depth", "0", "--batch-depth", "0", "--cum-stop", "0", "--lanes", "32", "--no-vision"], &[], None), Ok(()));
+        assert_eq!(see(&["--vision"], &[], None), Ok(()));
+        for d in ["0", "1", "15"] {
+            assert_eq!(see(&["--fixed-depth", d, "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], &[], None), Ok(()), "with a drafter");
+        }
+        assert_eq!(see(&["--lanes", "8", "--pass-rows", "4096", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], &[], None), Ok(()), "both limits themselves");
+        #[cfg(dgx_muse)]
+        {
+            assert_eq!(MUSE_DRAFTS, dgx_engine::round_forward::DRAFTER_DEPTH);
+            assert_eq!((MUSE_DRAFTER_LANES, MUSE_PASS_ROWS), (dgx_kernels::muse::draft::LANES, dgx_kernels::muse::GEMM_ROWS));
+        }
+        assert_eq!(see(&["--no-spec", "--lanes", "33"], &[], None), Ok(()), "without shared rounds");
+        for (a, name) in [
+            (&["--copy"][..], "copy = true"),
+            (&["--no-kv-bf16"], "kv_bf16 = false"),
+            (&["--fixed-depth", "1"], "fixed_depth = 1"),
+            (&["--fixed-depth", "16", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], "fixed_depth = 16"),
+            (&["--no-spec", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], "spec = false"),
+            (&["--conf-stop", "0.5"], "conf_stop = 0.5"),
+            (&["--batch-conf-stop", "0.5"], "batch_conf_stop = 0.5"),
+            (&["--batch-depth", "3"], "batch_depth = 3"),
+            (&["--cum-stop", "0.5"], "cum_stop = 0.5"),
+            (&["--lanes", "33"], "lanes = 33"),
+            (&["--lanes", "9", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], "lanes = 9"),
+            (&["--lanes", "9", "--fixed-depth", "0", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], "lanes = 9"),
+            (&["--pass-rows", "4097"], "pass_rows = 4097"),
+        ] {
+            let e = see(a, &[], None).expect_err(name);
+            assert!(e.starts_with(name) && e.contains("Muse Glimmer"), "{a:?}: {e}");
+        }
+        assert!(see(&[], &[("DGX_FIXED_DEPTH", "8")], None).is_err(), "environment");
+        assert!(see(&["--config", "muse.toml"], &[], Some("batch_depth = 8\n")).is_err(), "config file");
+        if dgx_shapes::IS_MUSE {
+            assert!(check_muse(&run(&[], &[], None).unwrap()).is_ok(), "a Muse build's own defaults");
+        }
+    }
+
+    /// The drafter's files are refused by name where no drafter reads them, from each source; unset and empty are the same.
+    #[test]
+    fn a_qwen_server_refuses_the_drafters_files() {
+        let see = |a: &[&str], env: &[(&str, &str)], file: Option<&str>| check_no_drafter(&run(a, env, file).unwrap()).map_err(|e| e.to_string());
+        assert_eq!(see(&[], &[], None), Ok(()));
+        assert_eq!(see(&["--drafter-packed", ""], &[], None), Ok(()));
+        for e in [
+            see(&["--drafter-packed", "/d.dgxw"], &[], None),
+            see(&[], &[("DGX_DRAFTER_PACKED", "/d.dgxw")], None),
+            see(&["--config", "/c.toml"], &[], Some("drafter_packed = \"/d.dgxw\"")),
+        ] {
+            assert!(e.as_ref().is_err_and(|e| e.starts_with("drafter_packed = /d.dgxw: only Muse Glimmer")), "{e:?}");
+        }
+        assert!(see(&["--drafter-checkpoint", "/d"], &[], None).unwrap_err().starts_with("drafter_checkpoint = /d:"));
+    }
+
     #[test]
     fn every_default_equals_the_old_literal() {
         assert_eq!(C153975A.len(), SETTINGS.len(), "one literal per setting");
@@ -1114,7 +1255,9 @@ mod tests {
         assert_eq!(d("max_waiting"), dgx_server::engine::QueueLimits::default().max_waiting.to_string());
         assert_eq!(d("vision_min_pixels"), dgx_server::vision::MIN_PIXELS.to_string());
         assert_eq!(f("vision_max_aspect"), dgx_server::vision::MAX_ASPECT_RATIO);
-        assert_eq!(d("vision_max_image_pixels"), dgx_server::vision::DEFAULT_MAX_IMAGE_PIXELS.to_string());
+        // Muse Glimmer: 4,096 cells of 28 by 28 pixels, the most that its image processor makes.
+        let pixels = if dgx_shapes::IS_MUSE { 4096 * 28 * 28 } else { dgx_server::vision::DEFAULT_MAX_IMAGE_PIXELS };
+        assert_eq!(d("vision_max_image_pixels"), pixels.to_string());
         assert_eq!(d("vision_max_decoded_bytes"), dgx_server::vision::DEFAULT_MAX_DECODED_BYTES.to_string());
         assert_eq!(d("lane_window"), dgx_spec::driver::LANE_WINDOW.to_string());
         assert_eq!(f("soft_48_to_64"), dgx_spec::driver::SOFT_48_TO_64);
@@ -1134,7 +1277,8 @@ mod tests {
         assert_eq!(d("round_watchdog_s"), dgx_engine::round_forward::ROUND_WATCHDOG_S.to_string());
         assert_eq!(d("round_watchdog_long_s"), dgx_engine::round_forward::ROUND_WATCHDOG_LONG_S.to_string());
         let c = dgx_engine::copy_index::CopyConfig::default();
-        assert_eq!(d("copy"), c.enabled.to_string());
+        // The Muse server reads neither: it has no copy drafts, and passes of its own size.
+        assert_eq!(d("copy"), (c.enabled && !dgx_shapes::IS_MUSE).to_string());
         assert_eq!(d("copy_match"), c.k.to_string());
         assert_eq!(d("copy_width"), format!("{},{}", c.width, c.max_width));
         assert_eq!(d("copy_buckets_log2"), c.nb_log2.to_string());
@@ -1145,10 +1289,14 @@ mod tests {
         // prefill first with 8192 on both models).
         assert_eq!(d("prefill_rows_per_round"), crate::worker::SERVER_PREFILL_ROWS_PER_ROUND.to_string());
         assert_eq!(d("prefill_first"), crate::worker::SERVER_PREFILL_FIRST.to_string());
+        assert_eq!(d("prefill_quantum_ms"), crate::worker::SERVER_PREFILL_QUANTUM_MS);
         assert_eq!((w.prefill_first, w.prefill_rows_per_round), (true, 8192), "the library default is unchanged");
         assert_eq!(d("first_round_ahead"), w.first_round_ahead.to_string());
         assert_eq!(d("vision_steps_per_round"), w.vision_steps_per_round.to_string());
-        assert_eq!(d("pass_rows"), w.pass_rows.to_string());
+        // Every model by its name, in each build: a change for one moves no other.
+        use dgx_shapes::Family::{Muse, Qwen4, Qwen38};
+        assert_eq!([Qwen4, Qwen38, Muse].map(crate::worker::vision_steps_default), [2, 1, 1]);
+        assert_eq!(d("pass_rows"), if dgx_shapes::IS_MUSE { "2048".to_string() } else { w.pass_rows.to_string() });
         assert_eq!(w.admit_window, std::time::Duration::from_millis(default_of("admit_window_ms").parse().unwrap()));
         assert_eq!(d("nonspec_max_rows"), NONSPEC_MAX_ROWS.to_string());
         assert_eq!(d("ple_cache_bytes"), dgx_ple::cache::DEFAULT_BYTES.to_string());
@@ -1481,6 +1629,7 @@ mod tests {
                     "lane_cap" => ["off", "on", "3,8,2.0"].map(String::from).to_vec(),
                     "copy_width" => ["15", "15,31"].map(String::from).to_vec(),
                     "snap_retention" => ["", "lru", "recent2"].map(String::from).to_vec(),
+                    "pf_topk" => ["", "rc", "sb", "check"].map(String::from).to_vec(),
                     "moe_w4a16" => ["", "0", "off", "false", "no", "1", "on", "true", "yes", "warp"].map(String::from).to_vec(),
                     _ => vec!["/some/path".to_string()],
                 },
@@ -1506,7 +1655,9 @@ mod tests {
 
     #[test]
     fn print_config_lists_every_setting_and_hides_the_key() {
-        let r = run(&["--print-config", "--api-key", "s3cret", "--lanes", "64"], &[("DGX_COPY", "0")], None).unwrap();
+        // The other value than the build's default.
+        let copy = if dgx_shapes::IS_MUSE { "1" } else { "0" };
+        let r = run(&["--print-config", "--api-key", "s3cret", "--lanes", "64"], &[("DGX_COPY", copy)], None).unwrap();
         assert!(r.print);
         let t = r.table();
         assert_eq!(t.lines().count(), SETTINGS.len() + 1);
@@ -1517,7 +1668,7 @@ mod tests {
         assert!(t.contains("# env DGX_COPY"));
         assert!(!t.contains("s3cret") && t.contains("# api_key = <set>"));
         let line = r.summary_line();
-        assert!(!line.contains("s3cret") && line.contains("api_key=<set>") && line.contains("lanes=64") && line.contains("copy=0"), "{line}");
+        assert!(!line.contains("s3cret") && line.contains("api_key=<set>") && line.contains("lanes=64") && line.contains(&format!("copy={copy}")), "{line}");
         assert!(line.starts_with(&format!("config: {} settings, 3 non-default: ", SETTINGS.len())), "{line}");
         // An empty key on the command line is still given (load_api_key then refuses it, as before).
         let r = run(&["--api-key", ""], &[], None).unwrap();
@@ -1552,9 +1703,17 @@ mod tests {
         assert!(parse_file("model = 'x'\n").is_err(), "no single-quoted strings");
         assert!(parse_file("model = \"x\" y\n").is_err());
         assert!(parse_file("lanes =\n").is_err());
+        // An error names the line and the setting.
+        for (line, says) in [
+            ("model = zebra", "line 2: model: "), ("model = 'zebra'", "line 2: model: "), ("model = \"zebra", "line 2: model: "), ("model = \"x\" zebra", "line 2: model: "),
+            ("model = \"x\\zebra\"", "line 2: model: "), ("model = 9f3e07zebra", "line 2: model: "), ("model zebra", "line 2: "), ("a-model zebra = 1", "line 2: "), ("[zebra]", "line 2: "),
+        ] {
+            let e = parse_file(&format!("lanes = 4\n{line}\n")).unwrap_err();
+            assert!(e.starts_with(says) && !e.contains("zebra") && !e.contains("9f3e"), "{line}: {e}");
+        }
     }
 
-    /// SETTINGS.md lists every setting; the test fails when the file is absent.
+    /// SETTINGS.md lists every setting with this build's default; the test fails when the file is absent.
     #[test]
     fn the_reference_doc_lists_every_setting() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../SETTINGS.md");
@@ -1563,7 +1722,10 @@ mod tests {
             Err(e) => panic!("{path}: {e} (SETTINGS.md is the settings reference and must exist)"),
         };
         for s in SETTINGS {
-            assert!(doc.contains(&format!("| `{}` |", s.name)), "{} is not in the doc's table", s.name);
+            let row = doc.lines().find(|l| l.starts_with(&format!("| `{}` |", s.name))).unwrap_or_else(|| panic!("{} is not in the doc's table", s.name));
+            // The third column has the default. Where the models differ it names each one, so this holds in every build.
+            let named = row.split(" | ").nth(2).unwrap();
+            assert!(s.default.is_empty() || named.contains(&format!("`{}`", s.default)), "{}: this build's default is {}, the doc has {named}", s.name, s.default);
         }
     }
 
@@ -1710,17 +1872,38 @@ mod tests {
         println!("prefill mode default of this build: prefill_first {first}, prefill_rows_per_round {rows} (IS_QWEN4 {})", dgx_shapes::IS_QWEN4);
         if dgx_shapes::IS_QWEN4 {
             assert_eq!((first, rows), (false, 65536));
+        } else if dgx_shapes::IS_MUSE {
+            assert_eq!((first, rows, r.parse::<f64>("prefill_quantum_ms").unwrap()), (false, 8192, 500.0));
         } else {
             assert_eq!((first, rows), (true, 8192));
         }
         assert!(r.summary_line().ends_with(" 0 non-default"), "{}", r.summary_line());
-        let own = if dgx_shapes::IS_QWEN4 { ["--prefill-interleave", "--prefill-rows-per-round", "65536"] } else { ["--prefill-first", "--prefill-rows-per-round", "8192"] };
+        let own = if dgx_shapes::IS_QWEN4 {
+            ["--prefill-interleave", "--prefill-rows-per-round", "65536"]
+        } else if dgx_shapes::IS_MUSE {
+            ["--prefill-interleave", "--prefill-quantum-ms", "500"]
+        } else {
+            ["--prefill-first", "--prefill-rows-per-round", "8192"]
+        };
         assert!(run(&own, &[], None).unwrap().summary_line().ends_with(" 0 non-default"), "the model's own values are its defaults");
         assert!(run(&["--prefill-first"], &[], None).unwrap().flag("prefill_first"));
         assert!(!run(&["--prefill-interleave"], &[], None).unwrap().flag("prefill_first"));
         assert!(!run(&["--no-prefill-first"], &[], None).unwrap().flag("prefill_first"));
         assert!(run(&[], &[("DGX_PREFILL_FIRST", "1")], None).unwrap().flag("prefill_first"));
         assert_eq!(run(&["--prefill-rows-per-round", "8192"], &[], None).unwrap().parse::<usize>("prefill_rows_per_round").unwrap(), 8192);
+    }
+
+    /// vision_steps_per_round: 2 on Qwen4, 1 on the other models, and what the user sets wins on every model.
+    #[test]
+    fn vision_steps_that_are_set_win_over_the_models_default() {
+        let steps = |args: &[&str], env: &[(&str, &str)], file: Option<&str>| run(args, env, file).unwrap().parse::<usize>("vision_steps_per_round").unwrap();
+        assert_eq!(steps(&[], &[], None), if dgx_shapes::IS_QWEN4 { 2 } else { 1 });
+        for n in ["1", "2", "4"] {
+            let want = n.parse::<usize>().unwrap();
+            assert_eq!(steps(&["--vision-steps-per-round", n], &[], None), want);
+            assert_eq!(steps(&[], &[("DGX_VISION_STEPS_PER_ROUND", n)], None), want);
+            assert_eq!(steps(&["--config", "a.toml"], &[], Some(&format!("vision_steps_per_round = {n}\n"))), want);
+        }
     }
 
     /// copy_max_lanes: default 32, the original limit; at the default, 33 lanes with copy
@@ -1742,7 +1925,13 @@ mod tests {
     fn settings_json_lists_every_row_in_order() {
         let v: serde_json::Value = serde_json::from_str(&settings_json()).unwrap();
         assert_eq!(v["version"], SETTINGS_JSON_VERSION);
-        assert_eq!(v["family"], if dgx_shapes::IS_QWEN4 { "qwen4" } else { "qwen38" });
+        // `dgxer` compares it with its recipe's [model] family and refuses another model's server.
+        let family = match dgx_shapes::FAMILY {
+            dgx_shapes::Family::Qwen38 => "qwen38",
+            dgx_shapes::Family::Qwen4 => "qwen4",
+            dgx_shapes::Family::Muse => "muse",
+        };
+        assert_eq!(v["family"], family);
         let rows = v["settings"].as_array().unwrap();
         assert_eq!(rows.len(), SETTINGS.len());
         for (row, s) in rows.iter().zip(SETTINGS) {

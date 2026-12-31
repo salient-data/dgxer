@@ -22,7 +22,7 @@ use crate::{Error, Result};
 const RING_BYTES: usize = 8 << 20;
 const ALIGN: usize = 256;
 
-pub(crate) struct Staging {
+pub struct Staging {
     ctx: Arc<Context>,
     ring: HostBuffer<u8>,
     /// Regions with a copy possibly still queued: (event after it, start, end).

@@ -719,17 +719,18 @@ mod py_tests {
             let text: String = (0..lines).map(|i| format!("Entry {i:06}: é 中 value {:05} on this line.\n", (i * 7919) % 100003)).collect();
             serde_json::json!({"model": "m", "messages": [{"role": "user", "content": text}]}).to_string()
         };
-        let best = |s: &str| -> f64 {
-            (0..3)
-                .map(|_| {
-                    let t = std::time::Instant::now();
-                    assert!(loads(s).is_some());
-                    t.elapsed().as_secs_f64()
-                })
-                .fold(f64::INFINITY, f64::min)
+        let time = |s: &str| -> f64 {
+            let t = std::time::Instant::now();
+            assert!(loads(s).is_some());
+            t.elapsed().as_secs_f64()
         };
         let (small, large) = (body(4000), body(16000));
-        let (ts, tl) = (best(&small), best(&large));
+        // The two take turns and the best of 7 runs counts: other work on the machine does not decide the result.
+        let (mut ts, mut tl) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..7 {
+            ts = ts.min(time(&small));
+            tl = tl.min(time(&large));
+        }
         assert!(tl <= 6.0 * ts.max(1e-4), "{} bytes {ts:.4} s, {} bytes {tl:.4} s: {:.1}x for a 4x body", small.len(), large.len(), tl / ts.max(1e-4));
     }
 

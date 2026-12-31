@@ -280,6 +280,20 @@ mod tests {
         digest: 0x4e46_e0d7_1b4a_621e,
     };
 
+    /// Muse Glimmer's tokenizer: 200,000 ordinary tokens, then 2,048 special ones; no added token, no empty id.
+    /// The numbers were counted in tokenizer.json with jq. The digest comes from a program of its own:
+    /// it reads tokenizer.json alone, and it also gives Qwen3.8's
+    /// digest above.
+    const MUSE: Expected = Expected {
+        special: [200_000..=202_047, 200_000..=202_047],
+        // Past the table: no id.
+        added: 202_048..=202_048,
+        counts: [2048, 0, 0],
+        stream_len: 2_282_975,
+        entry_bytes: 1_474_783,
+        digest: 0x49b4_29a4_7431_6ee5,
+    };
+
     /// Whether the checkpoint is Qwen4's, by the `model_type` of its `config.json`.
     fn qwen4() -> bool {
         let path = dgx_model::default_checkpoint_dir().expect("a tokenizer was loaded").join("config.json");
@@ -288,9 +302,16 @@ mod tests {
     }
 
     fn expected() -> Expected {
-        if qwen4() { QWEN4 } else { QWEN38 }
+        if cfg!(dgx_muse) {
+            MUSE
+        } else if qwen4() {
+            QWEN4
+        } else {
+            QWEN38
+        }
     }
 
+    #[cfg(not(dgx_muse))]
     #[test]
     fn table_matches_spec_entries() {
         let Some(tok) = checkpoint_tokenizer() else { return eprintln!("no checkpoint; skipped") };
@@ -334,13 +355,15 @@ mod tests {
         let count = |kind: EntryKind| entries.iter().filter(|(k, _)| *k == kind).count();
         let e = expected();
         let [special, added, empty] = e.counts;
-        assert_eq!(count(EntryKind::Ordinary), 248_044);
+        // Ordinary tokens, then the longest entry and its id.
+        let (ordinary, longest_len, longest_id) = if cfg!(dgx_muse) { (200_000, 113, 169_871) } else { (248_044, 128, 55_036) };
+        assert_eq!(count(EntryKind::Ordinary), ordinary);
         assert_eq!(count(EntryKind::Added), added);
         assert_eq!(count(EntryKind::Special), special);
         assert_eq!(count(EntryKind::Empty), empty);
 
         for (id, (kind, bytes)) in entries.iter().enumerate() {
-            let want = if id < 248_044 {
+            let want = if id < ordinary {
                 EntryKind::Ordinary
             } else if e.added.contains(&id) {
                 EntryKind::Added
@@ -361,8 +384,62 @@ mod tests {
         assert_eq!(distinct.len(), MODEL_VOCAB as usize - empty);
 
         let longest = entries.iter().map(|(_, b)| b.len()).max().unwrap();
-        assert_eq!(longest, 128);
-        assert_eq!(entries[55_036].1.len(), 128);
+        assert_eq!(longest, longest_len);
+        assert_eq!(entries[longest_id].1.len(), longest_len);
+    }
+
+    /// Muse's entries. Ids and bytes were read from tokenizer.json with jq, one row for each kind in
+    /// [`VOCAB_VECTORS`].
+    #[cfg(dgx_muse)]
+    #[test]
+    fn muse_table_matches_spec_entries() {
+        let Some(tok) = checkpoint_tokenizer() else { return eprintln!("no checkpoint; skipped") };
+        let table = token_byte_table(&tok);
+        assert_eq!(table.len(), MODEL_VOCAB as usize);
+
+        let ordinary: [(usize, &str); 18] = [
+            (0, "c0"),
+            (13, "21"),
+            (14, "22"),
+            (26, "2e"),
+            (40, "3c"),
+            (42, "3e"),
+            (197, "09"),
+            (198, "0a"),
+            (220, "20"),
+            (222, "80"),
+            (277, "202020"),
+            (368, "0a0a"),
+            (397, "c3a9"),
+            (1797, "2073706563"),
+            (47244, "2068656c6c6f"),
+            (80883, "f09f98"),
+            (5098, "e4bda0"),
+            (199_999, "286765"),
+        ];
+        for (id, want) in ordinary {
+            assert_eq!(hex(&table[id]), want, "id {id}");
+        }
+
+        let marked = |text: &str| {
+            let mut v = vec![TokTrie::SPECIAL_TOKEN_MARKER];
+            v.extend_from_slice(text.as_bytes());
+            v
+        };
+        for (id, text) in [
+            (200_000, "<|begin_of_text|>"),
+            (200_001, "<|end_of_text|>"),
+            (200_002, "<|reserved_special_token_2|>"),
+            (200_007, "<|eom|>"),
+            (200_008, "<|eot|>"),
+            (200_022, "<|start|>"),
+            (200_023, "<|message|>"),
+            (200_092, "<|patch|>"),
+            (202_047, "<|reserved_special_token_2047|>"),
+        ] {
+            assert_eq!(table[id], marked(text), "id {id}");
+        }
+        assert_eq!(tok.im_end, 200_008);
     }
 
     fn fnv1a64(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -408,6 +485,7 @@ mod tests {
     }
 
     /// The parser specification, section 7.4.
+    #[cfg(not(dgx_muse))]
     #[test]
     fn tokenize_bytes_vectors() {
         let Some(tok) = checkpoint_tokenizer() else { return eprintln!("no checkpoint; skipped") };
@@ -424,5 +502,24 @@ mod tests {
         want.push(248_068);
         want.extend(hf_ids("B"));
         assert_eq!(ids(b"A<think>B"), want);
+    }
+
+    #[cfg(dgx_muse)]
+    #[test]
+    fn muse_tokenize_bytes_vectors() {
+        let Some(tok) = checkpoint_tokenizer() else { return eprintln!("no checkpoint; skipped") };
+        let env = tokenizer_env(&tok).expect("environment builds");
+        let ids = |bytes: &[u8]| -> Vec<u32> { env.tokenize_bytes(bytes).into_iter().map(u32::from).collect() };
+        let hf_ids = |text: &str| -> Vec<u32> { tok.hf().encode(text, false).unwrap().get_ids().to_vec() };
+
+        assert_eq!(ids(b""), Vec::<u32>::new());
+        assert_eq!(ids(b"<|start|>"), vec![200_022]);
+        assert_eq!(ids(b"<|eot|>"), vec![200_008]);
+        assert_eq!(ids(&[0xFF]), hf_ids("\u{FFFD}"));
+
+        let mut want = hf_ids("A");
+        want.push(200_023);
+        want.extend(hf_ids("B"));
+        assert_eq!(ids(b"A<|message|>B"), want);
     }
 }

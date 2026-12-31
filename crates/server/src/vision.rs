@@ -42,7 +42,7 @@ use std::sync::Arc;
 use crate::template::ChatTemplate;
 
 /// Pixels per side of a vision patch (`patch_size`).
-pub const PATCH: u32 = 16;
+pub const PATCH: u32 = if cfg!(dgx_muse) { 14 } else { 16 };
 /// Patches merged per side into one LLM token (`spatial_merge_size`).
 pub const MERGE: u32 = 2;
 /// Side of the pixel square behind one LLM token: `smart_resize` rounds both
@@ -52,8 +52,9 @@ pub const FACTOR: u32 = PATCH * MERGE;
 /// smaller images are scaled up to it, 64 tokens. The default of [`min_pixels`].
 pub const MIN_PIXELS: u64 = 65_536;
 /// Default size above which an image is made smaller (`max_pixels` of the
-/// checkpoints' preprocessor): 16,384 image tokens.
-pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// checkpoints' preprocessor): 16,384 image tokens. For Muse Glimmer 4,096, and there it is also the largest value
+/// (`vision_muse::MAX_CELLS`).
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = if cfg!(dgx_muse) { 4096 * 28 * 28 } else { 16_777_216 };
 /// The largest image as sent, in pixels. Images are untrusted, and a small file
 /// can claim a huge size; the claim is checked before any pixel is decoded. At
 /// 3 bytes a pixel this is 512 MiB. Pillow refuses above the same number.
@@ -63,11 +64,15 @@ pub const MAX_SOURCE_PIXELS: u64 = 178_956_970;
 /// 1,048,576 tokens stay below it.
 pub const DEFAULT_MAX_DECODED_BYTES: u64 = 4 << 30;
 /// `smart_resize` rejects images whose long side is more than this many times
-/// the short side. The default of [`max_aspect_ratio`].
+/// the short side. The default of [`max_aspect_ratio`]. Muse Glimmer has none ([`longest_ratio`]).
 pub const MAX_ASPECT_RATIO: f64 = 200.0;
 
 /// The smallest resized image in pixels: `DGX_VISION_MIN_PIXELS`, else [`MIN_PIXELS`] (read once).
 pub fn min_pixels() -> u64 {
+    // Muse Glimmer has no smallest size but one token.
+    if cfg!(dgx_muse) {
+        return u64::from(FACTOR * FACTOR);
+    }
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| dgx_model::env_setting("DGX_VISION_MIN_PIXELS", MIN_PIXELS))
 }
@@ -85,7 +90,12 @@ pub const REMOTE_DISABLED: &str =
 /// The start of the 501 message a generation request with an accepted image gets.
 pub const NO_TOWER: &str = "this server's engine has no vision tower";
 
-/// The literal the checkpoint's chat template emits for one image part.
+/// The tokens around a picture in the prompt, and the one that stands for each of its image tokens.
+pub const PICTURE_START: &str = if cfg!(dgx_muse) { "<|image_start|>" } else { "<|vision_start|>" };
+pub const PICTURE_TOKEN: &str = if cfg!(dgx_muse) { "<|patch|>" } else { "<|image_pad|>" };
+pub const PICTURE_END: &str = if cfg!(dgx_muse) { "<|image_end|>" } else { "<|vision_end|>" };
+
+/// The literal the checkpoint's chat template emits for one image part (the Qwen models).
 pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// Server-level image-input settings (`--vision`, `--vision-max-image-pixels`,
@@ -160,6 +170,11 @@ impl VisionConfig {
         anyhow::ensure!(
             self.max_image_pixels >= min,
             "--vision-max-image-pixels must be at least {min} (the smallest resized image), got {}",
+            self.max_image_pixels
+        );
+        anyhow::ensure!(
+            !cfg!(dgx_muse) || self.max_image_pixels <= DEFAULT_MAX_IMAGE_PIXELS,
+            "--vision-max-image-pixels must be at most {DEFAULT_MAX_IMAGE_PIXELS} for Muse Glimmer (4,096 image tokens), got {}",
             self.max_image_pixels
         );
         anyhow::ensure!(self.max_decoded_bytes >= 3 * min, "--vision-max-decoded-bytes must be at least {} (one smallest image)", 3 * min);
@@ -432,6 +447,44 @@ pub fn smart_resize(height: u32, width: u32, factor: u32, min_pixels: u64, max_p
     Ok((out_h as u32, out_w as u32))
 }
 
+/// The cells of [`FACTOR`] x [`FACTOR`] pixels that a picture of Muse Glimmer has at most.
+#[cfg(dgx_muse)]
+fn most_cells(max_pixels: u64) -> u64 {
+    (max_pixels / u64::from(FACTOR * FACTOR)).min(crate::vision_muse::MAX_CELLS)
+}
+
+/// The most pixels of a resized picture at the output limit `max_pixels`, but for rounding.
+pub(crate) fn largest_output(max_pixels: u64) -> u64 {
+    #[cfg(dgx_muse)]
+    return most_cells(max_pixels) * u64::from(FACTOR * FACTOR);
+    #[cfg(not(dgx_muse))]
+    max_pixels
+}
+
+/// The ratio of the sides up to which a picture is accepted where it is made smaller to `max_pixels`: [`max_aspect_ratio`]
+/// itself, or for Muse Glimmer the first ratio that is refused, which follows from its token limit.
+pub fn longest_ratio(max_pixels: u64) -> f64 {
+    #[cfg(dgx_muse)]
+    return crate::vision_muse::longest_ratio(most_cells(max_pixels));
+    #[cfg(not(dgx_muse))]
+    {
+        let _ = max_pixels;
+        max_aspect_ratio()
+    }
+}
+
+/// The size (height, width) that the server's model reads a picture of `height` x `width` pixels at: both sides are
+/// multiples of [`FACTOR`], and the pixels lie between the two limits.
+pub fn resized_size(height: u32, width: u32, min_pixels: u64, max_pixels: u64) -> Result<(u32, u32), String> {
+    #[cfg(not(dgx_muse))]
+    return smart_resize(height, width, FACTOR, min_pixels, max_pixels);
+    #[cfg(dgx_muse)]
+    {
+        let _ = min_pixels; // one token
+        crate::vision_muse::cells(height, width, most_cells(max_pixels)).map(|(rows, columns)| (rows * FACTOR, columns * FACTOR))
+    }
+}
+
 /// LLM tokens of a resized image: one per [`FACTOR`] x [`FACTOR`] pixels.
 pub fn image_tokens(resized_height: u32, resized_width: u32) -> usize {
     (resized_height / FACTOR) as usize * (resized_width / FACTOR) as usize
@@ -442,18 +495,18 @@ pub fn image_tokens(resized_height: u32, resized_width: u32) -> usize {
 /// One accepted image of a request, kept beside its prompt for the tower.
 #[derive(Debug, Clone)]
 pub struct MediaSpan {
-    /// Index in the prompt of the image's first `<|image_pad|>` token (the
-    /// `<|vision_start|>` token is just before it).
+    /// Index in the prompt of the image's first [`PICTURE_TOKEN`] (the
+    /// [`PICTURE_START`] is just before it).
     pub offset: usize,
-    /// `<|image_pad|>` tokens: (resized height / 32) x (resized width / 32).
+    /// Its [`PICTURE_TOKEN`]s: (resized height / [`FACTOR`]) x (resized width / [`FACTOR`]).
     pub tokens: usize,
-    /// (t, h, w) in 16-pixel patches, as the processor's `image_grid_thw`.
+    /// (t, h, w) in patches of [`PATCH`] pixels, as the processor's `image_grid_thw`.
     pub grid_thw: [u32; 3],
     pub format: ImageFormat,
     /// The image as sent: the header's size, before any EXIF rotation.
     pub width: u32,
     pub height: u32,
-    /// After the EXIF orientation and `smart_resize`.
+    /// After the EXIF orientation and [`resized_size`].
     pub resized_width: u32,
     pub resized_height: u32,
     /// SHA-256 of the encoded image bytes. It identifies the input; it is not a
@@ -492,7 +545,7 @@ pub fn parse_image(url: &str, cfg: &VisionConfig) -> Result<MediaSpan, String> {
     }
     // Orientations 5 to 8 swap the sides.
     let (upright_w, upright_h) = if crate::pixels::exif_orientation(&data) >= 5 { (height, width) } else { (width, height) };
-    let (rh, rw) = smart_resize(upright_h, upright_w, FACTOR, min_pixels(), cfg.max_image_pixels)?;
+    let (rh, rw) = resized_size(upright_h, upright_w, min_pixels(), cfg.max_image_pixels)?;
     cfg.check_grid(rh / PATCH, rw / PATCH).map_err(|why| format!("the image is {width}x{height}; resized to {rw}x{rh} it is {why}"))?;
     let digest = sha256(&data);
     Ok(MediaSpan {
@@ -597,6 +650,12 @@ impl VisionTemplate {
         let sentinel = new_sentinel();
         let template = ChatTemplate::from_source(src.replace(IMAGE_PLACEHOLDER, &sentinel))?;
         Ok(Self { template, sentinel })
+    }
+
+    /// For a model whose prompt is built in code: nothing renders with it.
+    #[cfg(dgx_muse)]
+    pub(crate) fn unused() -> anyhow::Result<Self> {
+        Ok(Self { template: ChatTemplate::from_source(String::new())?, sentinel: new_sentinel() })
     }
 }
 
@@ -847,6 +906,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(dgx_muse))]
     fn smart_resize_matches_the_reference() {
         // (height, width) -> (resized height, resized width, tokens), computed
         // with transformers' smart_resize formula (factor 32, min 65,536, max 16,777,216).
@@ -879,19 +939,23 @@ mod tests {
     fn an_image_over_the_limit_is_made_smaller() {
         let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
         let at = parse_image(&data_uri("image/png", &png(4096, 4096)), &cfg).unwrap();
-        assert_eq!((at.tokens, at.grid_thw, at.format), (16_384, [1, 256, 256], ImageFormat::Png));
+        let (tokens, side) = if cfg!(dgx_muse) { (4096, 128) } else { (16_384, 256) };
+        assert_eq!((at.tokens, at.grid_thw, at.format), (tokens, [1, side, side], ImageFormat::Png));
         let s = parse_image(&data_uri("image/png", &png(8000, 6000)), &cfg).unwrap();
-        assert_eq!((s.width, s.height, s.resized_width, s.resized_height, s.tokens), (8000, 6000, 4704, 3520, 16170));
+        let (w, h, tokens) = if cfg!(dgx_muse) { (73 * 28, 55 * 28, 4015) } else { (4704, 3520, 16170) };
+        assert_eq!((s.width, s.height, s.resized_width, s.resized_height, s.tokens), (8000, 6000, w, h, tokens));
         // A limit of the server's own.
         let small = VisionConfig { enabled: true, max_image_pixels: 1_000_000, ..VisionConfig::default() };
         let s = parse_image(&data_uri("image/png", &png(1001, 1000)), &small).unwrap();
-        assert_eq!((s.resized_width, s.resized_height, s.tokens), (992, 992, 961));
+        let (side, tokens) = if cfg!(dgx_muse) { (980, 1225) } else { (992, 961) };
+        assert_eq!((s.resized_width, s.resized_height, s.tokens), (side, side, tokens));
     }
 
     #[test]
     fn an_image_too_large_to_decode_is_refused_from_its_header() {
         let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
-        assert!(parse_image(&data_uri("image/png", &png(17_895_697, 10)), &cfg).unwrap_err().contains("aspect ratio"), "at the limit: the next check answers");
+        let next = if cfg!(dgx_muse) { "too long and narrow" } else { "aspect ratio" };
+        assert!(parse_image(&data_uri("image/png", &png(17_895_697, 10)), &cfg).unwrap_err().contains(next), "at the limit: the next check answers");
         let e = parse_image(&data_uri("image/png", &png(13_378, 13_378)), &cfg).unwrap_err();
         assert!(e.contains("13378x13378 (178970884 pixels)") && e.contains("178956970"), "{e}");
         assert!(parse_image(&data_uri("image/png", &png(13_377, 13_377)), &cfg).is_ok());
@@ -901,7 +965,8 @@ mod tests {
     fn decoded_bytes_count_the_larger_size_and_the_limit_is_exact() {
         let cfg = VisionConfig { enabled: true, max_decoded_bytes: 3 * 65_536, ..VisionConfig::default() };
         let bytes = |w, h| parse_image(&data_uri("image/png", &png(w, h)), &cfg).unwrap().decoded_bytes();
-        assert_eq!(bytes(1, 1), 3 * 65_536, "scaled up to 256x256");
+        let smallest = if cfg!(dgx_muse) { 28 * 28 } else { 256 * 256 };
+        assert_eq!(bytes(1, 1), 3 * smallest, "scaled up to the smallest size");
         assert_eq!(bytes(8000, 6000), 3 * 48_000_000, "as sent, before it is made smaller");
         assert_eq!(check_decoded_bytes(3 * 65_536, &cfg), None);
         assert!(check_decoded_bytes(3 * 65_536 + 1, &cfg).unwrap().contains("more than 196608 bytes as pixels"));
@@ -914,8 +979,9 @@ mod tests {
         let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
         let bytes = jpeg(1920, 1080, 0xC0);
         let s = parse_image(&data_uri("image/jpeg", &bytes), &cfg).unwrap();
-        assert_eq!((s.width, s.height, s.resized_width, s.resized_height), (1920, 1080, 1920, 1088));
-        assert_eq!((s.tokens, s.grid_thw), (2040, [1, 68, 120]));
+        let (w, h, tokens, grid) = if cfg!(dgx_muse) { (69 * 28, 39 * 28, 2691, [1, 78, 138]) } else { (1920, 1088, 2040, [1, 68, 120]) };
+        assert_eq!((s.width, s.height, s.resized_width, s.resized_height), (1920, 1080, w, h));
+        assert_eq!((s.tokens, s.grid_thw), (tokens, grid));
         assert_eq!(s.digest, sha256(&bytes));
         assert_eq!(&*s.data, &bytes[..]);
         assert_eq!(s.digest_hex().len(), 64);
@@ -937,9 +1003,10 @@ mod tests {
         let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
         for orientation in 1..=8 {
             let s = parse_image(&data_uri("image/jpeg", &turned_jpeg(1920, 1080, orientation)), &cfg).unwrap();
-            let (grid, resized) = if orientation < 5 { ([1, 68, 120], (1920, 1088)) } else { ([1, 120, 68], (1088, 1920)) };
+            let ((short, long), size, tokens) = if cfg!(dgx_muse) { ((78, 138), (1932, 1092), 2691) } else { ((68, 120), (1920, 1088), 2040) };
+            let (grid, resized) = if orientation < 5 { ([1, short, long], size) } else { ([1, long, short], (size.1, size.0)) };
             assert_eq!((s.grid_thw, (s.resized_width, s.resized_height)), (grid, resized), "orientation {orientation}");
-            assert_eq!((s.width, s.height, s.tokens), (1920, 1080, 2040), "orientation {orientation}");
+            assert_eq!((s.width, s.height, s.tokens), (1920, 1080, tokens), "orientation {orientation}");
         }
     }
 
@@ -958,7 +1025,7 @@ mod tests {
     fn config_flags_and_validation() {
         let mut c = VisionConfig::default();
         assert!(!c.enabled);
-        assert_eq!((c.max_image_pixels, c.max_decoded_bytes, c.max_image_tokens()), (16_777_216, 4_294_967_296, 16_384));
+        assert_eq!((c.max_image_pixels, c.max_decoded_bytes, c.max_image_tokens()), if cfg!(dgx_muse) { (3_211_264, 4_294_967_296, 4096) } else { (16_777_216, 4_294_967_296, 16_384) });
         assert!(c.parse_flag("--vision", || unreachable!()).unwrap());
         assert!(c.parse_flag("--vision-max-image-pixels", || Ok("1000000".into())).unwrap());
         assert!(c.parse_flag("--vision-max-decoded-bytes", || Ok("2000000".into())).unwrap());
@@ -966,8 +1033,12 @@ mod tests {
         assert_eq!(c, VisionConfig { enabled: true, max_image_pixels: 1_000_000, max_decoded_bytes: 2_000_000 });
         assert!(c.parse_flag("--vision-max-decoded-bytes", || Ok("x".into())).is_err());
         c.validate().unwrap();
-        assert!(VisionConfig { max_image_pixels: 65_535, ..c }.validate().is_err());
-        assert!(VisionConfig { max_decoded_bytes: 196_607, ..c }.validate().is_err());
+        let smallest = if cfg!(dgx_muse) { 784 } else { 65_536 };
+        assert!(VisionConfig { max_image_pixels: smallest - 1, ..c }.validate().is_err());
+        assert!(VisionConfig { max_decoded_bytes: 3 * smallest - 1, ..c }.validate().is_err());
+        VisionConfig { max_image_pixels: DEFAULT_MAX_IMAGE_PIXELS, max_decoded_bytes: 1 << 32, ..c }.validate().unwrap();
+        let larger = VisionConfig { max_image_pixels: DEFAULT_MAX_IMAGE_PIXELS + 1, max_decoded_bytes: 1 << 32, ..c };
+        assert_eq!(larger.validate().is_err(), cfg!(dgx_muse), "Muse Glimmer reads no larger pictures");
     }
 
     #[test]
@@ -1021,6 +1092,7 @@ mod host_bytes_tests {
 }
 
 #[cfg(test)]
+#[cfg(not(dgx_muse))]
 mod resize_spec_tests {
     use super::*;
 

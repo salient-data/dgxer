@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Function, HostBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 use dgx_spec::sample::*;
 
 // ---- inputs and launch --------------------------------------------------------
@@ -57,7 +57,7 @@ struct Gpu {
 
 fn gpu() -> Gpu {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     Gpu {
         prep: module.function(names::SAMPLE_PREP).unwrap(),
         accept: module.function(names::SAMPLE_ACCEPT).unwrap(),
@@ -884,7 +884,7 @@ fn inputs_written_late_by_the_kernel_before_are_read_in_full() {
     const INPUTS: [&str; 5] = ["seqs", "row_seq", "cand_logit", "cand_id", "rows"];
     const ROWS: usize = 4;
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let f = |n| module.function(n).unwrap();
     let (prep, accept, late, early) = (f(names::SAMPLE_PREP), f(names::SAMPLE_ACCEPT), f(names::LATE_COPY_U32), f(names::EARLY_COPY_U32));
     let stream = Stream::new(&ctx).unwrap();

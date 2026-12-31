@@ -361,6 +361,32 @@ done
 serve_dry env MODEL_REV="$FP4" DENSE_PRECISION=bf16 >/dev/null; (( $? == 3 )) || bad="$bad bf16-of-fp4-local-accepted"
 if [[ -z "$bad" ]]; then pass T15 "all three Qwen4 revisions start the Qwen4 server"; else fail T15 "wrong server or model name:$bad"; fi
 
+# --- T15b: a container that already has the name ------------------------------------------------------------------------
+# A stub docker holds one stopped container: dgxer's own goes by its id, one without the label stays and stops the start.
+B15="$TMP/b15"; mkdir -p "$B15"; bad=""
+cat > "$B15/docker" <<'STUB'
+#!/usr/bin/env bash
+B="$(dirname "$0")"; echo "docker $*" >> "$B/calls.log"
+case "$1 $2" in
+  "ps -a") case "$(cat "$B/mode")" in own) echo "0123abcd qwen4" ;; foreign) echo "4567cdef " ;; esac ;;
+  "ps --format") [[ -e "$B/started" ]] && echo "$(cat "$B/started") Up 1 second" ;;
+  "run -d") for ((i = 1; i < $#; i++)); do [[ "${!i}" == --name ]] && { j=$((i + 1)); echo "${!j}" > "$B/started"; }; done ;;
+esac
+exit 0
+STUB
+chmod +x "$B15/docker"
+for m in own foreign none; do
+  rm -f "$B15/calls.log" "$B15/started"; echo "$m" > "$B15/mode"
+  o15="$(PATH="$B15:/usr/bin:/bin" MODEL_HOST="$FX/hub" MODEL_REV="$NEW4" IMAGE=dgxer-engine:test ENGINE=mock PORT="$((20000 + RANDOM % 9000))" bash "$SERVE" 2>&1)"; rc=$?
+  c15="$(cat "$B15/calls.log")"
+  case "$m" in
+    own) (( rc == 0 )) && grep -qx 'docker rm 0123abcd' <<<"$c15" && grep -q '^docker run -d' <<<"$c15" ;;
+    foreign) (( rc == 2 )) && [[ "$o15" == *"is not dgxer's"* ]] && ! grep -q '^docker r' <<<"$c15" ;;
+    none) (( rc == 0 )) && ! grep -q '^docker rm' <<<"$c15" ;;
+  esac || bad="$bad $m (rc $rc: $o15)"
+done
+if [[ -z "$bad" ]]; then pass T15b "a stopped container of the same name is removed only when it is dgxer's"; else fail T15b "$bad"; fi
+
 # --- T16: a step that fails or is stopped ----------------------------------------------------------------------------
 # A small copy of the tools with a manifest of tiny files, and a docker that plays the image: B16 holds its files.
 A16="$TMP/t16"; B16="$TMP/b16"; H16="$TMP/h16/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/$NEW4"; O16="$TMP/o16"; P16="$O16/packed/qwen4-35b-nvidia-${NEW4:0:8}.dgxw"
@@ -419,6 +445,34 @@ else
   rm "$B16/verify"; N16="$(prep16)"; N16_RC=$?; want16 0 hub-ok
   if [[ -z "$bad" ]]; then pass T16 "a failed step leaves no marker and no bad pack, and names the right reason"; else fail T16 "$bad"; fi
 
+  # --- T16b: a finished pack and another packer, on a disk with too little room for a second pack ----------------------
+  # After an update the packer is another one. A released pack counts as written: it is hashed before the disk is looked
+  # at. Every other pack still has to be written, so the disk check stops the run and the pack stays as it is.
+  bad=""; other() { sed -i 's/^image .*/image dgx-weights sha256:another/' "$O16/prepare/pack.done"; }
+  release16() { printf 'qwen4\t%s\t%s\t%s\ttest\n' "${P16##*/}" "$(sha256sum < "$1" | cut -c1-64)" "$(stat -c %s "$1")" > "$A16/tools/weights/packs.tsv"; }
+  has16() { grep -qF -- "$1" <<<"$N16" || bad="$bad [$2: no '$1']"; }
+  cp "$A16/tools/weights/packs.tsv" "$TMP/packs16"; echo 1000000 > "$B16/avail"; release16 "$B16/good"
+  other; was="$(stat -c '%i %Y %s' "$P16")"; : > "$B16/calls.log"
+  N16="$(prep16 --dry-run)"; N16_RC=$?; want16 0 dry-other-packer; has16 'a real run hashes' dry-other-packer
+  grep -q sha256:another "$O16/prepare/pack.done" || bad="$bad dry-run-changed-the-marker"
+  N16="$(prep16)"; N16_RC=$?; want16 0 released; has16 'is the released pack' released; has16 'disk: 0.0 GiB still to write' released
+  has16 'step pack: done earlier, skipped' released; [[ "$(stat -c '%i %Y %s' "$P16")" == "$was" ]] || bad="$bad released:touched"
+  ! grep -q ' cold ' "$B16/calls.log" || bad="$bad released:packed"
+  # A listed pack that is damaged: the size is right, the content is not.
+  other; cp "$B16/bad" "$P16"; N16="$(prep16)"; N16_RC=$?; want16 4 damaged; has16 'not enough free disk' damaged
+  (( $(grep -c 'hashing the pack' <<<"$N16") == 1 )) || bad="$bad damaged:hashed-not-once"
+  echo 100000000000 > "$B16/avail"; N16="$(prep16)"; N16_RC=$?; want16 0 damaged-with-room; cmp -s "$P16" "$B16/good" || bad="$bad damaged:not-packed-again"
+  (( $(grep -c 'hashing the pack' <<<"$N16") == 1 )) || bad="$bad damaged-with-room:hashed-not-once"
+  # A listed pack of the wrong size, and a pack that no list names.
+  echo 1000000 > "$B16/avail"; other; head -c 100 "$B16/good" > "$P16"; N16="$(prep16)"; N16_RC=$?; want16 4 wrong-size; has16 'not enough free disk' wrong-size
+  cp "$B16/good" "$P16"; other; : > "$A16/tools/weights/packs.tsv"; N16="$(prep16)"; N16_RC=$?; want16 4 not-listed; has16 'not enough free disk' not-listed
+  release16 "$B16/good"; N16="$(prep16 --redo pack)"; N16_RC=$?; want16 4 redo; has16 'not enough free disk' redo
+  # A first preparation stops on too little disk, in a dry run too.
+  mv "$O16" "$O16.kept"; for x in --dry-run ""; do N16="$(prep16 $x)"; N16_RC=$?; want16 4 "first${x}"; has16 'not enough free disk' "first${x}"; done
+  rm -r "${O16:?}"; mv "$O16.kept" "$O16"; cp "$TMP/packs16" "$A16/tools/weights/packs.tsv"; echo 100000000000 > "$B16/avail"
+  N16="$(prep16 --redo pack)"; N16_RC=$?; want16 0 back
+  if [[ -z "$bad" ]]; then pass T16b "another packer: a released pack needs no disk; a damaged, short, unlisted or missing one does"; else fail T16b "$bad"; fi
+
   # --- T17: stopped during the pack, for each signal; then the leftover does not count against the disk ----------------
   bad=""
   for sig in INT TERM HUP; do
@@ -442,6 +496,85 @@ else
   N16="$(prep16)"; N16_RC=$?; want16 0 after-stop; cmp -s "$P16" "$B16/good" || bad="$bad no-pack-after-stop"
   if [[ -z "$bad" ]]; then pass T17 "a stopped preparation removes its container, frees the lock, and the next run makes room and goes on"; else fail T17 "$bad"; fi
 fi
+
+# --- T18: --checkpoint muse, native: two packs from two repositories --------------------------------------------------
+# A scratch tree with small manifests, and a stand-in for Muse's packer. It writes FILE.part and renames it, prints the
+# packer's line, and fails as $A18/fault says: at the checkpoint's or the drafter's pack, or without its line.
+A18="$TMP/a18" O18="$TMP/o18" H18="$TMP/h18"
+MR=10be8b0abc62ea899ac715f7d9ad29517b203604 DR=29586efd3008f8df8f0c6fd573ec283e3cd85e43
+MS="$H18/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4/snapshots/$MR" DS="$H18/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant/snapshots/$DR"
+MP="$O18/packed/muse-glimmer-1.5-30b-10be8b0a.dgxw" DP="$O18/packed/muse-glimmer-1.5-30b-drafter-29586efd.dgxw"
+mkdir -p "$A18/tools/weights" "$MS" "$DS"
+cp "$PREP" "$ROOT/tools/csf_decode.py" "$A18/tools/"; cp "$ROOT/tools/weights/packs.tsv" "$A18/tools/weights/"
+echo model > "$MS/config.json"; echo draft > "$DS/config.json"
+row18() { printf 'hub\tconfig.json\t%s\t%s\npacked\t%s\t-\t-\n' "$(stat -c %s "$1/config.json")" "$(sha256sum < "$1/config.json" | cut -c1-64)" "$2"; }
+row18 "$MS" "${MP##*/}" > "$A18/tools/weights/muse-10be8b0a.manifest"
+row18 "$DS" "${DP##*/}" > "$A18/tools/weights/muse-drafter-29586efd.manifest"
+cat > "$A18/packer" <<'STUB'
+#!/usr/bin/env bash
+A="$(dirname "$0")"; echo "$*" >> "$A/calls.log"; fault="$(cat "$A/fault" 2>/dev/null)"
+[[ "$1" == write ]] || exit 64
+kind=model; [[ "${4:-}" != --drafter ]] || kind=drafter
+rev="${2##*/}"; [[ "$fault" != "$kind-revision" ]] || rev="${rev//8/9}"
+{ printf 'DGXW0001\3\0\0\0\1\0\0\0%s' "$rev"; head -c 40 /dev/zero; echo "$kind"; } > "$3.part"
+[[ "$fault" != "$kind" ]] || { echo "MUSE PACK write: FAILED: stand-in" >&2; exit 1; }
+mv "$3.part" "$3"
+[[ "$fault" == "$kind-silent" ]] || echo "MUSE PACK write: OK: 1 tensors, 1 entries, 9 bytes in 0.1 s, revision ${2##*/}"
+STUB
+chmod +x "$A18/packer"
+prep18() { PATH="$TMP/bin:$PATH" HF_HUB_CACHE="$H18" XDG_STATE_HOME="$TMP/s18" bash "$A18/tools/prepare-weights.sh" --checkpoint muse --native --weights-bin "$A18/packer" --out "$O18" "$@" 2>&1; }
+# want18 RC NAME: the last run ended with it.
+want18() { (( N18_RC == $1 )) || bad="$bad [$2: exit $N18_RC, want $1: $(tail -2 <<<"$N18" | tr '\n' '|')]"; }
+bad=""
+N18="$(prep18 --dry-run)"; N18_RC=$?; want18 0 dry; [[ ! -e "$O18" ]] || bad="$bad dry-run-wrote"
+# The drafter's pack fails: no weights.env, although the model's pack is there. The next run packs the drafter only.
+echo drafter > "$A18/fault"; N18="$(prep18)"; N18_RC=$?; want18 5 drafter-fails
+[[ -f "$MP" && ! -e "$DP" && ! -e "$O18/weights.env" ]] || bad="$bad half-a-preparation-counts"
+[[ -f "$DP.partial.part" ]] || bad="$bad no-leftover-to-test"
+rm "$A18/fault"; : > "$A18/calls.log"; N18="$(prep18)"; N18_RC=$?; want18 0 goes-on
+[[ "$(cat "$A18/calls.log")" == "write $DS $DP.partial --drafter" ]] || bad="$bad packed-again:$(tr '\n' '|' < "$A18/calls.log")"
+[[ -f "$DP" && ! -e "$DP.partial.part" ]] || bad="$bad leftover-stays"
+for l in "MODEL_HOST=${MS%/snapshots/*}" "MODEL_REV=$MR" "PACKED=$MP" "DRAFTER_HOST=${DS%/snapshots/*}" "DRAFTER_REV=$DR" "DRAFTER_PACKED=$DP" TOKENIZER= CHAT_TEMPLATE= DGX_PLE_ROWS= DENSE_PRECISION=; do
+  grep -qxF -- "$l" "$O18/weights.env" || bad="$bad no'$l'"
+done
+grep -qx "revision $DR" "$O18/prepare/drafter-pack.done" && grep -qx "revision $MR" "$O18/prepare/pack.done" || bad="$bad markers"
+: > "$A18/calls.log"; N18="$(prep18)"; N18_RC=$?; want18 0 again; [[ ! -s "$A18/calls.log" ]] || bad="$bad packed-a-third-time"
+# A lost drafter pack is written again; the model's stays.
+rm "$DP"; N18="$(prep18)"; N18_RC=$?; want18 0 lost; [[ -f "$DP" && "$(wc -l < "$A18/calls.log")" == 1 ]] || bad="$bad lost-drafter"
+# Another packer: packs that the list names stay, each hashed under its own name; the released list names both real ones.
+for x in "pack.done $MP" "drafter-pack.done $DP"; do sed -i 's/^image .*/image dgx-weights sha256:another/' "$O18/prepare/${x%% *}"
+  printf 'muse\t%s\t%s\t-\ttest\n' "${x##*/}" "$(sha256sum < "${x#* }" | cut -c1-64)"; done > "$A18/tools/weights/packs.tsv"
+: > "$A18/calls.log"; N18="$(prep18)"; N18_RC=$?; want18 0 listed; [[ ! -s "$A18/calls.log" ]] || bad="$bad listed-packed-again"
+(( $(grep -c 'is the released pack' <<<"$N18") == 2 )) || bad="$bad listed-not-both"
+for x in "$MP" "$DP"; do awk -F'\t' -v f="${x##*/}" '$1 == "muse" && $2 == f && $3 ~ /^[0-9a-f]+$/ && length($3) == 64 {n++} END {exit n != 1}' "$ROOT/tools/weights/packs.tsv" || bad="$bad no-row-for-${x##*/}"; done
+# A packer that does not say OK, or writes another revision, does not replace the good pack.
+for f in model-silent drafter-silent model-revision drafter-revision; do
+  s=pack p="$MP"; [[ "$f" == model* ]] || s=drafter-pack p="$DP"
+  was="$(stat -c %i "$p")"; echo "$f" > "$A18/fault"; N18="$(prep18 --redo "$s")"; N18_RC=$?; want18 5 "$f"
+  [[ "$(stat -c %i "$p")" == "$was" ]] || bad="$bad $f:replaced"
+  rm "$A18/fault"; N18="$(prep18)"; N18_RC=$?; want18 0 "after-$f"
+done
+if [[ -z "$bad" ]]; then pass T18 "muse packs the model and its drafter, goes on after a stop, and names both only when both are whole"; else fail T18 "$bad"; fi
+
+# --- T19: muse without its drafter, with a wrong one, and in the container ---------------------------------------------
+bad=""
+echo wrong > "$DS/config.json"; N18="$(prep18 --redo drafter-verify)"; N18_RC=$?; want18 5 wrong-content; grep -q 'download it again' <<<"$N18" || bad="$bad no-download-again"
+echo "too long" > "$DS/config.json"; N18="$(prep18)"; N18_RC=$?; want18 4 wrong-size; grep -q "the drafter's config.json" <<<"$N18" || bad="$bad does-not-name-the-drafter"
+echo draft > "$DS/config.json"; mv "$DS" "$DS.away"; N18="$(prep18)"; N18_RC=$?; want18 3 no-drafter
+grep -qF "(hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --revision $DR)" <<<"$N18" || bad="$bad no-download-hint"
+mv "$DS.away" "$DS"
+N18="$(prep18 --drafter-hub "$MS")"; N18_RC=$?; want18 3 model-as-drafter
+N18="$(prep18 --drafter-revision "$MR")"; N18_RC=$?; want18 64 another-revision
+N18="$(prep18 --drafter-revision "$DR")"; N18_RC=$?; want18 0 its-revision
+N18="$(PATH="$TMP/bin:$PATH" HF_HUB_CACHE="$H18" bash "$A18/tools/prepare-weights.sh" --checkpoint muse --image dgxer:test --out "$TMP/o19" --dry-run 2>&1)"; N18_RC=$?; want18 0 container-dry
+for l in "/drafter:ro" "--runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --entrypoint /opt/dgxer/muse/dgx-weights dgxer:test write /hub/snapshots/$MR /out/packed/${MP##*/}.partial" \
+         "write /drafter/snapshots/$DR /out/packed/${DP##*/}.partial --drafter"; do
+  grep -qF -- "$l" <<<"$N18" || bad="$bad no'$l'"
+done
+! grep -q -- '--gpus' <<<"$N18" || bad="$bad takes-the-GPU"
+mkdir -p "$FX/hub/snapshots/$MR"; : > "$FX/hub/snapshots/$MR/config.json"
+S19="$(serve_dry env MODEL_REV="$MR")"; (( $? == 3 )) && grep -q 'dgxer start --recipe muse-nvfp4' <<<"$S19" || bad="$bad serve-engine-takes-muse"
+if [[ -z "$bad" ]]; then pass T19 "muse names a missing or wrong drafter, packs without the GPU, and serve-engine.sh refuses it"; else fail T19 "$bad"; fi
 
 (( SKIPPED == 0 )) || echo "$SKIPPED tests skipped, see above; most need the Qwen4 snapshot (Q4_SNAP)"
 exit "$FAILED"

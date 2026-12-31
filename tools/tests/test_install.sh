@@ -210,7 +210,7 @@ check() {
 		set -- "$par" -c '/bin/sh "$0" "$@"; rc=$?; exit $rc' "${SCRIPT:-$INSTALL}" "$@"
 	elif [ -n "${PIPE:-}" ]; then
 		# As `curl ... | sh -s -- ARGS`: the script arrives on stdin.
-		set -- /bin/sh -c 'cat "$0" | /bin/sh -s -- "$@"' "${SCRIPT:-$INSTALL}" "$@"
+		set -- /bin/sh -c 'cat "$0" | '"${RUN:-/bin/sh}"' -s -- "$@"' "${SCRIPT:-$INSTALL}" "$@"
 	else
 		# shellcheck disable=SC2086 # RUN may be "busybox ash"
 		set -- ${RUN:-/bin/sh} "${SCRIPT:-$INSTALL}" "$@"
@@ -253,6 +253,7 @@ check dry-qwen38-prefix 0 --dry-run --from-source --model=qwen38 --prefix "$WORK
 # (busybox ash is not used: it runs its own df, awk and uname applets ahead of PATH, so the stubs do not apply.)
 (RUN="/bin/bash --posix" GOLD=dry-default check dry-default-bash-posix 0 --dry-run --from-source)
 (PIPE=1 GOLD=dry-default check dry-default-piped 0 --dry-run --from-source)
+(PIPE=1 RUN=/bin/bash GOLD=dry-default check dry-default-piped-bash 0 --dry-run --from-source)
 check help 0 --help
 (NO_STUBS=cargo check dry-no-rust-yes 0 --dry-run --from-source --yes)
 (NO_STUBS=cargo check dry-no-rust-ask 0 --dry-run --from-source)
@@ -276,6 +277,11 @@ check help 0 --help
 check refuse-unknown-version 1 --dry-run --version v9.9.9
 check refuse-bad-version 1 --dry-run --version 1.2
 check refuse-bad-model 1 --dry-run --from-source --model qwen5
+check refuse-model-list 1 --dry-run --from-source --model qwen4,,muse
+check refuse-muse-early 1 --dry-run --from-source --model qwen4,muse --version v1.12.2
+(GOLD=dry-both-v1.1 check dry-list-is-both 0 --dry-run --from-source --model qwen38,qwen4 --version v1.1)
+(SCRIPT=$SCRIPT_C STUB_TAG_SHA=$C2 check dry-muse 0 --dry-run --from-source --model muse)
+(SCRIPT=$SCRIPT_C STUB_TAG_SHA=$C2 STUB_DISK_KB=30408704 check refuse-disk-29g-three 1 --dry-run --from-source --model muse,qwen4,qwen38)
 check refuse-relative-prefix 1 --dry-run --prefix opt
 check refuse-unknown-option 1 --dry-run --force
 check refuse-both-kinds 1 --dry-run --container --from-source
@@ -329,11 +335,14 @@ clone)
 	for a; do dest=$a; done
 	tag=; prev=
 	for a; do [ "$prev" = --branch ] && tag=$a; prev=$a; done
-	case "$tag" in v1.12.2) s=6cecea46b6487dceb9d446c4fbb67722d9c078b2 ;; v1.12.1) s=ed6f87728e5ca40cfb9e510db146a37ec164ef67 ;; v1.12) s=ae84916a1b45e6476e6b58bcddec8117182f6607 ;; v1.11) s=248c7682cd54588639f2f30bbb12e11ac7cd7003 ;; v1.10) s=592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f ;; v1.9) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; v1.8) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; v1.7) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; v1.6) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; v1.5) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; v1.4) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; v1.3) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; v1.2) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; v1.1.1) s=a491300bdb06bb209f59301f891763befed982a7 ;; v1.1) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
+	case "$tag" in v1.12.2) s=6cecea46b6487dceb9d446c4fbb67722d9c078b2 ;; v1.12.1) s=ed6f87728e5ca40cfb9e510db146a37ec164ef67 ;; v1.12) s=ae84916a1b45e6476e6b58bcddec8117182f6607 ;; v1.11) s=248c7682cd54588639f2f30bbb12e11ac7cd7003 ;; v1.10) s=592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f ;; v1.9) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; v1.8) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; v1.7) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; v1.6) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; v1.5) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; v1.4) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; v1.3) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; v1.2) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; v1.1.1) s=a491300bdb06bb209f59301f891763befed982a7 ;; v1.1) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; *v90.2*) s=2222222222222222222222222222222222222222 ;; esac
 	[ -z "${STUB_CLONE_CUT:-}" ] || { mkdir -p "$dest/.git"; echo "fatal: early EOF" >&2; exit 128; }
-	mkdir -p "$dest/.git" && echo "${STUB_CLONE_SHA:-$s}" > "$dest/.git/HEAD_SHA" && echo "$tag" > "$dest/TAG" ;;
+	mkdir -p "$dest/.git" && echo "${STUB_CLONE_SHA:-$s}" > "$dest/.git/HEAD_SHA" && echo "$tag" > "$dest/TAG"
+	# A case can put files of a source tree beside the stubs.
+	tree=$(dirname "$0")/../tree
+	[ ! -d "$tree" ] || cp -r "$tree/." "$dest/" ;;
 ls-remote)
-	case "$3" in *v1.12.2*) s=6cecea46b6487dceb9d446c4fbb67722d9c078b2 ;; *v1.12.1*) s=ed6f87728e5ca40cfb9e510db146a37ec164ef67 ;; *v1.12*) s=ae84916a1b45e6476e6b58bcddec8117182f6607 ;; *v1.11*) s=248c7682cd54588639f2f30bbb12e11ac7cd7003 ;; *v1.10*) s=592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f ;; *v1.9*) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; *v1.8*) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; *v1.7*) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; *v1.6*) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; *v1.5*) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; *v1.4*) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; esac
+	case "$3" in *v1.12.2*) s=6cecea46b6487dceb9d446c4fbb67722d9c078b2 ;; *v1.12.1*) s=ed6f87728e5ca40cfb9e510db146a37ec164ef67 ;; *v1.12*) s=ae84916a1b45e6476e6b58bcddec8117182f6607 ;; *v1.11*) s=248c7682cd54588639f2f30bbb12e11ac7cd7003 ;; *v1.10*) s=592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f ;; *v1.9*) s=5681f96f5155d06c219d7b0e48f93baf9984b213 ;; *v1.8*) s=b4c731ed8ca311820eebd375bbfc9ca8056fdb04 ;; *v1.7*) s=6a3cf90e53f48bcfb5ed610ef09803a38edbb7b1 ;; *v1.6*) s=9e86cfeb338d237b3b32907f4de5d382de1c3ece ;; *v1.5*) s=1c56acf3e7306bd2e6d2d492a0b13730a98c26c2 ;; *v1.4*) s=d8b9849974ac3b765f54d24f7421db54b3e03b9a ;; *v1.3*) s=8cadef71872322302236dd9384dade296c2fd7d6 ;; *v1.2*) s=aa77e41c8a2ed93b42b8e0eb3d4e6f3f28c98608 ;; *v1.1.1*) s=a491300bdb06bb209f59301f891763befed982a7 ;; *v1.1*) s=e3aeffeffb48cfc2a7e9b46fae9923489c6f9973 ;; *v90.2*) s=2222222222222222222222222222222222222222 ;; esac
 	printf '%s\t%s\n' "$s" "$3" ;;
 esac
 STUB
@@ -490,6 +499,20 @@ if real real-uninstall-weights 0 --yes --uninstall; then
 fi
 rm -rf "$S" "$R/home/.local/share/dgxer-weights-qwen4" "$R/home/.config"
 
+# A source tree with this repository's lists of programs: Muse has a packer of its own, the Qwen models keep theirs.
+mkdir -p "$R/tree/tools"
+cp "$ROOT"/tools/install-bins*.txt "$R/tree/tools/"
+if (SCRIPT=$SCRIPT_C real real-muse 0 --yes --from-source --version $T2 --model qwen4,muse); then
+	expect real-muse-packer runs_as "$B/dgx-weights-muse" "muse_pack model=muse tag=$T2"
+	expect real-muse-server runs_as "$B/dgx-serve-cuda-muse" "dgx-serve-cuda model=muse tag=$T2"
+	expect real-muse-qwen4-packer runs_as "$B/dgx-weights-qwen4" "weights model=qwen4 tag=$T2"
+	expect real-muse-builds test "$(grep -c 'DGX_MODEL=muse$' "$R/log")" = "$(grep -cE '^(bin|example) ' "$ROOT/tools/install-bins-muse.txt")"
+	expect real-muse-no-leftovers no_leftovers
+fi
+# Installers before v1.13 read four words a line and take the rest of the line into the fourth.
+expect bins-four-words test -z "$(awk '!/^#/ && NF && NF != 4' "$ROOT"/tools/install-bins*.txt)"
+rm -rf "$S" "$R/tree"
+
 # A dry run makes no stage directory, so it removes none. This one stops after build_model has named its stage (the
 # prefix holds a space), and the stage of an earlier run stays.
 kept="$R/a b/share/dgxer/versions/v1.1/.stage-qwen4"
@@ -505,6 +528,7 @@ SCRIPT=$SCRIPT_C
 IMG1=$REPO@$D1 IMG2=$REPO@$D2
 check ctr-dry-default 0 --dry-run
 (PIPE=1 GOLD=ctr-dry-default check ctr-dry-default-piped 0 --dry-run)
+(PIPE=1 RUN=/bin/bash GOLD=ctr-dry-default check ctr-dry-default-piped-bash 0 --dry-run)
 (RUN="/bin/bash --posix" GOLD=ctr-dry-default check ctr-dry-default-bash-posix 0 --dry-run)
 (DOCKER_HAS=$IMG2 check ctr-dry-image-here 0 --dry-run)
 check ctr-dry-model-note 0 --dry-run --model both
@@ -820,6 +844,15 @@ while [ "$i" -lt "$lines" ]; do
 	i=$((i + 1))
 done
 if [ "$cut_bad" = 0 ]; then pass "truncated-download ($((lines - 1)) cut points)"; else bad truncated-download "$cut_bad cut points ran something"; fi
+
+# The whole file parses in every shell that people pipe it into. Bash counts too, and without --posix: only then does
+# bash refuse a single apostrophe in "${x:-...}". The control is that line.
+parses() { "$1" -n "$2" 2>/dev/null; }
+printf '%s\n' 'x=' 'echo "${x:-Docker'"'"'s directory}"' >"$WORK/apostrophe.sh"
+for s in /bin/sh /usr/bin/dash /bin/bash; do
+	if parses "$s" "$INSTALL"; then pass "parses-$s"; else bad "parses-$s" "$("$s" -n "$INSTALL" 2>&1 | head -2)"; fi
+done
+if parses /bin/bash "$WORK/apostrophe.sh"; then bad parses-control "bash accepted the planted line"; else pass parses-control; fi
 
 # Optional: the real tags on the public repo still point to the pinned commits.
 if [ "$LIVE" = 1 ]; then

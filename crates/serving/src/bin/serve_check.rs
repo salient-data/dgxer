@@ -52,12 +52,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+#[cfg(dgx_muse)]
+extern crate dgx_muse as dgx_engine;
 use dgx_engine::Options;
 use dgx_server::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, RequestHandle, SamplingParams};
 use dgx_serving::{CudaEngine, WorkerConfig};
 
+#[cfg(not(dgx_muse))]
 #[path = "../../../engine/src/bin/common/load.rs"]
 mod load;
+#[cfg(dgx_muse)]
+use dgx_engine::load;
 
 fn arg<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> T {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)

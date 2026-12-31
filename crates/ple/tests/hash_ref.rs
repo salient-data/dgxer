@@ -8,6 +8,8 @@
 //!
 //! Without the fixture the tests skip unless `DGX_REQUIRE_FIXTURES=1`; the checkpoint test also skips without a
 //! checkpoint.
+// A table that Muse Glimmer does not have.
+#![cfg(not(dgx_muse))]
 
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_ple::{CONTEXT_LEN, NUM_HEADS, NgramHasher};

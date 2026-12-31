@@ -9,6 +9,9 @@ pub mod prefix;
 pub mod quantum;
 pub mod sched;
 
+#[cfg(test)]
+mod protected_tests;
+
 pub use lane::{DEFAULT_LANES, LaneOp, LaneParams, LaneResources, LaneState, LaneTable, MAX_LANES, Mailbox};
 pub use pool::{RefPool, SlotPool};
 pub use prefix::{BLOCK, Hit, PrefixCache, SNAP_EVERY};

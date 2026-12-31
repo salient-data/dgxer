@@ -3,7 +3,8 @@
 //! The reference is the published path: Pillow loads the image (open, EXIF orientation, convert to
 //! RGB, transparency on white) and the published Qwen2-VL image processor prepares it with
 //! torchvision (`smart_resize`, bicubic resize with antialiasing on uint8, `(x - 127.5) / 127.5`,
-//! patches). [`preprocess`] does the same steps in the same order.
+//! patches). [`preprocess`] does the same steps in the same order. For Muse Glimmer the size ([`vision::resized_size`]),
+//! the filter ([`FILTER`]) and the order of the patches are its own; the numbers below are those of the Qwen models.
 //!
 //! What matches:
 //!
@@ -79,11 +80,13 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::pictures::HostBudget;
-use crate::vision::{self, FACTOR, ImageFormat, MERGE, MediaSpan, PATCH, VisionConfig};
+#[cfg(not(dgx_muse))]
+use crate::vision::MERGE;
+use crate::vision::{self, FACTOR, ImageFormat, MediaSpan, PATCH, VisionConfig};
 
 /// Frames a still image is repeated into (`temporal_patch_size`).
 const TEMPORAL: usize = 2;
-/// f32 values of one patch: 3 channels x 2 frames x 16 x 16.
+/// f32 values of one patch: 3 channels x 2 frames x [`PATCH`] x [`PATCH`].
 pub const PATCH_VALUES: usize = 3 * TEMPORAL * (PATCH * PATCH) as usize;
 /// Images decoded at once by a default [`DecodePool`].
 pub const DEFAULT_DECODES: usize = 2;
@@ -92,6 +95,8 @@ pub const DEFAULT_DECODES: usize = 2;
 const DECODE_BYTES_PER_PIXEL: u64 = 16;
 /// Bytes a decoder may use whatever the image size (tables, windows, colour profiles).
 const DECODER_FIXED_BYTES: u64 = 16 << 20;
+/// What a decoder may add to each side: whole JPEG blocks.
+const DECODER_PAD: u64 = 32;
 
 /// What the caller knows of an image before its pixels are decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +118,7 @@ impl ImageSpec {
 
     /// The resized (height, width) of an image of `height` x `width`.
     fn resized(&self, height: u32, width: u32) -> Result<(u32, u32), String> {
-        vision::smart_resize(height, width, FACTOR, self.min_pixels, self.max_pixels)
+        vision::resized_size(height, width, self.min_pixels, self.max_pixels)
     }
 
     /// Refuses a size the server must not allocate for, before anything is decoded.
@@ -134,7 +139,8 @@ impl ImageSpec {
 #[derive(Debug, Clone)]
 pub struct Patches {
     /// `h * w` patches of [`PATCH_VALUES`] values, in 2x2 merge-block order; in a patch the
-    /// values run by channel, frame, row, column.
+    /// values run by channel, frame, row, column. For Muse Glimmer the patches go row by row over the
+    /// whole picture, and in a patch by frame, channel, row, column.
     pub data: Vec<f32>,
     /// (t, h, w) in patches.
     pub grid_thw: [u32; 3],
@@ -174,21 +180,21 @@ pub fn patches_from_rgb(image: Rgb, min_pixels: u64, max_pixels: u64) -> Result<
     let (Ok(width), Ok(height), true) = (u32::try_from(image.width), u32::try_from(image.height), size == Some(image.data.len())) else {
         return Err(format!("{} bytes are not a {}x{} RGB image", image.data.len(), image.width, image.height));
     };
-    let (rh, rw) = vision::smart_resize(height, width, FACTOR, min_pixels, max_pixels)?;
-    Ok(patchify(&resize_bicubic(image, rw as usize, rh as usize)))
+    let (rh, rw) = vision::resized_size(height, width, min_pixels, max_pixels)?;
+    Ok(patchify(&resize(image, rw as usize, rh as usize)))
 }
 
 /// [`decode_rgb`] and the resize of [`preprocess`], without the patches: the pixels a request takes to the engine, 3
-/// bytes each. Both sides of the result are multiples of 32.
+/// bytes each. Both sides of the result are multiples of [`FACTOR`].
 pub fn resized_rgb(data: &[u8], spec: &ImageSpec) -> Result<Rgb, String> {
     let image = decode_rgb(data, spec)?;
     let size = |side: usize| u32::try_from(side).map_err(|_| format!("a side of {side} pixels is too long"));
     let (rh, rw) = spec.resized(size(image.height)?, size(image.width)?)?;
-    Ok(resize_bicubic(image, rw as usize, rh as usize))
+    Ok(resize(image, rw as usize, rh as usize))
 }
 
 /// The patches of a resized picture as BF16 bits, one u16 per value, in the order of [`Patches::data`]. `rgb` holds
-/// `height` rows of `width` RGB pixels; both sides are multiples of 32.
+/// `height` rows of `width` RGB pixels; both sides are multiples of [`FACTOR`].
 pub fn patches_bf16(rgb: &[u8], width: usize, height: usize) -> Result<Vec<u16>, String> {
     let factor = FACTOR as usize;
     let size = width.checked_mul(height).and_then(|n| n.checked_mul(3));
@@ -228,8 +234,8 @@ pub fn decode_bytes_bound(spec: &ImageSpec) -> Result<u64, String> {
 
 /// The memory limit handed to a decoder. The sides are padded to whole JPEG blocks.
 fn decoder_budget(width: u32, height: u32) -> u64 {
-    (u64::from(width) + 32)
-        .saturating_mul(u64::from(height) + 32)
+    (u64::from(width) + DECODER_PAD)
+        .saturating_mul(u64::from(height) + DECODER_PAD)
         .saturating_mul(DECODE_BYTES_PER_PIXEL)
         .saturating_add(DECODER_FIXED_BYTES)
 }
@@ -747,15 +753,36 @@ fn cubic(x: f64) -> f64 {
     }
 }
 
+/// The Lanczos kernel with three lobes.
+fn lanczos(x: f64) -> f64 {
+    let sinc = |x: f64| if x == 0.0 { 1.0 } else { (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI) };
+    if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+}
+
+/// How a picture is resized: a kernel, and how many pixels it reaches to each side.
+#[derive(Clone, Copy)]
+struct Filter {
+    kernel: fn(f64) -> f64,
+    reach: f64,
+}
+
+#[cfg_attr(dgx_muse, allow(dead_code))]
+const BICUBIC: Filter = Filter { kernel: cubic, reach: 2.0 };
+#[cfg_attr(not(dgx_muse), allow(dead_code))]
+const LANCZOS: Filter = Filter { kernel: lanczos, reach: 3.0 };
+/// The filter of the model's own preprocessor. Muse Glimmer's settings name Lanczos. The reference takes bicubic in its
+/// place where its library is too old for Lanczos on tensors.
+const FILTER: Filter = if cfg!(dgx_muse) { LANCZOS } else { BICUBIC };
+
 impl Weights {
     /// PyTorch's `_upsample_bicubic2d_aa` for uint8, one axis of `input` to `output` pixels
     /// (`align_corners` off): the kernel is stretched by the scale when shrinking, the weights
     /// of each output pixel are normalised to 1 in f64, then turned into i16 with the most
     /// fraction bits (below 22) at which the largest weight of the axis still fits.
-    fn new(input: usize, output: usize) -> Self {
+    fn new(input: usize, output: usize, filter: Filter) -> Self {
         let scale = input as f64 / output as f64;
         let stretch = scale.max(1.0);
-        let support = 2.0 * stretch;
+        let support = filter.reach * stretch;
         let stride = support.ceil() as usize * 2 + 1;
         let (mut first, mut count) = (Vec::with_capacity(output), Vec::with_capacity(output));
         let mut exact = vec![0.0f64; output * stride];
@@ -765,7 +792,7 @@ impl Weights {
             let to = ((center + support + 0.5) as i64).min(input as i64) as usize;
             let run = &mut slot[..to - from];
             for (j, w) in run.iter_mut().enumerate() {
-                *w = cubic(((from + j) as f64 - center + 0.5) / stretch);
+                *w = (filter.kernel)(((from + j) as f64 - center + 0.5) / stretch);
             }
             let total: f64 = run.iter().sum();
             if total != 0.0 {
@@ -799,8 +826,8 @@ impl Weights {
     }
 }
 
-fn resize_horizontal(image: &Rgb, width: usize) -> Rgb {
-    let axis = Weights::new(image.width, width);
+fn resize_horizontal(image: &Rgb, width: usize, filter: Filter) -> Rgb {
+    let axis = Weights::new(image.width, width, filter);
     let mut data = vec![0u8; width * image.height * 3];
     for (source, out) in image.data.chunks_exact(image.width * 3).zip(data.chunks_exact_mut(width * 3)) {
         for (x, pixel) in out.chunks_exact_mut(3).enumerate() {
@@ -819,8 +846,8 @@ fn resize_horizontal(image: &Rgb, width: usize) -> Rgb {
     Rgb { width, height: image.height, data }
 }
 
-fn resize_vertical(image: &Rgb, height: usize) -> Rgb {
-    let axis = Weights::new(image.height, height);
+fn resize_vertical(image: &Rgb, height: usize, filter: Filter) -> Rgb {
+    let axis = Weights::new(image.height, height, filter);
     let row = image.width * 3;
     let mut data = vec![0u8; row * height];
     let mut acc = vec![0i32; row];
@@ -841,15 +868,19 @@ fn resize_vertical(image: &Rgb, height: usize) -> Rgb {
 
 /// Horizontal pass first, each pass rounded and clamped to uint8; a side that keeps its length
 /// has no pass.
-fn resize_bicubic(image: Rgb, width: usize, height: usize) -> Rgb {
-    let image = if width == image.width { image } else { resize_horizontal(&image, width) };
-    if height == image.height { image } else { resize_vertical(&image, height) }
+fn resize_with(image: Rgb, width: usize, height: usize, filter: Filter) -> Rgb {
+    let image = if width == image.width { image } else { resize_horizontal(&image, width, filter) };
+    if height == image.height { image } else { resize_vertical(&image, height, filter) }
+}
+
+/// [`resize_with`] and the model's own [`FILTER`].
+fn resize(image: Rgb, width: usize, height: usize) -> Rgb {
+    resize_with(image, width, height, FILTER)
 }
 
 // ── patches ──────────────────────────────────────────────────────────────────
 
-/// Normalised patches of an image whose sides are multiples of [`FACTOR`]: merge blocks row by
-/// row, the 2x2 patches of a block row by row, each patch by channel, frame, row, column.
+/// Normalised patches of an image whose sides are multiples of [`FACTOR`], in the order of [`Patches::data`].
 fn patchify(image: &Rgb) -> Patches {
     let data = patch_values(&image.data, image.width, image.height, normalised);
     let patches = |side: usize| (side / PATCH as usize) as u32;
@@ -860,7 +891,30 @@ fn normalised(v: u8) -> f32 {
     (f32::from(v) - 127.5) / 127.5
 }
 
-/// `value` of every pixel byte of the `width` x `height` RGB picture `rgb`, in the order of [`patchify`].
+/// `value` of every pixel byte of the `width` x `height` RGB picture `rgb`, in Muse Glimmer's order: the patches row by
+/// row over the whole picture, each by frame, channel, row, column. Both frames hold the same picture.
+#[cfg(dgx_muse)]
+fn patch_values<T>(rgb: &[u8], width: usize, height: usize, value: impl Fn(u8) -> T) -> Vec<T> {
+    let patch = PATCH as usize;
+    let mut data = Vec::with_capacity(rgb.len() * TEMPORAL);
+    for top in (0..height).step_by(patch) {
+        for left in (0..width).step_by(patch) {
+            for _ in 0..TEMPORAL {
+                for c in 0..3 {
+                    for y in top..top + patch {
+                        let line = &rgb[(y * width + left) * 3..][..patch * 3];
+                        data.extend(line.chunks_exact(3).map(|p| value(p[c])));
+                    }
+                }
+            }
+        }
+    }
+    data
+}
+
+/// `value` of every pixel byte of the `width` x `height` RGB picture `rgb`: merge blocks row by row, the 2x2 patches of
+/// a block row by row, each patch by channel, frame, row, column.
+#[cfg(not(dgx_muse))]
 fn patch_values<T>(rgb: &[u8], width: usize, height: usize, value: impl Fn(u8) -> T) -> Vec<T> {
     let (patch, merge) = (PATCH as usize, MERGE as usize);
     let (grid_w, grid_h) = (width / patch, height / patch);
@@ -934,8 +988,9 @@ fn forever() -> Duration {
 /// rows between the resize passes are at most `sqrt(out A) + 32 L` pixels; and `out`, the resized pixels, is at most
 /// the output limit or, where that is higher, the source rounded to blocks.
 pub fn largest_decode_bound(min_pixels: u64, max_pixels: u64) -> u64 {
+    let max_pixels = vision::largest_output(max_pixels);
     let area = vision::MAX_SOURCE_PIXELS;
-    let ratio = vision::max_aspect_ratio();
+    let ratio = vision::longest_ratio(max_pixels);
     let long = ((area as f64 * ratio).sqrt().ceil() as u64).min(area);
     let sides = long + area.div_ceil(long);
     let block = u64::from(FACTOR);
@@ -950,7 +1005,7 @@ pub fn largest_decode_bound(min_pixels: u64, max_pixels: u64) -> u64 {
     let grown = grown.saturating_add(block * block);
     let out = shrunk.max(narrow).max(grown);
     let between = ((shrunk.max(min_pixels) as f64 * area as f64).sqrt().ceil() as u64).saturating_add(block.saturating_mul(long));
-    let source = area.saturating_add(block * sides).saturating_add(block * block);
+    let source = area.saturating_add(DECODER_PAD * sides).saturating_add(DECODER_PAD * DECODER_PAD);
     let decoder = source.saturating_mul(DECODE_BYTES_PER_PIXEL).saturating_add(DECODER_FIXED_BYTES);
     decoder.saturating_add(area * 6).saturating_add(between.saturating_mul(3)).saturating_add(out.saturating_mul(27))
 }
@@ -1527,6 +1582,10 @@ mod tests {
         Rgb { width, height: values.len() / width, data: grey(values) }
     }
 
+    fn resize_bicubic(image: Rgb, width: usize, height: usize) -> Rgb {
+        resize_with(image, width, height, BICUBIC)
+    }
+
     #[test]
     fn resize_identity_and_constants() {
         let values = [3, 1, 4, 1, 5, 9];
@@ -1553,7 +1612,47 @@ mod tests {
 
     // ── patches ──
 
+    /// Muse Glimmer: the patches row by row over the whole picture, each twice by colour.
     #[test]
+    #[cfg(dgx_muse)]
+    fn patches_go_row_by_row_and_time_before_colour() {
+        // Red is the column, green the row. 84 x 56 pixels: 4 rows of 6 patches.
+        let rows: Vec<u8> = (0..56u8).flat_map(|y| (0..84u8).flat_map(move |x| [x, y, x ^ y])).collect();
+        let rgb = Rgb { width: 84, height: 56, data: rows };
+        let out = patchify(&rgb);
+        assert_eq!((out.grid_thw, out.data.len()), ([1, 4, 6], 24 * 1176));
+        for (n, patch) in out.data.chunks_exact(1176).enumerate() {
+            let (row, col) = (n / 6, n % 6);
+            for (i, &got) in patch.iter().enumerate() {
+                // Two frames of 588 values, each of three colours of 196.
+                let (c, y, x) = (i % 588 / 196, i % 196 / 14, i % 14);
+                let (x, y) = ((col * 14 + x) as u8, (row * 14 + y) as u8);
+                assert_eq!(got, (f32::from([x, y, x ^ y][c]) - 127.5) / 127.5, "patch ({row},{col}) value {i}");
+            }
+        }
+    }
+
+    /// Lanczos with three lobes, halving a step: the weights of source pixels at -2.5 to 2.5 from the centre, by hand.
+    #[test]
+    fn lanczos_weights_by_hand() {
+        let w = Weights::new(12, 6, LANCZOS);
+        let (first, weights) = w.of(3);
+        // Stretched by two, the kernel reaches 6 pixels to each side of 7.0: pixels 1 to 12, of which 11 is the last.
+        assert_eq!((first, weights.len()), (1, 11));
+        let exact = |x: f64| {
+            let (a, b) = (std::f64::consts::PI * x, std::f64::consts::PI * x / 3.0);
+            a.sin() / a * b.sin() / b
+        };
+        let all: Vec<f64> = (1..12).map(|p| exact((f64::from(p) + 0.5 - 7.0) / 2.0)).collect();
+        let total: f64 = all.iter().sum();
+        let one = f64::from(1u32 << w.precision);
+        for (got, want) in weights.iter().zip(&all) {
+            assert!((f64::from(*got) - want / total * one).abs() <= 0.5 + 1e-9, "{got} for {}", want / total * one);
+        }
+    }
+
+    #[test]
+    #[cfg(not(dgx_muse))]
     fn patches_in_merge_block_order() {
         // Red is the column, green the row.
         let rows: Vec<u8> = (0..64u8).flat_map(|y| (0..64u8).flat_map(move |x| [x, y, x ^ y])).collect();
@@ -1643,7 +1742,8 @@ mod tests {
         }
         assert!(preprocess(b"", &spec(2, 2)).is_err());
         assert!(preprocess(&headers::png(2, 2), &spec(0, 2)).unwrap_err().contains("zero side"));
-        assert!(preprocess(&headers::png(1000, 2), &spec(1000, 2)).unwrap_err().contains("aspect ratio"));
+        let (long, error) = if cfg!(dgx_muse) { (200_000, "too long and narrow") } else { (1000, "aspect ratio") };
+        assert!(preprocess(&headers::png(long, 2), &spec(long, 2)).unwrap_err().contains(error));
         // A header with no pixel data behind it.
         for data in [headers::png(8, 8), headers::jpeg(8, 8, 0xC0), headers::gif(8, 8), headers::webp_vp8x(8, 8)] {
             assert!(preprocess(&data, &spec(8, 8)).is_err());

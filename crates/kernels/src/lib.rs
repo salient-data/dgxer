@@ -1,7 +1,9 @@
 //! The engine's CUDA kernels, compiled by `build.rs` into sm_121a fatbins
-//! and embedded in the binary: one for Qwen3.8, two for Qwen4 ([`MODULES`]). Load the one for the context
+//! and embedded in the binary: one for Qwen3.8, two for Qwen4, one for Muse Glimmer ([`MODULES`]). Load the one for the context
 //! ([`module_for`]) with `cuModuleLoadData` and resolve kernels by the `extern "C"` names in [`names`].
 
+#[cfg(dgx_muse)]
+pub mod muse;
 pub mod qsa_union_ref;
 
 #[repr(C, align(64))]
@@ -19,6 +21,9 @@ pub struct KernelModule {
     /// Dynamic shared memory of `qsa_pf_topk_sb` (SB_SMEM in qsa_prefill.cu): SB_CAP 2816 u64 candidate slots, the
     /// SB_WORDS = MAX_CTX / 4 / 32 mask words, 260 histogram ints, 8 warp ints and 64 bytes.
     pub pf_topk_sb_smem: u32,
+    /// Whether the prefill selects blocks with `qsa_pf_topk_sb` unless `DGX_PF_TOPK` says otherwise. Both selectors write
+    /// the same masks. The one-pass one is the default only where a measurement of whole prompts showed it faster.
+    pub pf_topk_sb: bool,
     /// Whether the module holds the union's test kernels (`qsa_union_test`, `qsa_union_bitmap_test`,
     /// `qsa_union_bitmap_1m_test`): only with the 32-bit attend (qsa.cu, DGX_QSA_U16_IDS).
     pub union_tests: bool,
@@ -32,7 +37,8 @@ impl KernelModule {
             attend_kv8_smem: qsa_attend_smem(1, max_ctx) as u32,
             attend_kv16_smem: qsa_attend_smem(2, max_ctx) as u32,
             pf_topk_sb_smem: (2816 * 8 + (max_ctx / 4 / 32) * 4 + 260 * 4 + 8 * 4 + 64) as u32,
-            union_tests: max_ctx > U16_IDS_CTX,
+            pf_topk_sb: !dgx_shapes::IS_MUSE,
+            union_tests: !dgx_shapes::IS_MUSE && max_ctx > U16_IDS_CTX,
             image,
         };
         assert!(
@@ -70,8 +76,29 @@ include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 /// The module with the longest context: every kernel this build has, tests included.
 pub static CEILING: &KernelModule = MODULES.last().unwrap();
-/// [`CEILING`]'s image, for the tests, the packer and the benchmarks.
+/// [`CEILING`]'s image, for the packer and the benchmarks. Tests load [`under_test`].
 pub static FATBIN: &[u8] = &CEILING.image.0;
+
+/// The module that a test of the kernels loads, and whose sizes it takes: [`CEILING`], or the one that `DGX_TEST_CONTEXT`
+/// names by its context. A default server runs a shorter one than [`CEILING`], so the release tests run on both. Says on
+/// stderr which one it is; the script that runs the tests looks for that line.
+pub fn under_test() -> &'static KernelModule {
+    static M: std::sync::OnceLock<&KernelModule> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let m = match std::env::var("DGX_TEST_CONTEXT") {
+            Err(std::env::VarError::NotPresent) => CEILING,
+            v => v.ok().and_then(|v| by_context(&v)).expect("DGX_TEST_CONTEXT: the context of one of this build's modules"),
+        };
+        eprintln!("dgx-kernels: the tests load {}", m.describe());
+        m
+    })
+}
+
+/// The module whose longest context is exactly `v` tokens.
+fn by_context(v: &str) -> Option<&'static KernelModule> {
+    let n: usize = v.parse().ok()?;
+    MODULES.iter().find(|m| m.max_ctx == n)
+}
 
 /// The module for a context of `max_ctx` tokens: the shortest that serves it. None above `dgx_shapes::MAX_CTX`.
 pub fn module_for(max_ctx: usize) -> Option<&'static KernelModule> {
@@ -112,8 +139,8 @@ const fn qsa_pf_attend_smem(rows: usize, esz: usize) -> usize {
 pub const QSA_PF_ATTEND_KV8_SMEM: u32 = qsa_pf_attend_smem(dgx_shapes::T_QSA_PF_ROWS_KV8, 1) as u32;
 /// BF16 KV (ROWS 4, 2 bytes): Qwen3.8 25344 + 33792 + 36864 + 4096 = 100096; Qwen4 16896 + 33792 + 36864 + 4096 = 91648.
 pub const QSA_PF_ATTEND_KV16_SMEM: u32 = qsa_pf_attend_smem(dgx_shapes::T_QSA_PF_ROWS_KV16, 2) as u32;
-const _: () = assert!(QSA_PF_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 75776 } else { 92672 }, "qsa_pf_attend (fp8) shared memory mirror");
-const _: () = assert!(QSA_PF_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 91648 } else { 100096 }, "qsa_pf_attend (bf16) shared memory mirror");
+const _: () = assert!(dgx_shapes::IS_MUSE || QSA_PF_ATTEND_KV8_SMEM == if dgx_shapes::IS_QWEN4 { 75776 } else { 92672 }, "qsa_pf_attend (fp8) shared memory mirror");
+const _: () = assert!(dgx_shapes::IS_MUSE || QSA_PF_ATTEND_KV16_SMEM == if dgx_shapes::IS_QWEN4 { 91648 } else { 100096 }, "qsa_pf_attend (bf16) shared memory mirror");
 /// Dynamic shared memory of `ple_pf_kv` (ple_pf::SMEM in ple_prefill.cu).
 pub const PLE_PF_KV_SMEM: u32 = 67584;
 /// Dynamic shared memory of `gdn_chunk_fwd` (SMEM in gdn_chunk.cu).
@@ -151,7 +178,7 @@ const fn qsa_attend_smem(kv_bytes: usize, max_ctx: usize) -> usize {
 const _: () = assert!(qsa_union_ref::ATT_ROWS == QSA_ATTEND_ROWS, "the union model's rows are the attend's");
 /// The ring (the staged K | V tokens, the first region of the attend's shared memory) holds the union's bitmap and
 /// split tables between the Q fragment loads and the first batch: FP8 3 x 32 x 528 = 50688, BF16 2 x 32 x 1040 = 66560.
-const _: () = assert!(3 * 32 * (2 * dgx_shapes::HEAD_DIM + 16) >= qsa_union_ref::UNION_RING_BYTES
+const _: () = assert!(dgx_shapes::IS_MUSE || 3 * 32 * (2 * dgx_shapes::HEAD_DIM + 16) >= qsa_union_ref::UNION_RING_BYTES
     && 2 * 32 * (4 * dgx_shapes::HEAD_DIM + 16) >= qsa_union_ref::UNION_RING_BYTES, "the union fits the idle ring");
 /// Dynamic shared memory of `qsa_union_test`: the ids, the union's ring bytes, the row constants and the scan.
 pub const QSA_UNION_TEST_SMEM: u32 = (qsa_union_ref::ATT_ROWS * 512 * 4 + qsa_union_ref::UNION_RING_BYTES + 240) as u32;
@@ -186,6 +213,11 @@ pub const CUOBJDUMP: &str = env!("DGX_KERNELS_CUOBJDUMP");
 /// (hc_pre, the decode ple_kv kernels) are not listed: an engine load covers them. tests/smem_fit.rs checks each
 /// against [`SMEM_OPTIN`] on the CPU, tests/smem_limits.rs on the device.
 pub fn raised_smem(m: &KernelModule) -> Vec<(&'static std::ffi::CStr, u32)> {
+    // Every kernel below belongs to a Qwen layer; a Muse build has none of them.
+    #[cfg(dgx_muse)]
+    if dgx_shapes::IS_MUSE {
+        return muse::raised_smem();
+    }
     use prefill as pfk;
     let mut list = vec![
         (names::GDN_STEP, GDN_STEP_SMEM),
@@ -555,7 +587,7 @@ pub mod names {
     pub const QSA_PF_SCORE_IX8: &CStr = c"qsa_pf_score_ix8";
     /// grid T x 256
     pub const QSA_PF_TOPK: &CStr = c"qsa_pf_topk";
-    /// Opt-in one-pass variant of `qsa_pf_topk`: the same masks from one pass; grid T x 256,
+    /// One-pass variant of `qsa_pf_topk` ([`KernelModule::pf_topk_sb`](super::KernelModule::pf_topk_sb)): the same masks; grid T x 256,
     /// [`KernelModule::pf_topk_sb_smem`](super::KernelModule::pf_topk_sb_smem) bytes
     pub const QSA_PF_TOPK_SB: &CStr = c"qsa_pf_topk_sb";
     /// grid (ceil(T / 8), 2) x 256, [`QSA_PF_ATTEND_KV8_SMEM`](super::QSA_PF_ATTEND_KV8_SMEM) bytes
@@ -698,18 +730,48 @@ mod tests {
     /// The shared memory each module's kernels are compiled for: the numbers of the static_asserts in kernels/qsa.cu
     /// and kernels/qsa_prefill.cu.
     #[test]
+    #[cfg(not(dgx_muse))]
     fn module_records_hold_the_kernels_sizes() {
-        let got: Vec<_> = super::MODULES.iter().map(|m| (m.max_ctx, m.attend_kv8_smem, m.attend_kv16_smem, m.pf_topk_sb_smem, m.union_tests)).collect();
-        let want: &[(usize, u32, u32, u32, bool)] = if dgx_shapes::IS_QWEN4 {
-            &[(262_144, 87_452, 97_132, 31_856, false), (1_048_576, 88_476, 98_156, 56_432, true)]
+        let got: Vec<_> = super::MODULES.iter().map(|m| (m.max_ctx, m.attend_kv8_smem, m.attend_kv16_smem, m.pf_topk_sb_smem, m.pf_topk_sb, m.union_tests)).collect();
+        let want: &[(usize, u32, u32, u32, bool, bool)] = if dgx_shapes::IS_QWEN4 {
+            &[(262_144, 87_452, 97_132, 31_856, true, false), (1_048_576, 88_476, 98_156, 56_432, true, true)]
         } else {
-            &[(262_144, 90_140, 99_820, 31_856, false)]
+            &[(262_144, 90_140, 99_820, 31_856, true, false)]
         };
         assert_eq!(got, want);
         assert_eq!(super::CEILING.max_ctx, dgx_shapes::MAX_CTX);
     }
 
+    /// The sizes of the attends in the record belong to no kernel of a Muse build. Its own kernels have a fixed size, the one of the static_assert
+    /// in kernels/muse/gemv.cu for each of four stages, in kernels/muse/attend.cuh and in kernels/muse/prompt.cu.
     #[test]
+    #[cfg(dgx_muse)]
+    fn muse_has_one_module_and_its_kernels_have_a_fixed_size() {
+        let got: Vec<_> = super::MODULES.iter().map(|m| (m.max_ctx, m.union_tests)).collect();
+        assert_eq!(got, [(1_048_576, false)]);
+        assert_eq!(super::CEILING.max_ctx, dgx_shapes::MAX_CTX);
+        let raised: Vec<_> = super::raised_smem(super::CEILING).into_iter().map(|(n, b)| (n.to_str().unwrap(), b)).collect();
+        let mut want = ["muse_gemv", "muse_gemv_swiglu", "muse_gemv_swiglu_exit"].map(|n| (n, 4 * 20_992)).to_vec();
+        want.extend(["muse_attend", "muse_attend_pf", "muse_attend_pf_exit", "muse_draft_attend", "muse_draft_attend_exit"].map(|n| (n, 67_584)));
+        want.push(("muse_gemm16", 4 * 21_504));
+        want.extend(["muse_gemm4", "muse_gemm4_swiglu", "muse_gemm4_swiglu_exit"].map(|n| (n, 3 * 29_696)));
+        assert_eq!(raised, want);
+    }
+
+    #[test]
+    #[cfg(dgx_muse)]
+    fn every_context_of_muse_picks_its_one_module() {
+        let one = &super::MODULES[0];
+        for ctx in [1, 4096, 262_144, 262_145, 1_048_576] {
+            assert!(std::ptr::eq(super::module_for(ctx).unwrap(), one), "context {ctx}");
+        }
+        assert!(super::module_for(1_048_577).is_none());
+        assert!(std::ptr::eq(super::module_of(one.image().as_ptr() as usize).unwrap(), one));
+        assert!(super::module_of(super::FATBIN.as_ptr() as usize + 64).is_none());
+    }
+
+    #[test]
+    #[cfg(not(dgx_muse))]
     fn the_context_picks_the_module() {
         let pick = |ctx: usize| super::module_for(ctx).map(|m| m.max_ctx);
         for ctx in [1, 4096, 262_143, 262_144] {
@@ -722,6 +784,17 @@ mod tests {
             assert!(std::ptr::eq(super::module_of(m.image().as_ptr() as usize).unwrap(), m));
         }
         assert!(super::module_of(super::FATBIN.as_ptr() as usize + 64).is_none());
+    }
+
+    /// The value of DGX_TEST_CONTEXT must be a module's own context: a smaller one would quietly pick another module.
+    #[test]
+    fn a_test_context_names_a_module_exactly() {
+        for m in super::MODULES {
+            assert!(std::ptr::eq(super::by_context(&m.max_ctx.to_string()).unwrap(), m));
+        }
+        for v in ["", "0", "4096", "262143", "262145", "1048577", "long"] {
+            assert!(super::by_context(v).is_none(), "{v:?}");
+        }
     }
 
     #[test]

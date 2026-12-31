@@ -18,6 +18,7 @@
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -221,6 +222,86 @@ pub fn write(ctx: &Arc<Context>, stream: &Stream, w: &Weights, revision: &str, p
     }
     file.sync_all().map_err(|e| Error::Io(path.display().to_string(), e))?;
     Ok(Stats { bytes_read: bytes, seconds: t0.elapsed().as_secs_f64() })
+}
+
+/// Takes the bytes of a packed file: what they are, their position, and the bytes.
+type Put<'a> = dyn FnMut(&str, u64, &[u8]) -> Result<()> + 'a;
+
+/// Hands every byte of a packed file to `put(what, position, bytes)`, in rising order: the header, each entry as `fill`
+/// gives it, and zeros between them. `fill` must set every byte: the buffer holds an earlier entry's.
+fn host_pieces(
+    m: &Manifest,
+    revision: &str,
+    mut fill: impl FnMut(&Entry, &mut [u8]) -> Result<()>,
+    mut put: impl FnMut(&str, u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut header = encode_header(m, revision)?;
+    header.resize(HEADER_BYTES as usize, 0);
+    put("the header", 0, &header)?;
+    let zeros = |from: u64, to: u64, put: &mut Put| match to - from {
+        0 => Ok(()),
+        n => put("the space between entries", from, &vec![0; n as usize]),
+    };
+    let offs = region_offsets(m);
+    let mut entries: Vec<&Entry> = m.entries.iter().collect();
+    entries.sort_by_key(|e| (e.region as u8, e.offset));
+    let (mut at, mut buf) = (HEADER_BYTES, Vec::new());
+    for e in entries {
+        let start = offs[e.region as usize] + e.offset;
+        zeros(at, start, &mut put)?;
+        buf.resize(e.bytes as usize, 0);
+        fill(e, &mut buf)?;
+        put(&e.name, start, &buf)?;
+        at = start + e.bytes;
+    }
+    zeros(at, file_bytes(m), &mut put)
+}
+
+/// Writes a packed weight file from host memory, without a device: `fill` gives each entry's bytes. The file gets its
+/// name when it is complete; until then, and after an error, there is none at `path` (or still the earlier one).
+pub fn write_host(m: &Manifest, revision: &str, path: &Path, fill: impl FnMut(&Entry, &mut [u8]) -> Result<()>) -> Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = Path::new(&part);
+    let io = |e| Error::Io(part.display().to_string(), e);
+    let write = || {
+        let file = File::create(part).map_err(io)?;
+        host_pieces(m, revision, fill, |_, at, bytes| {
+            file.write_all_at(bytes, at).map_err(io)?;
+            // Entry by entry, so that few unwritten pages gather in memory.
+            file.sync_data().map_err(io)
+        })?;
+        file.sync_all().map_err(io)?;
+        uring::drop_cached_pages(&file);
+        std::fs::rename(part, path).map_err(io)
+    };
+    write().inspect_err(|_| {
+        std::fs::remove_file(part).ok();
+    })
+}
+
+/// Compares the file at `path` with the one that [`write_host`] would write, every byte; the error names the first
+/// place that differs.
+pub fn check_host(m: &Manifest, revision: &str, path: &Path, fill: impl FnMut(&Entry, &mut [u8]) -> Result<()>) -> Result<()> {
+    let name = path.display().to_string();
+    let io = |e| Error::Io(name.clone(), e);
+    let file = File::open(path).map_err(io)?;
+    let (have, need) = (file.metadata().map_err(io)?.len(), file_bytes(m));
+    if have != need {
+        return Err(Error::Format(name.clone(), format!("{have} bytes, expected {need}")));
+    }
+    let mut buf = vec![0; 8 << 20];
+    host_pieces(m, revision, fill, |what, at, bytes| {
+        for (i, want) in bytes.chunks(buf.len()).enumerate() {
+            let from = i * buf.len();
+            let got = &mut buf[..want.len()];
+            file.read_exact_at(got, at + from as u64).map_err(io)?;
+            if let Some(b) = got.iter().zip(want).position(|(g, w)| g != w) {
+                return Err(Error::Format(name.clone(), format!("{what} differs at its byte {}", from + b)));
+            }
+        }
+        Ok(())
+    })
 }
 
 fn check_done(done: &[uring::Done], path: &Path, want: impl Fn(u64) -> u64) -> Result<()> {

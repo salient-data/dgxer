@@ -3,6 +3,8 @@
 //! two 4 KiB pages and the last row, whose page is shorter than 4 KiB.
 //!
 //! One test only: it sets DGX_PLE_ROWS, which is process-wide.
+// A table that Muse Glimmer does not have.
+#![cfg(not(dgx_muse))]
 
 use std::io::Write as _;
 use std::path::Path;

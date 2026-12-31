@@ -10,8 +10,8 @@
 #   --from-source      build dgxer on this machine instead (for developers; needs CUDA's nvcc and Rust)
 #   --version vX.Y.Z   the release to install (default: the newest release this script pins, see pinned_sha)
 #   --prefix DIR       install root, an absolute path (default: ~/.local)
-#   --model M          with --from-source: qwen4, qwen38 or both (default: qwen4); a build serves one model, the
-#                      container image serves all of them
+#   --model M          with --from-source: qwen4, qwen38 or muse, or several with commas (default: qwen4); both means
+#                      qwen4,qwen38; a build serves one model, the container image serves all of them
 #   --recipe NAME      what dgxer setup downloads, prepares and starts afterwards (several: repeat it)
 #   --no-setup         install only; dgxer setup does the rest at any time
 #   --yes              answer yes to every question (installing Rust, uninstalling); with --recipe, setup asks nothing
@@ -101,7 +101,9 @@ minimums() {
 	DRIVER_MIN=580
 	NVCC_MIN=13.0
 	DISK_MIN_GIB_ONE=20
-	DISK_MIN_GIB_BOTH=25
+	DISK_MIN_GIB_MORE=5 # for each further model
+	ALL_MODELS="qwen4 qwen38 muse"
+	MUSE_SINCE=1.13
 	DISK_MIN_GIB_IMAGE=3
 	MEM_MIN_GIB=100
 }
@@ -117,7 +119,7 @@ usage() {
 	if [ -f "$1" ] && grep -q '^# dgxer installer' "$1"; then
 		sed -n '2,/^# Every line/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'
 	else
-		say "usage: install.sh [--container | --from-source] [--version vX.Y.Z] [--prefix DIR] [--model qwen4|qwen38|both] [--recipe NAME] [--no-setup] [--yes] [--dry-run] [--uninstall] [--rollback]"
+		say "usage: install.sh [--container | --from-source] [--version vX.Y.Z] [--prefix DIR] [--model qwen4|qwen38|muse|both|LIST] [--recipe NAME] [--no-setup] [--yes] [--dry-run] [--uninstall] [--rollback]"
 	fi
 }
 
@@ -242,7 +244,7 @@ check_docker() {
 	docker_dir=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) || docker_dir=
 	docker_free_kib=$(df -Pk "${docker_dir:-/}" 2>/dev/null | awk 'NR == 2 { print $4 }')
 	if [ -z "$docker_free_kib" ]; then
-		fail "could not read the free disk space at ${docker_dir:-Docker's directory}"
+		fail "could not read the free disk space at ${docker_dir:-the Docker directory}"
 	elif [ "$docker_free_kib" -lt $((DISK_MIN_GIB_IMAGE * 1048576)) ]; then
 		fail "$DISK_MIN_GIB_IMAGE GiB of free disk is required for the image at $docker_dir, which has $((docker_free_kib / 1048576)) GiB free"
 	fi
@@ -331,8 +333,8 @@ preflight_source() {
 	else
 		fail "nvcc was not found (looked in ${CUDA_HOME:-/usr/local/cuda}/bin and PATH): CUDA $NVCC_MIN or newer is required; set CUDA_HOME if it is elsewhere"
 	fi
-	need=$DISK_MIN_GIB_ONE
-	[ "$MODEL" = both ] && need=$DISK_MIN_GIB_BOTH
+	need=$((DISK_MIN_GIB_ONE - DISK_MIN_GIB_MORE))
+	for m in $MODELS; do need=$((need + DISK_MIN_GIB_MORE)); done
 	where=$(existing_parent "$SHARE")
 	free_kib=$(df -Pk "$where" 2>/dev/null | awk 'NR == 2 { print $4 }')
 	if [ -z "$free_kib" ]; then
@@ -423,14 +425,20 @@ fetch_source() {
 }
 
 # The binaries a release builds: lines of "bin|example PACKAGE TARGET INSTALLED-NAME". A source tree may list its
-# own in tools/install-bins.txt (a release that adds a binary adds it there); otherwise these three.
+# own in tools/install-bins.txt (a release that adds a binary adds it there); otherwise these three. $1: a model, whose
+# own list tools/install-bins-MODEL.txt goes first.
 bin_list() {
-	if [ -f "$VDIR/src/tools/install-bins.txt" ]; then
+	if [ -n "${1:-}" ] && [ -f "$VDIR/src/tools/install-bins-$1.txt" ]; then
+		grep -v '^[[:space:]]*\(#\|$\)' "$VDIR/src/tools/install-bins-$1.txt"
+	elif [ -f "$VDIR/src/tools/install-bins.txt" ]; then
 		grep -v '^[[:space:]]*\(#\|$\)' "$VDIR/src/tools/install-bins.txt"
 	else
 		say "bin dgx-server dgx-serve dgx-serve"
 		say "bin dgx-serving dgx-serve-cuda dgx-serve-cuda"
-		say "example dgx-loader weights dgx-weights"
+		case "${1:-}" in
+		muse) say "bin dgx-muse muse_pack dgx-weights" ;;
+		*) say "example dgx-loader weights dgx-weights" ;;
+		esac
 	fi
 }
 
@@ -480,7 +488,7 @@ build_model() {
 	if [ "$DRY_RUN" = 1 ] && [ ! -d "$VDIR/src" ]; then
 		say "note: the clone's tools/install-bins.txt, if it has one, replaces the binary list below"
 	fi
-	lines=$(bin_list)
+	lines=$(bin_list "$m")
 	# CARGO_ENCODED_RUSTFLAGS would replace RUSTFLAGS and drop the path maps; RUSTFLAGS, CFLAGS and CXXFLAGS are set,
 	# not appended to, so the caller's own values cannot change the binaries.
 	[ -z "${CARGO_ENCODED_RUSTFLAGS:-}" ] ||
@@ -652,10 +660,28 @@ link_bins() {
 	done
 }
 
+# Reads --model into MODELS, in the order of ALL_MODELS. dgxer update passes `both` for the two models of the releases
+# before v1.13, so the word keeps its meaning.
+read_models() {
+	case "${MODEL:=qwen4}" in
+	both) want=qwen4,qwen38 ;;
+	*) want=$MODEL ;;
+	esac
+	bad="--model must be qwen4, qwen38, muse, both, or a list such as qwen4,muse (got '$MODEL')"
+	case ",$want," in *,,* | *[!a-z0-9,]*) die "$bad" ;; esac
+	for m in $(printf '%s' "$want" | tr ',' ' '); do
+		case " $ALL_MODELS " in *" $m "*) ;; *) die "$bad" ;; esac
+	done
+	MODELS=
+	for m in $ALL_MODELS; do
+		case ",$want," in *",$m,"*) MODELS="${MODELS:+$MODELS }$m" ;; esac
+	done
+}
+
 link_models() {
 	# The models the version holds; a dry run adds the ones it would have built.
 	models=
-	for m in qwen4 qwen38; do
+	for m in $ALL_MODELS; do
 		if [ -f "$vdir/$m/COMPLETE" ]; then
 			models="$models $m"
 		elif [ "$DRY_RUN" = 1 ]; then
@@ -668,7 +694,7 @@ link_models() {
 	default=$1
 	for m in "$@"; do
 		names=$(ls "$vdir/$m/bin" 2>/dev/null) || names=
-		[ -n "$names" ] || names=$(bin_list | awk '{ print $4 }')
+		[ -n "$names" ] || names=$(bin_list "$m" | awk '{ print $4 }')
 		for n in $names; do
 			link "$SHARE/current/$m/bin/$n" "$BIN/$n-$m"
 			if [ "$m" = "$default" ]; then link "$SHARE/current/$m/bin/$n" "$BIN/$n"; fi
@@ -695,8 +721,9 @@ check_bin_conflicts() {
 	else
 		names=$(bin_list | awk '{ print $4 }')
 		for n in $names; do
-			for f in "$BIN/$n" "$BIN/$n-qwen4" "$BIN/$n-qwen38"; do
-				ours_or_free "$f" || taken="$taken $f"
+			ours_or_free "$BIN/$n" || taken="$taken $BIN/$n"
+			for m in $ALL_MODELS; do
+				ours_or_free "$BIN/$n-$m" || taken="$taken $BIN/$n-$m"
 			done
 		done
 	fi
@@ -898,8 +925,9 @@ do_rollback() {
 	prev=$(readlink "$SHARE/previous" 2>/dev/null) || die "no previous version to roll back to"
 	[ -d "$SHARE/$prev" ] || die "the previous version $SHARE/$prev is gone"
 	# Everything that can be missing is checked before the switch.
-	[ -f "$SHARE/$prev/qwen4/COMPLETE" ] || [ -f "$SHARE/$prev/qwen38/COMPLETE" ] ||
-		die "the previous version $SHARE/$prev is not complete; nothing was changed"
+	complete=
+	for m in $ALL_MODELS; do [ ! -f "$SHARE/$prev/$m/COMPLETE" ] || complete=1; done
+	[ -n "$complete" ] || die "the previous version $SHARE/$prev is not complete; nothing was changed"
 	kind=$(kind_of "$prev")
 	if [ "$kind" = container ]; then
 		IMAGE=$(cat "$SHARE/$prev/IMAGE" 2>/dev/null) || IMAGE=
@@ -1015,15 +1043,14 @@ main() {
 	if [ "$KIND" = container ] && [ -n "$MODEL" ]; then
 		say "note: --model $MODEL has no effect on a container install: the image serves every model"
 	fi
-	case "${MODEL:=qwen4}" in
-	qwen4 | qwen38) MODELS=$MODEL ;;
-	both) MODELS="qwen4 qwen38" ;;
-	*) die "--model must be qwen4, qwen38 or both (got '$MODEL')" ;;
-	esac
+	read_models
 	VERSION=${VERSION:-$(default_version)}
 	if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
 		die "--version must look like vX.Y.Z (got '$VERSION')"
 	fi
+	case " $MODELS " in
+	*" muse "*) version_ge "${VERSION#v}" "$MUSE_SINCE" || die "release $VERSION has no muse: it came with v$MUSE_SINCE (--model $MODEL)" ;;
+	esac
 	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.12.2 v1.12.1 v1.12 v1.11 v1.10 v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1"
 	if [ "$KIND" = container ]; then
 		main_container

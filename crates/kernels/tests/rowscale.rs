@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex};
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, names, prefill as pf};
+use dgx_kernels::{dense, names, prefill as pf};
 
 const H: usize = dgx_shapes::HIDDEN;
 /// The PLE key width (one key per hyper-connection stream).
@@ -264,7 +264,7 @@ fn env() -> Option<Env> {
     }
     let serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     Some(Env { ctx, module, stream, _serial: serial })
 }
@@ -432,7 +432,7 @@ fn g0_gemv_proj_out() {
         let f = e.module.function(names::GEMV_PROJ_OUT[dense::variant(m)]).unwrap();
         let run = |rs: u64| {
             let xo = zeros::<u16>(&e.ctx, m * hc * n);
-            let cfg = LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), block: (dense::PROJ_OUT_THREADS, 1, 1), shared_mem_bytes: 0, pdl: true };
+            let cfg = LaunchConfig { grid: (dense::proj_out_grid(names::GEMV_PROJ_OUT[dense::variant(m)]), 1, 1), block: (dense::PROJ_OUT_THREADS, 1, 1), shared_mem_bytes: 0, pdl: true };
             let (wp, sp, xp, ldx, mm, op, ldo, ip, ldi, pp, cp) = (
                 p.w.device_ptr(), p.s.device_ptr(), xd.device_ptr(), k as i32, m as i32, xo.device_ptr(), (hc * n) as i32,
                 inj.device_ptr(), hc as i32, partial.device_ptr(), counters.device_ptr(),

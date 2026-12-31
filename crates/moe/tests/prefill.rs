@@ -76,7 +76,7 @@ fn errors(got: &[f32], want: &[f32]) -> (f64, f64) {
 
 fn check(f: Fixture) {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let mk = MoeKernels::load(&module).unwrap();
     let pk = PrefillKernels::load(&module).unwrap();
     let stream = Stream::new(&ctx).unwrap();
@@ -201,7 +201,7 @@ fn w4a16_tiled(rows: usize) {
     let Some(b) = local_fixture("moe_prefill_512.bin") else { return };
     let f = parse(&b);
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let mk = MoeKernels::load(&module).unwrap();
     let pk = PrefillKernels::load(&module).unwrap();
     let stream = Stream::new(&ctx).unwrap();
@@ -269,7 +269,7 @@ fn pf_topk_nonfinite_row_routes_to_first_experts() {
     let nexp = dgx_moe::NUM_EXPERTS;
     let stride = (nexp + 1).div_ceil(8) * 8;
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let topk = module.function(c"moe_pf_topk").unwrap();
     let stream = Stream::new(&ctx).unwrap();
 

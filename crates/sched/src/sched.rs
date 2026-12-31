@@ -17,6 +17,7 @@
 //!    stopped lane's resources return to the pools when the device reports
 //!    the stop applied ([`Scheduler::on_applied`]).
 
+use std::cmp::Reverse;
 use std::sync::OnceLock;
 
 use crate::lane::{LaneParams, LaneResources, LaneTable, Mailbox, default_lanes, release};
@@ -57,9 +58,9 @@ pub enum Retention {
     #[default]
     Lru,
     /// Each session keeps its [`RECENT_KEEP`] most recent snapshot holders: others' are evicted first
-    /// ([`PrefixCache::evict_unprotected`]), and an admission evicts a protected holder only for its deepest
-    /// boundary. Prompts that begin alike and then part are sessions of their own; a finished turn may replace the
-    /// older holder of its own session ([`Scheduler::alloc_turn_snapshot`]).
+    /// ([`PrefixCache::evict_unprotected`]). Prompts that begin alike and then part are sessions of their own. When all
+    /// are protected, only a finished turn and a prompt's deepest boundary still get a slot: the asking session's older
+    /// one, or the cheapest of the other sessions ([`PrefixCache::evict_protected`]).
     Recent2,
 }
 
@@ -193,6 +194,16 @@ pub struct Scheduler {
     pub retention: Retention,
 }
 
+/// What the prefix cache is about to take, for the insert check that reads it first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToCache {
+    /// The pages that hold the rows, in order.
+    pub pages: Vec<u32>,
+    /// Rows that a later request can restore; the last page may hold fewer than a full page of them.
+    pub rows: usize,
+    pub snaps: Vec<usize>,
+}
+
 impl Scheduler {
     pub fn new(cfg: Config) -> Self {
         Self::with_lanes(cfg, default_lanes())
@@ -294,16 +305,19 @@ impl Scheduler {
             }
             return Err(AdmitError::NoPages);
         };
+        if let Some(s) = hit.snapshot {
+            self.cache.renew_level(&prompt[..hit.tokens], s);
+        }
         // A completion hit's partial page is copied into the lane's first fresh page.
         let cow = hit.tail_page.map(|p| (p, fresh[0]));
         let cow_block = if cow.is_some() { hit.tokens / BLOCK } else { usize::MAX };
         let decode_floor = hit.decode_block.unwrap_or(usize::MAX).min(cow_block);
         let mut pages = hit.pages;
         pages.extend(fresh);
+        let spare = self.cache.ends_shared_with(&self.prompts);
         // Snapshot slots for the prefill, deepest boundary first (a follow-up turn
         // extends the prompt, so the last boundary is the one it hits); if the pool
-        // is short, evict cached snapshots until one frees (an evicted snapshot that
-        // a running prefill still holds frees nothing; with `keep_turns`, block
+        // is short, evict cached snapshots until one frees (with `keep_turns`, block
         // snapshots first, cached completions only above one per lane), and failing
         // that, take fewer.
         let mut snapshots = Vec::new();
@@ -325,10 +339,15 @@ impl Scheduler {
                     self.cache.evict_block_snapshot(&mut self.snaps)
                         || (self.cache.completions() > self.prompts.len() && self.cache.evict_snapshot(&mut self.pages, &mut self.snaps))
                 } else if self.retention == Retention::Recent2 {
-                    // Unprotected holders first; another conversation's protected holder only for this
-                    // prompt's deepest boundary (k == 0), never for its interior ones.
-                    self.cache.evict_unprotected(RECENT_KEEP, &mut self.pages, &mut self.snaps)
-                        || (k == 0 && self.cache.evict_snapshot(&mut self.pages, &mut self.snaps))
+                    // Unprotected holders first; anything else only for this prompt's deepest boundary (k == 0), never
+                    // for its interior ones: an interior boundary of a running lane, then a protected holder: the
+                    // session's own oldest, or the cheapest of the others, or, when only common beginnings are left,
+                    // the least recently used.
+                    self.cache.evict_unprotected(RECENT_KEEP, &spare, &mut self.pages, &mut self.snaps)
+                        || (k == 0
+                            && (Self::take_interior(&mut self.taken, &self.prompts, prompt, |l| Self::runs(&self.lanes, l), true).map(|s| self.snaps.release(s)).is_some()
+                                || self.cache.evict_protected(RECENT_KEEP, prompt, 0, &mut self.pages, &mut self.snaps)
+                                || self.cache.evict_snapshot(&mut self.pages, &mut self.snaps)))
                 } else {
                     self.cache.evict_snapshot(&mut self.pages, &mut self.snaps)
                 };
@@ -351,6 +370,43 @@ impl Scheduler {
         Ok(Admission { lane, state_slot, ple_slot, pages, restored: hit.tokens, restore_from: hit.snapshot, snapshots, cow })
     }
 
+    /// Retention `recent2`: takes back a boundary that a running lane's prefill took, of the lane that has the most, but
+    /// never a lane's deepest one. The one that leaves the smallest gap goes, the shallower among equals, so a long prompt
+    /// is thinned evenly and does not lose its beginning first, where text that sessions share usually ends. A prompt with more boundaries than the pool has slots takes them all and
+    /// caches them only when its request ends. Until then no holder in the cache could make room, so every long prompt
+    /// admitted meanwhile got no boundary at all, and its session's next turn read the whole prompt again: seen with
+    /// eight sessions of 261,000 tokens and 16 slots. A lane that is still prefilling keeps its slots, because its pass
+    /// has yet to fill them. The last boundary of a beginning that another lane's prompt, or `new`, shares goes only
+    /// with `any`, and when nothing else can: a new session with that beginning restores there. `lanes_of` says which lanes
+    /// may give one. None if they have none to give.
+    fn take_interior(taken: &mut [Vec<(usize, u32)>], prompts: &[Vec<u32>], new: &[u32], lanes_of: impl Fn(usize) -> bool, any: bool) -> Option<u32> {
+        let mut best = None;
+        for l in (0..taken.len()).filter(|&l| lanes_of(l)).filter(|&l| taken[l].len() > 1) {
+            let last = taken[l].iter().map(|t| t.0).max().unwrap();
+            let others = prompts.iter().enumerate().filter(|&(o, _)| o != l).map(|(_, p)| &p[..]).chain([new]);
+            let shared: Vec<usize> = others
+                .filter_map(|o| {
+                    let common = prompts[l].iter().zip(o).take_while(|(a, b)| a == b).count();
+                    taken[l].iter().map(|t| t.0).filter(|&at| at <= common).max()
+                })
+                .collect();
+            for (i, &(at, _)) in taken[l].iter().enumerate().filter(|(_, t)| t.0 != last) {
+                let below = taken[l].iter().map(|t| t.0).filter(|&t| t < at).max().unwrap_or(0);
+                let above = taken[l].iter().map(|t| t.0).filter(|&t| t > at).min().unwrap();
+                let key = (shared.contains(&at), Reverse(taken[l].len()), above - below, at);
+                if (any || !key.0) && best.is_none_or(|(k, _, _)| key < k) {
+                    best = Some((key, l, i));
+                }
+            }
+        }
+        best.map(|(_, l, i)| taken[l].remove(i).1)
+    }
+
+    /// Whether lane `lane`'s prompt is read and its request runs.
+    fn runs(lanes: &LaneTable, lane: usize) -> bool {
+        matches!(lanes.lanes.get(lane), Some(crate::lane::LaneState::Running { .. }))
+    }
+
     /// The engine has copied a completion's partial page ([`Admission::cow`]):
     /// drop the cache page's reference.
     pub fn cow_done(&mut self, page: u32) {
@@ -363,12 +419,13 @@ impl Scheduler {
         // With `keep_turns`: a block snapshot first (it saves at most 2,047 rows of
         // prefill), a cached turn only when no block snapshot is left (it saves a whole
         // re-prefill).
-        // With `Retention::Recent2` (and not `keep_turns`), only unprotected holders: a finished turn's completion
-        // (worker.rs cache_turn) never evicts another conversation's newest snapshots; with none, it is not cached.
+        // With `Retention::Recent2` (and not `keep_turns`), only unprotected holders; a finished turn may go on to the
+        // protected ones ([`alloc_turn_snapshot`](Self::alloc_turn_snapshot)).
         let recent2 = !self.keep_turns && self.retention == Retention::Recent2;
         while self.snaps.free_count() == 0 {
             let freed = if recent2 {
-                self.cache.evict_unprotected(RECENT_KEEP, &mut self.pages, &mut self.snaps)
+                let spare = self.cache.ends_shared_with(&self.prompts);
+                self.cache.evict_unprotected(RECENT_KEEP, &spare, &mut self.pages, &mut self.snaps)
             } else {
                 (self.keep_turns && self.cache.evict_block_snapshot(&mut self.snaps))
                     || self.cache.evict_snapshot(&mut self.pages, &mut self.snaps)
@@ -380,29 +437,43 @@ impl Scheduler {
         self.snaps.alloc()
     }
 
-    /// A snapshot slot for the finished turn in `lane`: as [`alloc_snapshot`](Self::alloc_snapshot), and when recent2
-    /// protects every cached snapshot, the oldest of the turn's own session, the shallowest among equals. The session's
-    /// snapshots are the cached ones and the boundaries this lane's prefill took, which are the newest and enter the
-    /// cache when the lane finishes. The last one is never taken: it is what the next prompt restores from when the
-    /// client does not send the reply back. Only below or beside a fork between prompts; a session alone under its root
-    /// block is not cached then, as before.
-    pub fn alloc_turn_snapshot(&mut self, lane: usize) -> Option<u32> {
+    /// A snapshot slot for the finished turn in `lane`, whose `committed` tokens it is to hold. None, with nothing
+    /// dropped, when the cache would not take the turn ([`PrefixCache::takes_completion`]). Otherwise as
+    /// [`alloc_snapshot`](Self::alloc_snapshot). When recent2 protects every cached snapshot, the turn's own session
+    /// gives up its oldest if it has [`RECENT_KEEP`]: the boundaries that this lane's prefill took count too, as the
+    /// newest, and an interior one of them goes when no cached one can, but not the end of a beginning that others
+    /// share: then one that another running lane can spare goes, or the turn is not cached. Else an interior boundary of a running lane goes
+    /// ([`take_interior`](Self::take_interior)), and then the cheapest of the other sessions
+    /// ([`PrefixCache::evict_protected`]).
+    pub fn alloc_turn_snapshot(&mut self, lane: usize, committed: &[u32]) -> Option<u32> {
+        if !self.cache.takes_completion(committed) {
+            return None;
+        }
         let slot = self.alloc_snapshot();
         if slot.is_some() || self.keep_turns || self.retention != Retention::Recent2 {
             return slot;
         }
-        let own = self.cache.own_holders(&self.prompts[lane])?;
-        let taken = &mut self.taken[lane];
-        if own.len() + taken.len() < RECENT_KEEP {
+        let (own, taken) = (&self.prompts[lane], &self.taken[lane]);
+        let cached = self.cache.own_holders(own);
+        let full = cached.len() + taken.len() >= RECENT_KEEP && !cached.iter().any(|h| self.cache.frees_slot(h, &self.snaps));
+        let n = taken.len();
+        let runs = |l: usize| Self::runs(&self.lanes, l);
+        if full && n > 0 {
+            let slot = Self::take_interior(&mut self.taken, &self.prompts, &[], |l| l == lane, false)
+                .or_else(|| Self::take_interior(&mut self.taken, &self.prompts, &[], runs, false));
+            return slot.or_else(|| {
+                // Only the end of a shared beginning and its deepest boundary are left: then the turn is not cached.
+                let taken = &mut self.taken[lane];
+                if taken.len() > 1 { None } else { taken.pop().map(|t| t.1) }
+            });
+        }
+        if let Some(slot) = Self::take_interior(&mut self.taken, &self.prompts, &[], runs, true) {
+            return Some(slot);
+        }
+        if !self.cache.evict_protected(RECENT_KEEP, own, n, &mut self.pages, &mut self.snaps) {
             return None;
         }
-        if let Some(&oldest) = own.last() {
-            self.cache.drop_holder(oldest, &mut self.pages, &mut self.snaps);
-            // None while a running prefill still copies from it.
-            return self.snaps.alloc();
-        }
-        let shallowest = (0..taken.len()).min_by_key(|&i| taken[i].0)?;
-        Some(taken.remove(shallowest).1)
+        self.snaps.alloc()
     }
 
     /// A snapshot slot for lane `lane`'s completion or prompt end,
@@ -562,6 +633,24 @@ impl Scheduler {
         let row = self.cfg.pages_per_lane as usize;
         let need_total = (prompt_len + round_tokens()).div_ceil(BLOCK) + 1;
         need_total + ((prompt_len + max_new.min(reserve_max_new()) + round_tokens()).div_ceil(BLOCK) + 1).min(row).saturating_sub(need_total)
+    }
+
+    /// What the cache takes when lane `lane` finishes with `tokens` tokens: with the turn's own snapshot `turn` all of
+    /// them ([`finish_completion`](Self::finish_completion)), without it the prompt's full blocks
+    /// ([`finish`](Self::finish)). The snapshots of the lane's prefill enter with both.
+    pub fn to_cache(&self, lane: usize, tokens: usize, turn: Option<u32>) -> ToCache {
+        let rows = if turn.is_some() { tokens } else { tokens / BLOCK * BLOCK };
+        self.rows_to_cache(lane, rows, self.taken[lane].iter().map(|&(_, s)| s).chain(turn))
+    }
+
+    /// What the cache takes with lane `lane`'s prompt end in snapshot `snap` ([`cache_prompt_end`](Self::cache_prompt_end)).
+    pub fn prompt_end_to_cache(&self, lane: usize, snap: u32) -> ToCache {
+        self.rows_to_cache(lane, self.prompts[lane].len().saturating_sub(1), [snap])
+    }
+
+    fn rows_to_cache(&self, lane: usize, rows: usize, snaps: impl IntoIterator<Item = u32>) -> ToCache {
+        let pages = self.page_rows[lane][..rows.div_ceil(BLOCK)].to_vec();
+        ToCache { pages, rows, snaps: snaps.into_iter().map(|s| s as usize).collect() }
     }
 
     /// The request in `lane` finished normally: caches its prompt (pages and
@@ -1801,7 +1890,7 @@ mod tests {
                 assert!(s.grow(lane, n + out_n).is_some(), "the page pool ran short (it is sized not to)");
                 let reply = prompt(5000 + 16 * g + turn as u32, out_n);
                 let committed: Vec<u32> = p.iter().chain(&reply[..out_n - 1]).copied().collect();
-                match s.alloc_turn_snapshot(lane) {
+                match s.alloc_turn_snapshot(lane, &committed) {
                     Some(snap) => s.finish_completion(&mut mb, lane, &committed, snap),
                     None => s.finish(&mut mb, lane),
                 }
@@ -1940,7 +2029,7 @@ mod tests {
             assert!(s.grow(lane, p.len() + out_n).is_some(), "the page pool ran short (it is sized not to)");
             let reply = prompt(5000 + 16 * g + t, out_n);
             let committed: Vec<u32> = p.iter().chain(&reply[..out_n - 1]).copied().collect();
-            match if tails { s.alloc_turn_snapshot(lane) } else { None } {
+            match if tails { s.alloc_turn_snapshot(lane, &committed) } else { None } {
                 Some(snap) => s.finish_completion(mb, lane, &committed, snap),
                 None => s.finish(mb, lane),
             }
@@ -2092,7 +2181,7 @@ mod tests {
         s.start(mb, a.lane, LaneParams::default());
         s.grow(a.lane, p.len() + 101).unwrap();
         let committed: Vec<u32> = p.iter().copied().chain(prompt(900 + id as u32, 100)).collect();
-        let slot = s.alloc_turn_snapshot(a.lane);
+        let slot = s.alloc_turn_snapshot(a.lane, &committed);
         match slot {
             Some(snap) => s.finish_completion(mb, a.lane, &committed, snap),
             None => s.finish(mb, a.lane),
@@ -2101,8 +2190,9 @@ mod tests {
         (a.restored, committed, slot.is_some())
     }
 
-    /// Every slot is protected by ended sessions of the client: a new session's first turn keeps its one boundary and is
-    /// not cached; its next turn replaces its own older snapshot, and no other session pays for the turn.
+    /// Every slot is protected by ended sessions of the client: a new session's boundary and first turn take the ends of
+    /// the older ones, which cost the least to read again. Its next prompt and turn replace its own older snapshots, and no
+    /// other session pays for them.
     #[test]
     fn a_finished_turn_replaces_its_own_sessions_older_snapshot() {
         let mut s = Scheduler::with_lanes(Config { pages: 4000, pages_per_lane: 300, snapshots: 4 }, 2);
@@ -2112,17 +2202,20 @@ mod tests {
             assert!(full_turn(&mut s, &mut mb, id, &client_prompt(seed, 3000)).2);
         }
         assert_eq!((s.cache.snapshots(), s.snaps.free_count()), (4, 0));
-        // Its boundary at 2048 takes the oldest session's turn.
+        // Its boundary at 2048 takes the oldest session's turn, and its turn the other one's.
         let (restored, _, cached) = full_turn(&mut s, &mut mb, 3, &client_prompt(73, 3000));
-        assert_eq!((restored, cached), (0, false), "the only snapshot of the session stays");
-        // Its boundary at 4096 takes the oldest session's last one, and the turn takes its own 2048.
+        assert_eq!((restored, cached), (0, true));
+        assert_eq!((s.cache.snapshots(), s.cache.completions()), (4, 1));
+        // Its boundary at 4096 takes its own first turn, and the new turn its own 2048.
         let (restored, committed, cached) = full_turn(&mut s, &mut mb, 3, &client_prompt(73, 5000));
         assert_eq!((restored, cached), (2048, true));
-        assert_eq!((s.cache.snapshots(), s.cache.completions()), (4, 2));
+        assert_eq!((s.cache.snapshots(), s.cache.completions(), s.cache.paid_by_others()), (4, 1, 2));
         // The next prompt sends the reply back.
         let next: Vec<u32> = committed.iter().copied().chain(prompt(74, 50)).collect();
         assert_eq!(prompt_turn(&mut s, &mut mb, 3, &next), committed.len());
-        assert_eq!(prompt_turn(&mut s, &mut mb, 2, &client_prompt(72, 3500)), 2048, "the session beside it kept its own");
+        for (id, seed) in [(1, 71), (2, 72)] {
+            assert_eq!(prompt_turn(&mut s, &mut mb, id, &client_prompt(seed, 3500)), 2048, "an older session kept its boundary");
+        }
         s.cache.clear(&mut s.pages, &mut s.snaps);
         assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 4));
     }
@@ -2131,6 +2224,53 @@ mod tests {
         let mut s = Scheduler::with_lanes(Config { pages: 4000, pages_per_lane: 300, snapshots: 16 }, 2);
         s.retention = Retention::Recent2;
         (s, Box::default())
+    }
+
+    /// What the insert check reads is what the cache then holds, no page and no snapshot less or more: for a turn, for a
+    /// prompt without its turn, and for a prompt end.
+    #[test]
+    fn the_cache_takes_exactly_what_to_cache_names() {
+        for n in [70, 2100, 5000, 6400, 6401] {
+            for way in ["turn", "prompt", "prompt end"] {
+                let (mut s, mut mb) = sixteen_slots();
+                let p = prompt(500, n);
+                let a = s.admit(1, &p).unwrap();
+                s.start(&mut mb, a.lane, LaneParams::default());
+                s.grow(a.lane, n + 101).unwrap();
+                let committed: Vec<u32> = p.iter().copied().chain(prompt(501, 100)).collect();
+                let c = match way {
+                    "turn" => {
+                        let snap = s.alloc_turn_snapshot(a.lane, &committed).unwrap();
+                        let c = s.to_cache(a.lane, committed.len(), Some(snap));
+                        s.finish_completion(&mut mb, a.lane, &committed, snap);
+                        c
+                    }
+                    "prompt" => {
+                        let c = s.to_cache(a.lane, n, None);
+                        s.finish(&mut mb, a.lane);
+                        c
+                    }
+                    _ => {
+                        let snap = s.alloc_snapshot_for(a.lane).unwrap();
+                        let c = s.prompt_end_to_cache(a.lane, snap);
+                        assert!(s.cache_prompt_end(a.lane, snap));
+                        s.cancel(&mut mb, a.lane);
+                        c
+                    }
+                };
+                s.on_applied(mb.posted);
+                let held = |pool: &RefPool, ids: &[u32], all: u32| ids.iter().all(|&i| pool.refs(i) == 1) && pool.free_count() == all - ids.len() as u32;
+                let snaps: Vec<u32> = c.snaps.iter().map(|&k| k as u32).collect();
+                assert!(held(&s.pages, &c.pages, 4000), "{way} {n}: pages");
+                assert!(held(&s.snaps, &snaps, 16), "{way} {n}: snapshots");
+                let (rows, boundaries) = match way {
+                    "turn" => (n + 100, n.div_ceil(SNAP_EVERY) - 1 + 1),
+                    "prompt" => (n / BLOCK * BLOCK, n.div_ceil(SNAP_EVERY) - 1),
+                    _ => (n - 1, 1),
+                };
+                assert_eq!((c.rows, c.pages.len(), snaps.len()), (rows, rows.div_ceil(BLOCK), boundaries), "{way} {n}");
+            }
+        }
     }
 
     /// `n` tokens of session `seed` of a client whose sessions share 5,189 tokens, two boundaries among them.

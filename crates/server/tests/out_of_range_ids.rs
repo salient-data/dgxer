@@ -38,7 +38,9 @@ fn ids_past_the_tokenizer_limit_decode_to_nothing() {
 
     // the control: an ordinary token from encoding plain text
     let control = tok.encode("hello")[0];
-    let mut ids = vec![control, 248_077, 248_255, 248_319];
+    // Muse's tokenizer names every column of its lm_head, so no id inside the width is past its limit: under Muse
+    // only ids inside are tested, and what an id past the limit decodes to is not checked.
+    let mut ids = if cfg!(dgx_muse) { vec![control, 200_000, MODEL_VOCAB - 1] } else { vec![control, 248_077, 248_255, 248_319] };
     ids.dedup();
     for &id in &ids {
         assert!(id < MODEL_VOCAB, "id {id} is past the lm_head width");
@@ -77,7 +79,7 @@ fn ids_past_the_tokenizer_limit_decode_to_nothing() {
     }
 
     // out-of-range ids inside a longer stream change nothing about their neighbours
-    let past = if limit <= 248_077 { 248_077 } else { limit.min(MODEL_VOCAB - 1) };
+    let past = if limit <= 248_077 && !cfg!(dgx_muse) { 248_077 } else { limit.min(MODEL_VOCAB - 1) };
     if past >= limit {
         let with = [control, past, control];
         assert_eq!(tok.decode(&with), tok.decode(&[control, control]));

@@ -426,30 +426,36 @@ GEMV_IN_BF16_M64G(8)
 //   X[m][s*HIDDEN + n] = bf16(X + y * 2 * sigmoid(inj[m][s] / 4))
 // which is the hyper-connection combine of the attention output.
 // Qwen3.8: PO_K 6144 -> PO_N 2560, grid 3 x 16 = 48 (PO_STRIPS 20, PO_CPW 2).
-// Qwen4:   PO_K 4096 -> PO_N 2048, grid 2 x 16 = 32 (PO_STRIPS 16, PO_CPW 2).
-// The host launches exactly PO_KSPLIT x PO_RG blocks (dgx_kernels::dense::PROJ_OUT_GRID),
-// not the 48-block grid of the other dense kernels.
+// Qwen4:   PO_K 4096 -> PO_N 2048, grid 2 x 24 = 48 (PO_FP8_RG), and 2 x 16 = 32 (PO_RG, PO_STRIPS 16) for the
+//          _x2 and _bf16 forms; PO_CPW 2.
+// The host launches exactly PO_KSPLIT x the form's row groups (dgx_kernels::dense::proj_out_grid).
 // The input width is the attention output (NQ * HEAD_DIM) or the GDN output (GDN_VDIM); both are
 // 6144 for Qwen3.8 and 4096 for Qwen4.
 static_assert(dgx_shape::NQ * dgx_shape::HEAD_DIM == dgx_shape::GDN_VDIM, "gemv_proj_out serves both attention and GDN outputs");
 // Tuning (shapes.def T_PO_KSPLIT, T_PO_RG). Constraints, asserted below:
 //   PO_KCH == PO_KSPLIT * PO_KS * PO_CPW (the K parts tile the chunks exactly), and
-//   PO_N / 8 == PO_RG * PO_STRIPS (the row groups tile the strips exactly).
+//   PO_N / 8 == PO_RG * PO_STRIPS (PO_RG row groups tile the strips exactly).
+// The FP8 form uses as many row groups as fill the 48 SMs (PO_FP8_RG). Where they do not divide the strips, the
+// groups differ by one strip: Qwen4's 256 strips give 24 groups of 10 or 11. The groups do not change a result:
+// every output is the sum of the same PO_KSPLIT partial sums in the same order.
 // Qwen3.8: PO_KCH = 6144 / 64 = 96 = 3 x 16 x 2; strips 2560 / 8 = 320 = 16 x 20.
 // Qwen4: PO_K 4096 gives PO_KCH = 64, which PO_KSPLIT 3 does not divide (64 / 3), so PO_KSPLIT is 2:
 //   64 = 2 x 16 x 2 (PO_CPW 2, as for Qwen3.8, so the streamer is instantiated the same way);
 //   strips 2048 / 8 = 256 = 16 x 16 (PO_STRIPS 16). PO_KSPLIT 4 would need a 64-block grid, which
-//   is 1.33 waves on 48 SMs; 32 blocks leave 16 SMs idle in this kernel. The choice is unmeasured.
+//   is 1.33 waves on 48 SMs. For the FP8 form, 48 blocks took 6 to 9 % less time than 32 (1 to 32 rows, the
+//   kernel alone); the _x2 and _bf16 forms are unmeasured and keep 32.
 constexpr int PO_K = dgx_shape::GDN_VDIM, PO_N = dgx_shape::HIDDEN, PO_KCH = PO_K / CHUNK_K, PO_KSPLIT = dgx_shape::T_PO_KSPLIT, PO_RG = dgx_shape::T_PO_RG;
 constexpr int PO_KS = 16, PO_CPW = PO_KCH / PO_KSPLIT / PO_KS, PO_STRIPS = PO_N / 8 / PO_RG;
+constexpr int PO_FP8_RG = 48 / PO_KSPLIT;
 static_assert(PO_KSPLIT * PO_KS * PO_CPW == PO_KCH, "gemv_proj_out: the K parts must tile the K chunks exactly");
 static_assert(PO_RG * PO_STRIPS == PO_N / 8, "gemv_proj_out: the row groups must tile the output strips exactly");
 static_assert(PO_KSPLIT * PO_RG <= 48, "gemv_proj_out: one block per SM");
-static_assert(PO_RG <= 16, "gemv_proj_out: the host zeroes PROJ_OUT_COUNTERS (16) counters, one per row group");
+static_assert(PO_RG <= PO_FP8_RG, "gemv_proj_out: the host zeroes PROJ_OUT_COUNTERS (PO_FP8_RG) counters, one per row group");
 
 // TERMS = 2: w / scales are an FP8x2 weight of PO_N / 8 strips (stream.cuh).
 // BF (TERMS = 2): w is a BF16 strip-layout weight; scales is not read.
-template <int MT, int TERMS = 1, bool BF = false>
+// RG: output row groups; the launch has PO_KSPLIT x RG blocks.
+template <int MT, int RG, int TERMS = 1, bool BF = false>
 __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scales, const bf16* x, int ldx, int M,
                                               bf16* X, int ldX, const bf16* inj, int ldinj, float* partial,
                                               unsigned* counters DGX_RS_PARAM) {
@@ -457,10 +463,14 @@ __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scale
     __shared__ float red[S::RED_FLOATS];
     __shared__ bool last;
     const int rg = blockIdx.x / PO_KSPLIT, kq = blockIdx.x % PO_KSPLIT;
+    // The group's strips [s0, s1).
+    constexpr int SN = PO_N / 8;
+    constexpr bool EVEN = SN % RG == 0;
+    const int s0 = EVEN ? rg * (SN / RG) : rg * SN / RG, s1 = EVEN ? (rg + 1) * (SN / RG) : (rg + 1) * SN / RG;
     float* mine = partial + (size_t)kq * 32 * PO_N;
     const uint4* w_lo = TERMS == 2 && !BF ? x2_lo_codes(w, PO_N / 8, PO_KCH) : nullptr;
     const float* s_lo = TERMS == 2 && !BF ? x2_lo_scales(scales, PO_N / 8, PO_KCH) : nullptr;
-    S::run(w, scales, PO_KCH, kq * PO_KS * PO_CPW, rg * PO_STRIPS, (rg + 1) * PO_STRIPS, x, ldx, M, red,
+    S::run(w, scales, PO_KCH, kq * PO_KS * PO_CPW, s0, s1, x, ldx, M, red,
            [&](int s, int n, int m, float v) { mine[m * PO_N + s * 8 + n] = v; }, w_lo, s_lo);
 
     __threadfence();
@@ -472,9 +482,9 @@ __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scale
     __syncthreads();
     if (!last) return;
     __threadfence();
-    const int n0 = rg * PO_STRIPS * 8;
-    for (int e = threadIdx.x; e < M * PO_STRIPS * 8; e += blockDim.x) {
-        const int m = e / (PO_STRIPS * 8), n = n0 + e % (PO_STRIPS * 8);
+    const int n0 = s0 * 8, nn = EVEN ? SN / RG * 8 : (s1 - s0) * 8;
+    for (int e = threadIdx.x; e < M * nn; e += blockDim.x) {
+        const int m = e / nn, n = n0 + e % nn;
         float v = 0.f;
 #pragma unroll
         for (int k = 0; k < PO_KSPLIT; ++k) v += __ldcg(partial + ((size_t)k * 32 + m) * PO_N + n);
@@ -488,7 +498,7 @@ __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scale
     }
 }
 
-// partial: FP32 scratch [3][32][2560]; counters: 16 u32, zero before the
+// partial: FP32 scratch [PO_KSPLIT][32][PO_N]; counters: PO_FP8_RG u32, zero before the
 // first launch and left zero by every launch.
 #define GEMV_PROJ_OUT(MT)                                                                                     \
     extern "C" __global__ void __launch_bounds__(PO_KS * 32, 1)                                               \
@@ -496,7 +506,7 @@ __device__ __forceinline__ void proj_out_body(const uint4* w, const float* scale
                             const bf16* x, int ldx, int M, bf16* X, int ldX,       \
                             const bf16* inj, int ldinj, float* __restrict__ partial,            \
                             unsigned* __restrict__ counters DGX_RS_PARAM) {                                                \
-        proj_out_body<MT>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);                       \
+        proj_out_body<MT, PO_FP8_RG>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);                       \
     }
 GEMV_PROJ_OUT(8)
 GEMV_PROJ_OUT(16)
@@ -508,7 +518,7 @@ GEMV_PROJ_OUT(32)
                                const bf16* x, int ldx, int M, bf16* X, int ldX,                               \
                                const bf16* inj, int ldinj, float* __restrict__ partial,                       \
                                unsigned* __restrict__ counters DGX_RS_PARAM) {                                             \
-        proj_out_body<MT, 2>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);                    \
+        proj_out_body<MT, PO_RG, 2>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);                    \
     }
 GEMV_PROJ_OUT_X2(8)
 GEMV_PROJ_OUT_X2(16)
@@ -521,7 +531,7 @@ GEMV_PROJ_OUT_X2(32)
                                  const bf16* x, int ldx, int M, bf16* X, int ldX,                             \
                                  const bf16* inj, int ldinj, float* __restrict__ partial,                     \
                                  unsigned* __restrict__ counters DGX_RS_PARAM) {                              \
-        proj_out_body<MT, 2, true>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);   \
+        proj_out_body<MT, PO_RG, 2, true>(w, scales, x, ldx, M, X, ldX, inj, ldinj, partial, counters DGX_RS_ARG);   \
     }
 GEMV_PROJ_OUT_BF16(8)
 GEMV_PROJ_OUT_BF16(16)

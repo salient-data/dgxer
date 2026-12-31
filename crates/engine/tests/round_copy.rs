@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use dgx_engine::copy_index::{CopyConfig, CopyIndex};
 use dgx_gpu::{Context, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 use dgx_spec::round::{CSTAT_COMPARED, CSTAT_GATED, CSTAT_H_LAND, CSTAT_H_PROOF, CSTAT_LOOKUP, CSTAT_PROVED, CSTAT_SHADOWED, CSTAT_SHORT, CopyRound, FLAG_COPY_FIRST, FLAG_COPY_PROBE, FLAG_COPY_REMAINDER, FLAG_COPY_SHADOW, FLAG_PROBE_GREEDY, FLAG_S2_COPY_ROWS, FLAG_S2_MIN_TIER, FLAG_SHADOW_GREEDY, LaneOp, OP_START, OP_STOP, RoundBufs, RoundState};
 use dgx_spec::sample::{MAX_CAND, SampleSeq};
 
@@ -60,7 +60,7 @@ static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn env() -> Env {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let streams = [Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap()];
     Env { ctx, module, streams }
 }

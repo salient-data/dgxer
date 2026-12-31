@@ -268,6 +268,43 @@ fn a_changed_setting_is_caught() {
     assert!(differ[0].starts_with("copy: serve-engine.sh Some(\"false\"), dgxer Some(\"true\")"), "{differ:?}");
 }
 
+/// Muse has no second way to start (tools/serve-engine.sh refuses it), so its server reads the settings file that dgxer
+/// writes, natively and for the container, and must resolve every setting in it to the recipe's value.
+#[test]
+#[ignore = "needs the Muse serve binary; tools/check-recipes.sh runs it"]
+fn muse_starts_with_its_recipes_settings() {
+    let bin = serve_bin("muse");
+    let r = Store::load(None).unwrap().resolve("muse-nvfp4").unwrap();
+    let root = std::env::temp_dir().join(format!("dgxer-parity-muse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".config/dgxer")).unwrap();
+    std::fs::write(root.join(".config/dgxer/api-key"), "k\n").unwrap();
+    let home = root.display().to_string();
+    let lookup = move |k: &str| (k == "HOME").then(|| home.clone());
+    let ctx = Context { repo: repo_root(), env: &lookup, serve_bin: Some(bin.clone()), look: &plan::look_at };
+    let (rev, drev) = (r.str("model", "revision").unwrap(), r.str("model", "drafter_revision").unwrap());
+    let we = parse_weights_env(&format!(
+        "MODEL_HOST=/hub/muse\nMODEL_REV={rev}\nPACKED=/w/m.dgxw\nDRAFTER_HOST=/hub/draft\nDRAFTER_REV={drev}\nDRAFTER_PACKED=/w/d.dgxw\n"
+    ))
+    .unwrap();
+    for backend in [Backend::Native, Backend::Container] {
+        let p = plan::start_plan(&r, &ctx, backend, Some(&we), "dgxer:test").unwrap();
+        // The key file as this machine has it: the container's path is a mount.
+        let text = p.serve_toml.replace(plan::C_API_KEY, &root.join(".config/dgxer/api-key").display().to_string());
+        let file = root.join("serve.toml");
+        std::fs::write(&file, &text).unwrap();
+        let printed = print_config(&bin, &["--config".into(), file.display().to_string()], &[]).unwrap();
+        let wanted: toml::Table = text.parse().unwrap();
+        assert!(wanted.contains_key("drafter_checkpoint") && wanted.contains_key("drafter_packed"), "{text}");
+        for (k, v) in &wanted {
+            let got = &printed.iter().find(|s| s.name == *k).unwrap_or_else(|| panic!("{k}: the server does not print it")).value;
+            let want = v.as_str().map_or_else(|| v.to_string(), String::from);
+            assert!(k == "api_key_file" || got.as_deref().is_some_and(|g| g.trim_matches('"') == want), "{k}: {got:?}, the recipe says {want:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn unquotes_printf_q_words() {
     assert_eq!(unquote_words("docker run -v /a\\ b:/c:ro x "), vec!["docker", "run", "-v", "/a b:/c:ro", "x"]);

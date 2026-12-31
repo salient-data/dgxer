@@ -27,7 +27,7 @@ fn all_codes_and_scales_match_the_cpu_rule() {
     }
     assert_eq!((HEAD, dgx_ple::NV_ROW_BYTES), (128, SLOT));
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     let f = module.function(names::PLE_GATHER_NVFP4_BF16).unwrap();
     let slots = TOKENS * NUM_HEADS;

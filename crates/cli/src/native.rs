@@ -6,6 +6,7 @@
 //! still names the recorded executable, so a pid the kernel has reused for another program is never signalled.
 
 use crate::plan::Cmd;
+use crate::settings;
 use crate::store;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -142,7 +143,8 @@ pub fn build_cmds(family: &str, p: &BuildPaths, image: bool) -> Result<Vec<Cmd>>
         ("CXXFLAGS".to_string(), cflags),
     ];
     let cargo = |rest: &[&str]| Cmd { env: env.clone(), argv: ["cargo", "build", "--release", "--locked"].iter().chain(rest).map(|s| s.to_string()).collect() };
-    let mut cmds = vec![cargo(&["-p", "dgx-serving", "--bin", "dgx-serve-cuda"]), cargo(&["-p", "dgx-loader", "--example", "weights"])];
+    let [kind, packer] = settings::packer_target(family);
+    let mut cmds = vec![cargo(&["-p", "dgx-serving", "--bin", "dgx-serve-cuda"]), cargo(&["-p", settings::packer_package(family), kind, packer])];
     if image {
         cmds.push(cargo(&["-p", "dgx-server", "--bin", "dgx-serve"]));
         cmds.push(cargo(&["-p", "dgx-cli", "--bin", "dgxer"]));
@@ -150,12 +152,12 @@ pub fn build_cmds(family: &str, p: &BuildPaths, image: bool) -> Result<Vec<Cmd>>
     Ok(cmds)
 }
 
-/// Where `build_cmds(.., image = true)` leaves each binary the release image ships, by its name in the image.
-pub fn image_binaries(target: &Path) -> [(&'static str, PathBuf); 4] {
+/// Where `build_cmds(family, .., image = true)` leaves each binary the release image ships, by its name in the image.
+pub fn image_binaries(target: &Path, family: &str) -> [(&'static str, PathBuf); 4] {
     let r = target.join("release");
     [
         ("dgx-serve-cuda", r.join("dgx-serve-cuda")),
-        ("dgx-weights", r.join("examples/weights")),
+        ("dgx-weights", settings::Tool::Weights.built(target, family)),
         ("dgx-serve", r.join("dgx-serve")),
         ("dgxer", r.join("dgxer")),
     ]
@@ -229,24 +231,33 @@ impl RunRecord {
         }
     }
     /// The environment variable that gave this running server its key. A native record from before v1.12.2 does not say it,
-    /// so the server's own environment does: only whether it has one of the two names with a value.
+    /// so the server's own environment does: only whether it has one of the two names with a value. An error when it cannot
+    /// be read: also when it is empty, as for a process that ends, or when the process is no longer the recorded server.
     pub fn key_variable(&self) -> Result<Option<String>> {
         match (&self.key_from, &self.container) {
             (Some(v), _) => Ok(Some(v.clone()).filter(|v| !v.is_empty())),
             (None, Some(_)) => Ok(None),
             (None, None) => {
                 let p = format!("/proc/{}/environ", self.pid);
-                Ok(key_name_in(&std::fs::read(&p).with_context(|| format!("reading {p}"))?))
+                // Before and after: a process that ends and gives its id to another one between them is seen.
+                let since = start_ticks(self.pid);
+                let is_it = || liveness(self) == Liveness::Running && start_ticks(self.pid) == since;
+                let before = is_it();
+                let env = std::fs::read(&p).with_context(|| format!("reading {p}"))?;
+                if !before || env.is_empty() || !is_it() {
+                    bail!("pid {} no longer is the recorded server", self.pid);
+                }
+                Ok(key_name_in(&env))
             }
         }
     }
 }
 
 /// The variable of a process's environment that gives a server its key. A key file counts before a key, and an empty
-/// variable counts as absent, both as in the server.
+/// variable counts as absent, both as in the server, which trims every kind of blank.
 fn key_name_in(environ: &[u8]) -> Option<String> {
     let set = |n: &str| {
-        let value = |x: &[u8]| x.strip_prefix(n.as_bytes())?.strip_prefix(b"=".as_slice()).map(|v| !v.trim_ascii().is_empty());
+        let value = |x: &[u8]| x.strip_prefix(n.as_bytes())?.strip_prefix(b"=".as_slice()).map(|v| !String::from_utf8_lossy(v).trim().is_empty());
         environ.split(|b| *b == 0).any(|x| value(x) == Some(true))
     };
     ["DGX_API_KEY_FILE", "DGX_API_KEY"].into_iter().find(|n| set(n)).map(String::from)
@@ -1204,8 +1215,18 @@ mod tests {
         assert!(c[1].shell().ends_with("-p dgx-loader --example weights"));
         assert_eq!(c[0].env, c[1].env);
         use crate::settings::Tool;
-        assert_eq!(Tool::Serve.built(Path::new("/t")), Path::new("/t/release/dgx-serve-cuda"));
-        assert_eq!(Tool::Weights.built(Path::new("/t")), Path::new("/t/release/examples/weights"));
+        for family in crate::update::MODELS {
+            assert_eq!(Tool::Serve.built(Path::new("/t"), family), Path::new("/t/release/dgx-serve-cuda"));
+            // The packer: what the build command makes is what the command then looks for.
+            let c = build_cmds(family, &p, false).unwrap();
+            let (command, file) = match *family {
+                "muse" => ("-p dgx-muse --bin muse_pack", "/t/release/muse_pack"),
+                _ => ("-p dgx-loader --example weights", "/t/release/examples/weights"),
+            };
+            assert!(c[1].shell().ends_with(command), "{family}: {}", c[1].shell());
+            assert_eq!(Tool::Weights.built(Path::new("/t"), family), Path::new(file));
+            assert_eq!(image_binaries(Path::new("/t"), family)[1], ("dgx-weights", PathBuf::from(file)));
+        }
     }
 
     /// `--image-binaries`: the release image's two extra binaries (dgx-serve, the dgxer CLI) come after the plain
@@ -1220,7 +1241,7 @@ mod tests {
         assert!(c[2].shell().ends_with("cargo build --release --locked -p dgx-server --bin dgx-serve"), "{}", c[2].shell());
         assert!(c[3].shell().ends_with("cargo build --release --locked -p dgx-cli --bin dgxer"), "{}", c[3].shell());
         assert!(c.iter().all(|x| x.env == c[0].env));
-        let names: Vec<_> = image_binaries(Path::new("/t")).into_iter().map(|(n, p)| format!("{n}={}", p.display())).collect();
+        let names: Vec<_> = image_binaries(Path::new("/t"), "qwen4").into_iter().map(|(n, p)| format!("{n}={}", p.display())).collect();
         assert_eq!(
             names,
             [
@@ -1322,6 +1343,7 @@ mod tests {
         assert_eq!(of("A=1\0DGX_API_KEY=zebra\0B=2\0").as_deref(), Some("DGX_API_KEY"));
         assert_eq!(of("DGX_API_KEY=zebra\0DGX_API_KEY_FILE=/k\0").as_deref(), Some("DGX_API_KEY_FILE"));
         assert_eq!(of("DGX_API_KEY=zebra\0DGX_API_KEY_FILE= \0").as_deref(), Some("DGX_API_KEY"), "an empty one is absent");
+        assert_eq!(of("DGX_API_KEY=zebra\0DGX_API_KEY_FILE=\u{a0}\u{2003}\0").as_deref(), Some("DGX_API_KEY"), "so are blanks outside ASCII");
         assert_eq!(of("DGX_API_KEY=\0XDGX_API_KEY=a\0DGX_API_KEYS=a\0A=DGX_API_KEY=a\0"), None);
     }
 

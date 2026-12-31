@@ -1,6 +1,9 @@
 //! Tests against a real checkpoint of the model this build serves. They read headers and three small I64
 //! buffers only. Skipped (with a message) when the checkpoint is absent or is another model's: the default one is
 //! Qwen3.8's, so a Qwen4 build needs `DGX_CHECKPOINT`. The tests of one revision's exact numbers run on that one only.
+//!
+//! Muse Glimmer has its own: the config in src/muse.rs, the tensors in crates/muse/src/pack/tests.rs.
+#![cfg(not(dgx_muse))]
 
 use std::collections::HashMap;
 

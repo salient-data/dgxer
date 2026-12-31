@@ -34,8 +34,8 @@ enum Cmd {
     /// Set up dgxer on this machine, step by step: check the system, choose recipes, download, prepare, start, and send
     /// one test request. Run it again to go on after a stop, or to add a recipe.
     ///
-    /// What must be free: the sizes in the list of recipes and 20 GiB to spare on each disk, and 90 GiB of free memory while
-    /// the weights are prepared.
+    /// What must be free: the sizes in the list of recipes and 20 GiB to spare on each disk, and 90 GiB of free memory
+    /// (4 GiB for Muse) while the weights are prepared.
     Setup(setup::SetupArgs),
     /// Print the lines that point a coding tool at the server. Changes nothing.
     Connect {
@@ -258,7 +258,7 @@ struct StageArgs {
     /// native prepare: the packer. Default: a native build in the source tree, else the installed dgx-weights-<model>.
     #[arg(long)]
     weights_bin: Option<PathBuf>,
-    /// prepare: run this step again even though it is marked done (hub-verify, decode, ple, tokenizer, pack).
+    /// prepare: run this step again even though it is marked done (hub-verify, decode, ple, tokenizer, pack, drafter-verify, drafter-pack).
     #[arg(long)]
     redo: Option<String>,
     /// start: run the server in the background, logging to the state directory, and return once /health
@@ -781,13 +781,13 @@ fn native_build(family: &str, repo: &Path, target: &Path, image: bool) -> Result
         run_cmd(&c, repo)?;
     }
     if image {
-        for (name, p) in native::image_binaries(target) {
+        for (name, p) in native::image_binaries(target, family) {
             println!("built {name}: {}", p.display());
         }
         return Ok(());
     }
     for t in [Tool::Serve, Tool::Weights] {
-        println!("built {}", t.built(target).display());
+        println!("built {}", t.built(target, family).display());
     }
     println!("dgxer prepare and dgxer start use these binaries when run in {} (or with --repo {})", repo.display(), repo.display());
     Ok(())
@@ -795,7 +795,9 @@ fn native_build(family: &str, repo: &Path, target: &Path, image: bool) -> Result
 
 fn native_prepare_cmd(r: &Resolved, ctx: &Context, repo: &Path, weights_bin: &Path, redo: Option<&str>) -> Result<PlanCmd> {
     let checkpoint = r.str("prepare", "checkpoint").unwrap_or("fp4local");
-    Ok(native::prepare_cmd(repo, checkpoint, r.str("prepare", "dense"), &plan::out_dir(r, ctx)?, weights_bin, redo))
+    let mut c = native::prepare_cmd(repo, checkpoint, r.str("prepare", "dense"), &plan::out_dir(r, ctx)?, weights_bin, redo);
+    c.argv.extend(plan::drafter_args(r));
+    Ok(c)
 }
 
 /// `dgxer prepare --backend native`: tools/prepare-weights.sh --native, with the packer built for the recipe's model.
@@ -836,6 +838,9 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         if !Path::new(pk).is_file() {
             bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --recipe {}", wpath.display(), r.shown);
         }
+    }
+    if let Some(missing) = plan::missing_drafter(&we) {
+        bail!("{missing} (from {}) is missing. dgxer setup --recipe {} downloads and prepares what is missing", wpath.display(), r.shown);
     }
     let dir = native::state_dir(&env)?;
     // Held until the server's executable runs: exec closes it, and a detached start drops it once the record is written.
@@ -1291,7 +1296,9 @@ fn recipe_stages(name: &str) -> Result<serde_json::Value> {
             let rev_ok = r.accepts_revision(rev);
             let from = if Some(rev) == r.str("model", "revision") { String::new() } else { format!(", from revision {}", &rev[..rev.len().min(8)]) };
             let pk = we.get("PACKED").cloned().unwrap_or_default();
+            let drafter = plan::drafter_files(&r, &we).map_or_else(|e| Some(e.to_string()), |_| plan::missing_drafter(&we).map(|m| format!("{m} is missing")));
             match (rev_ok, Path::new(&pk).is_file()) {
+                (true, true) if drafter.is_some() => format!("{}: run dgxer prepare", drafter.unwrap_or_default()),
                 (true, true) => format!("prepared in {} ({pk}{from})", out.display()),
                 (false, _) => format!("{} is for another revision: run dgxer prepare", out.display()),
                 (true, false) => format!("{pk} is missing: run dgxer prepare"),
@@ -1483,6 +1490,14 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
     } else {
         c(Level::Warn, "checkpoint", format!("{repo_id} @ {rev} is not in the Hub cache ({}): dgxer prepare needs it", snaps[0].display()))
     });
+    if let Some((repo_id, rev)) = r.drafter() {
+        let snap = hub.join(format!("models--{}", repo_id.replace('/', "--"))).join("snapshots").join(&rev);
+        checks.push(if snap.join("config.json").is_file() {
+            c(Level::Ok, "drafter", snap.display().to_string())
+        } else {
+            c(Level::Warn, "drafter", format!("{repo_id} @ {rev} is not in the Hub cache ({}): dgxer prepare needs it", snap.display()))
+        });
+    }
     let ctx = Context { repo: src.clone().unwrap_or_else(|| PathBuf::from(".")), env: &env, serve_bin: None, look: &plan::look_at };
     let choice = plan::out_choice(&r, &ctx)?;
     let folder = weights_folder(&choice);
@@ -1501,6 +1516,7 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
         _ if r.check_key_file().is_err() => checks.push(c(Level::Fail, "api key", r.check_key_file().unwrap_err().to_string())),
         (_, Some(p)) => checks.push(c(Level::Fail, "api key", api_key_help(&p).replace('\n', " "))),
         (Some(k), None) => checks.push(c(Level::Ok, "api key", plan::expand_path(k, &env)?)),
+        (None, None) if setup::holds_key(r) => checks.push(c(Level::Ok, "api key", "in the recipe (serve.api_key)".into())),
         (None, None) => {
             let mut text = "none: every route is open; keep the server on 127.0.0.1".to_string();
             if setup::host_names_hint(r) {
@@ -1790,10 +1806,18 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
             bail!("dgxer servers run ({run}): stop them (dgxer stop --all), or pass --restart to stop them and start them again after the update");
         }
     }
-    // Started again without the variable, the server would have another key, or none. Refused before anything stops.
+    // Refused before anything stops: a server that could not be started again as it was. Without its arguments it would
+    // have other settings; without the variable, another key, or none.
+    let mut starts: Vec<Vec<String>> = Vec::new();
     if a.restart {
         for (_, r) in &live {
             let name = names.shown(&r.recipe);
+            // Checked again: releases up to v1.12.1 also recorded names that are none, and a secret under one of them.
+            let Some(args) = r.args.clone().and_then(native::record_args) else {
+                let why = if r.cwd.is_some() { "its start arguments set a secret, so they were not recorded" } else { "it was started before v1.5, so its arguments were not recorded" };
+                bail!("--restart cannot start the {name} server again: {why}. Stop it (dgxer stop --recipe {name}), run the update again, then start it yourself");
+            };
+            starts.push(args);
             let from = r.key_variable().with_context(|| format!("cannot tell where the {name} server got its API key: stop it first (dgxer stop --recipe {name}), then update"))?;
             if let Some(v) = from.filter(|v| env(v).is_none_or(|x| x.trim().is_empty())) {
                 bail!("the {name} server got its API key from the environment variable {v}, which this shell does not have: set it and run the update again, or stop the server first (dgxer stop --recipe {name})");
@@ -1894,15 +1918,17 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
 
     // Stop the running servers (--restart), then run the installer.
     // If one fails to stop, the installer does not run, and those already stopped start again below.
-    let mut restart: Vec<RunRecord> = Vec::new();
+    let mut restart: Vec<(RunRecord, Vec<String>)> = Vec::new();
     let mut stop_err: Option<anyhow::Error> = None;
     if a.restart && !a.dry_run {
-        for (p, r) in &live {
+        for ((p, r), args) in live.iter().zip(starts) {
             match native::stop(r, p, Duration::from_secs(a.timeout), false) {
-                Ok(_) => {
+                Ok(Stopped::Exited | Stopped::Killed) => {
                     println!("stopped {} for the update", names.shown(&r.recipe));
-                    restart.push(r.clone());
+                    restart.push((r.clone(), args));
                 }
+                // It ended by itself after the look above, so it is not started again.
+                Ok(Stopped::NotRunning | Stopped::PidReused(_)) => println!("{} no longer ran: it does not start again", names.shown(&r.recipe)),
                 Err(e) => {
                     stop_err = Some(e.context(format!("{} did not stop; the update did not run", names.shown(&r.recipe))));
                     break;
@@ -1932,15 +1958,9 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
     // Start again what was stopped, with whatever release is current now (also after a failed install, so the user's
     // servers come back on the release they ran).
     let mut failed = Vec::new();
-    for r in &restart {
+    for (r, args) in &restart {
         let name = names.shown(&r.recipe);
-        // Checked again: releases up to v1.12.1 also recorded names that are none, and a secret under one of them.
-        let Some(args) = r.args.clone().and_then(native::record_args) else {
-            let why = if r.cwd.is_some() { "its start arguments set a secret, so they were not recorded" } else { "started before v1.5, so its arguments were not recorded" };
-            println!("{name}: {why}: start it again with dgxer start");
-            continue;
-        };
-        let args = service::background_args(&args);
+        let args = service::background_args(args);
         if args.iter().any(|x| x == "--image" || x.starts_with("--image=")) {
             println!("{name}: started with --image, so it runs that image again, not the new release's");
         }

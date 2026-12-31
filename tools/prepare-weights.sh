@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turns a Hub snapshot of one of four checkpoints into the files dgx-serve-cuda reads, in one command.
+# Turns a Hub snapshot of one of five checkpoints into the files dgx-serve-cuda reads, in one command.
 #
 # Revisions. Each checkpoint has a list of accepted revisions, the newest first (checkpoint_revs below). A run uses the
 # one --revision names, or without it:
@@ -49,6 +49,15 @@
 # and writes OUT/weights.env as for qwen4, with DGX_PLE_ROWS naming the row table. Keep the Hub-cache snapshot: the
 # server reads the checkpoint's configuration and tensor list from it. The prep image must be built for Qwen4.
 #
+# --checkpoint muse: meta-models/Muse-Glimmer-1.5-30B-NVFP4 at revision 10be8b0abc62ea899ac715f7d9ad29517b203604 and its
+# drafter, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant at revision 29586efd3008f8df8f0c6fd573ec283e3cd85e43, in two
+# steps, both without the GPU:
+#   1. the packed weight file    (dgx-weights write)            OUT/packed/muse-glimmer-1.5-30b-<revision>.dgxw
+#   2. the drafter's             (dgx-weights write --drafter)  OUT/packed/muse-glimmer-1.5-30b-drafter-<revision>.dgxw
+# and writes OUT/weights.env, only after both, with MODEL_HOST, MODEL_REV and PACKED as above, and DRAFTER_HOST,
+# DRAFTER_REV and DRAFTER_PACKED. `dgxer start` reads it; tools/serve-engine.sh does not serve this model. Keep both
+# Hub-cache snapshots: the server reads the configurations and the tokenizer from them.
+#
 # One --out directory holds one checkpoint's preparation; the script refuses a directory prepared for another. A
 # --dense bf16 preparation counts as its own checkpoint (qwen4-bf16): give it its own --out.
 #
@@ -64,29 +73,31 @@
 # labels dgxer.<model>.dgx-weights.sha256 (container), so a native and a container pack by the same binary agree and a
 # new image with the same packer does not repack. When the packer differs, the pack is still current if its content is
 # a released one: tools/weights/packs.tsv lists the sha256 of each released pack per preparation (fp4local, nvfp4,
-# qwen4, qwen4-bf16, qwen4-fp4local). The existing pack is hashed once (about a minute per 20 GB); a listed sha keeps it
+# qwen4, qwen4-bf16, qwen4-fp4local, muse). The existing pack is hashed once (about a minute per 20 GB); a listed sha keeps it
 # and rewrites the marker, anything else repacks. Packs are deterministic across packer builds (checked for v1.4: native packs equal the
 # earlier container packs).
 #
-#   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4|qwen4|qwen4-fp4local] [--hub SNAPSHOT_DIR]
+#   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4|qwen4|qwen4-fp4local|muse] [--hub SNAPSHOT_DIR]
 #                            [--image IMAGE] [options]
 #
 #   --out DIR          where the outputs go (created if absent)
-#   --checkpoint NAME  fp4local (the default), nvfp4, qwen4 or qwen4-fp4local; any other value is refused
+#   --checkpoint NAME  fp4local (the default), nvfp4, qwen4, qwen4-fp4local or muse; any other value is refused
 #   --revision REV     one of the checkpoint's accepted revisions, in full (default: see "Revisions")
 #   --dense fp8|bf16   qwen4 only: the dense weights' precision in the pack (default fp8; bf16 is experimental)
 #   --hub DIR          the Hub snapshot directory (default: the checkpoint's snapshot in the Hub cache,
 #                      which is $HF_HUB_CACHE, else $HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub, else
 #                      ~/.cache/huggingface/hub: .../models--<owner>--<name>/snapshots/<revision>, see "Revisions")
+#   --drafter-hub DIR  muse only: the drafter's snapshot directory (default: its snapshot in the Hub cache)
+#   --drafter-revision REV  muse only: the drafter's revision that the recipe names; another than the one above is refused
 #   --image IMAGE      the release image, dgxer:<release> (default $PREP_IMAGE; required one way or the other, unless
 #                      --native)
 #   --native           run every step on the host, without Docker (see above)
 #   --weights-bin PATH --native only: the dgx-weights binary for the checkpoint's model (default: dgx-weights on PATH)
 #   --skip-hub-verify  do not hash the Hub snapshot (95 GiB read; 124 GiB for nvfp4, 44 GiB for qwen4, 32 GiB for
-#                      qwen4-fp4local); sizes are still checked
+#                      qwen4-fp4local, 18 GiB for muse); sizes are still checked
 #   --redo STEP        run STEP again even if it is marked done (fp4local: hub-verify, decode, ple, pack; nvfp4:
 #                      hub-verify, pack; qwen4: hub-verify, tokenizer, pack; qwen4-fp4local: hub-verify, ple,
-#                      tokenizer, pack). For decode this re-hashes the decoded shards already there and decodes
+#                      tokenizer, pack; muse: hub-verify, drafter-verify, pack, drafter-pack). For decode this re-hashes the decoded shards already there and decodes
 #                      only missing ones; delete OUT/models--*-csfdecoded to decode from scratch
 #   --jobs N           files hashed at once (default 4)
 #   --dry-run          print the plan, the disk budget and the docker commands; write nothing
@@ -110,7 +121,8 @@
 #   - pack: the packed file's magic and checkpoint revision. dgx-serve-cuda checks its header hash at every boot.
 # The pack loads the whole model onto the GPU (about 75 GB plus an 8 GB reserve): it refuses to start with less
 # than 90 GiB MemAvailable (MIN_MEM_GIB) or while the dgxer-engine container runs, and warns when other processes
-# already use the GPU.
+# already use the GPU. Muse's packs need no GPU and little memory (4 GiB MemAvailable), and may be written while a server
+# runs.
 #
 # Step times go to OUT/prepare/steps.tsv (step, status, start, end, seconds) and everything to
 # OUT/prepare/prepare-weights.log.
@@ -127,6 +139,7 @@ checkpoint_revs() {
       echo "00b1f612ea8c24739c2fc38d010d92ce54349e22 nvidia/Qwen4-35B-A3B-NVFP4"
       echo "8e5a3e908c39c939720386f56dccabdcc4da79d1 nvidia/Qwen4-35B-NVFP4" ;;
     qwen4-fp4local) echo "fffdb878884da620f04712f9f7c787ef8c5cd546 nvidia/Qwen4-35B-A3B-FP4-Local" ;;
+    muse) echo "10be8b0abc62ea899ac715f7d9ad29517b203604 meta-models/Muse-Glimmer-1.5-30B-NVFP4" ;;
   esac
 }
 DEC_REPO_NAME=models--nvidia--Qwen3.8-Flash-Next-FP4-Local-csfdecoded
@@ -135,9 +148,9 @@ SECCOMP="$ROOT/docker/seccomp-io-uring.json"
 SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the v1.2 server container name, still refused (see live_servers)
 PACKS="$ROOT/tools/weights/packs.tsv"   # released pack sha256 per preparation (see above)
 
-OUT="" HUB="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local WANT_REV="" DENSE=fp8 NATIVE=0 WEIGHTS_BIN=""
+OUT="" HUB="" DHUB="" WANT_DREV="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local WANT_REV="" DENSE=fp8 NATIVE=0 WEIGHTS_BIN=""
 COLD_ARGS=()   # extra dgx-weights cold arguments (--dense bf16: --dense-bf16-native)
-MIN_MEM_GIB="${MIN_MEM_GIB:-90}"   # the pack step's MemAvailable floor
+MIN_MEM_GIB="${MIN_MEM_GIB:-}"   # the pack step's MemAvailable floor (default: 90, and 4 for muse)
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
 while (( $# )); do
   case "$1" in
@@ -146,6 +159,8 @@ while (( $# )); do
     --revision) WANT_REV="${2:?--revision needs a value}"; shift 2 ;;
     --dense) DENSE="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     --hub) HUB="$2"; shift 2 ;;
+    --drafter-hub) DHUB="$2"; shift 2 ;;
+    --drafter-revision) WANT_DREV="${2:?--drafter-revision needs a value}"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
     --skip-hub-verify) SKIP_HUB_VERIFY=1; shift ;;
     --redo) REDO="$2"; shift 2 ;;
@@ -205,9 +220,13 @@ case "$CHECKPOINT" in
   nvfp4) STEPS=(hub-verify pack) MANIFEST_NAME=nvfp4 DGXW_EST=76620234752 ;;
   qwen4) STEPS=(hub-verify tokenizer pack) MANIFEST_NAME=qwen4-nvfp4 DGXW_EST=22582132736 MODEL=qwen4 ;;
   qwen4-fp4local) STEPS=(hub-verify ple tokenizer pack) MANIFEST_NAME=qwen4-fp4local DGXW_EST=22582132736 MODEL=qwen4 ;;
-  *) echo "prepare-weights: --checkpoint takes fp4local, nvfp4, qwen4 or qwen4-fp4local, not '$CHECKPOINT'" >&2; exit 64 ;;
+  muse) STEPS=(hub-verify drafter-verify pack drafter-pack) MANIFEST_NAME=muse DGXW_EST=15673511936 MODEL=muse
+    MIN_MEM_GIB="${MIN_MEM_GIB:-4}" ;;
+  *) echo "prepare-weights: --checkpoint takes fp4local, nvfp4, qwen4, qwen4-fp4local or muse, not '$CHECKPOINT'" >&2; exit 64 ;;
 esac
+MIN_MEM_GIB="${MIN_MEM_GIB:-90}"
 has_step() { [[ " ${STEPS[*]} " == *" $1 "* ]]; }
+[[ -z "$DHUB$WANT_DREV" ]] || has_step drafter-pack || { echo "prepare-weights: --drafter-hub and --drafter-revision are for --checkpoint muse only" >&2; exit 64; }
 # PREP_KEY names the preparation in OUT/prepare/checkpoint: the checkpoint, or qwen4-bf16 for a BF16 dense pack.
 PREP_KEY="$CHECKPOINT"
 case "$DENSE" in
@@ -262,13 +281,29 @@ case "$PREP_KEY" in
   qwen4) DGXW="qwen4-35b-nvidia-${REV:0:8}.dgxw" ;;
   qwen4-bf16) DGXW="qwen4-35b-nvidia-${REV:0:8}-bf16.dgxw" ;;
   qwen4-fp4local) DGXW="qwen4-35b-fp4local-${REV:0:8}.dgxw" ;;
+  muse) DGXW="muse-glimmer-1.5-30b-${REV:0:8}.dgxw" ;;
 esac
+# The drafter of a checkpoint that has one: its revision, repository, manifest, packed file and that file's estimate.
+DREV="" DREPO="" DMANIFEST="" DDGXW="" DDGXW_EST=0
+if has_step drafter-pack; then
+  DREV=29586efd3008f8df8f0c6fd573ec283e3cd85e43 DREPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant DDGXW_EST=1872306176
+  DMANIFEST="$ROOT/tools/weights/muse-drafter-${DREV:0:8}.manifest" DDGXW="muse-glimmer-1.5-30b-drafter-${DREV:0:8}.dgxw"
+  [[ -z "$WANT_DREV" || "$WANT_DREV" == "$DREV" ]] || { echo "prepare-weights: --drafter-revision $WANT_DREV is not the accepted revision of $DREPO ($DREV)" >&2; exit 64; }
+  [[ -f "$DMANIFEST" ]] || { echo "prepare-weights: no manifest at $DMANIFEST" >&2; exit 3; }
+fi
 HUB="${HUB:-$(snapshot_of "$REV" "$REPO")}"
 [[ -d "$HUB" ]] || { echo "prepare-weights: no Hub snapshot at $HUB (hf download $REPO --revision $REV)" >&2; exit 3; }
 HUB="$(cd "$HUB" && pwd)"
 [[ "$(basename "$HUB")" == "$REV" ]] || { echo "prepare-weights: $HUB is not a snapshot of revision $REV${REV_WHY:+ ($REV_WHY; use another --out for another revision)}" >&2; exit 3; }
 has_step decode || [[ "$(basename "$(dirname "$HUB")")" == snapshots ]] || {
   echo "prepare-weights: --checkpoint $CHECKPOINT needs a Hub-cache snapshot (models--${REPO//\//--}/snapshots/$REV, from hf download): the server reads the PLE rows from it" >&2; exit 3; }
+if has_step drafter-pack; then
+  DHUB="${DHUB:-$(snapshot_of "$DREV" "$DREPO")}"
+  [[ -d "$DHUB" ]] || { echo "prepare-weights: no Hub snapshot of the drafter at $DHUB (hf download $DREPO --revision $DREV)" >&2; exit 3; }
+  DHUB="$(cd "$DHUB" && pwd)"
+  [[ "$(basename "$DHUB")" == "$DREV" && "$(basename "$(dirname "$DHUB")")" == snapshots ]] || {
+    echo "prepare-weights: $DHUB is not a Hub-cache snapshot of the drafter's revision $DREV" >&2; exit 3; }
+fi
 (( DRY )) || mkdir -p "$OUT" || { echo "prepare-weights: cannot create $OUT" >&2; exit 3; }
 OUT="$(realpath -m "$OUT")"
 DEC_REPO="$OUT/$DEC_REPO_NAME"; DEC="$DEC_REPO/snapshots/$REV"; PK="$OUT/packed"; ST="$OUT/prepare"; TK="$OUT/tokenizer"
@@ -278,9 +313,10 @@ DEC_REPO="$OUT/$DEC_REPO_NAME"; DEC="$DEC_REPO/snapshots/$REV"; PK="$OUT/packed"
 # as the snapshot itself.
 if [[ "$(basename "$(dirname "$HUB")")" == snapshots ]]; then HUB_MOUNT=(-v "$(dirname "$(dirname "$HUB")"):/hub:ro")
 else HUB_MOUNT=(-v "$HUB:/hub/snapshots/$REV:ro"); fi
+[[ -z "$DREV" ]] || HUB_MOUNT+=(-v "$(dirname "$(dirname "$DHUB")"):/drafter:ro")
 # The paths a step sees: the container's mount points, or (--native) the host's own paths.
-if (( NATIVE )); then P_HUB="$HUB" P_OUT="$OUT" P_TOOLS="$ROOT/tools"
-else P_HUB="/hub/snapshots/$REV" P_OUT=/out P_TOOLS=/opt/dgxer/tools; fi
+if (( NATIVE )); then P_HUB="$HUB" P_DHUB="$DHUB" P_OUT="$OUT" P_TOOLS="$ROOT/tools"
+else P_HUB="/hub/snapshots/$REV" P_DHUB="/drafter/snapshots/$DREV" P_OUT=/out P_TOOLS=/opt/dgxer/tools; fi
 C_DEC="$P_OUT/$DEC_REPO_NAME/snapshots/$REV"
 # What the ple and pack steps read: the decoded snapshot (fp4local), or the Hub snapshot itself (the others).
 C_CKPT="$C_DEC"; has_step decode || C_CKPT="$P_HUB"
@@ -297,7 +333,7 @@ step_py() {
 }
 
 # --- manifest helpers --------------------------------------------------------------------------------------------
-mf() { awk -F'\t' -v k="$1" '!/^#/ && $1 == k' "$MANIFEST"; }              # rows of one kind
+mf() { awk -F'\t' -v k="$1" '!/^#/ && $1 == k' "${MF:-$MANIFEST}"; }       # rows of one kind (MF: of another manifest)
 msize() { mf "$1" | awk -F'\t' -v p="$2" '$2 == p {print $3}'; }
 msha() { mf "$1" | awk -F'\t' -v p="$2" '$2 == p {print $4}'; }
 sum_sizes() { awk '{s += $1} END {printf "%d\n", s}'; }
@@ -307,6 +343,13 @@ fsize() { stat -Lc %s "$1" 2>/dev/null || echo -1; }
 size_ok() { local w; w=$(msize packed "$2"); if [[ "$w" == - ]]; then (( $(fsize "$1") > 0 )); else [[ "$(fsize "$1")" == "$w" ]]; fi; }
 # dgxw_bytes: the packed file's pinned size, or DGXW_EST while it is not pinned (for the disk budget).
 dgxw_bytes() { local w; w=$(msize packed "$DGXW"); [[ "$w" == - ]] && w=$DGXW_EST; echo "$w"; }
+
+# drafter_mf COMMAND...: COMMAND with the drafter's manifest in place of the checkpoint's.
+drafter_mf() { local MF="$DMANIFEST"; "$@"; }
+ddgxw_bytes() { local w; w=$(drafter_mf msize packed "$DDGXW"); [[ "$w" == - ]] && w=$DDGXW_EST; echo "$w"; }
+# What belongs to a pack step: its file and the revision of the snapshot that it reads.
+pack_file() { if [[ "$1" == drafter-pack ]]; then echo "$DDGXW"; else echo "$DGXW"; fi; }
+step_rev() { if [[ "$1" == drafter-* ]]; then echo "$DREV"; else echo "$REV"; fi; }
 
 # --- logging and step bookkeeping --------------------------------------------------------------------------------
 log() { local m="== $* $(date -Iseconds)"; echo "$m"; (( DRY )) || echo "$m" >> "$ST/prepare-weights.log"; }
@@ -348,47 +391,51 @@ finish() {  # finish STEP STATUS [detail]
   log "step $1: $2 in $((t1 - T0)) s${3:+ ($3)}"
   (( DRY )) || printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$(date -d "@$T0" -Iseconds)" "$(date -d "@$t1" -Iseconds)" "$((t1 - T0))" >> "$ST/steps.tsv"
 }
-mark() { (( DRY )) || printf 'done %s\nimage %s\nrevision %s\n%s\n' "$(date -Iseconds)" "$IMAGE_ID" "$REV" "${2:-}" > "$ST/$1.done"; }
+mark() { (( DRY )) || printf 'done %s\nimage %s\nrevision %s\n%s\n' "$(date -Iseconds)" "$IMAGE_ID" "$(step_rev "$1")" "${2:-}" > "$ST/$1.done"; }
 
 # outputs_ok STEP: the step's outputs exist at their pinned sizes (cheap; no hashing).
 outputs_ok() {
   case "$1" in
-    hub-verify) return 0 ;;
+    hub-verify|drafter-verify) return 0 ;;
     decode) mf decoded | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DEC/$p")" == "$s" ]] || { echo "$DEC/$p"; exit 1; }; done >/dev/null ;;
     ple) [[ "$(fsize "$PK/$ROWS")" == "$(msize packed "$ROWS")" ]] ;;
     tokenizer) mf tokenizer | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$TK/$p")" == "$s" ]] || exit 1; done ;;
     pack) size_ok "$PK/$DGXW" "$DGXW" ;;
+    drafter-pack) drafter_mf size_ok "$PK/$DDGXW" "$DDGXW" ;;
   esac
 }
-# pack_released: the existing pack's sha256 is listed in packs.tsv for this preparation (PREP_KEY); prints the sha.
+# pack_released FILE: the existing pack's sha256 is listed in packs.tsv for this preparation (PREP_KEY); prints the sha.
 pack_released() {
   local want got
-  want="$(awk -F'\t' -v k="$PREP_KEY" -v f="$DGXW" '$1 == k && $2 == f {print $3}' "$PACKS" 2>/dev/null)"
+  want="$(awk -F'\t' -v k="$PREP_KEY" -v f="$1" '$1 == k && $2 == f {print $3}' "$PACKS" 2>/dev/null)"
   [[ -n "$want" ]] || return 1
-  got="$(sha256sum "$PK/$DGXW" | cut -c1-64)"
+  got="$(sha256sum "$PK/$1" | cut -c1-64)"
   grep -qx "$got" <<<"$want" && echo "$got"
 }
 # is_done STEP [quiet]: marked done, outputs present, and (pack only) made by the same packer or a released pack.
+# 2: only the hash can tell (quiet, or a dry run). A pack that is not a released one is hashed once in a run.
+NOT_RELEASED=""
 is_done() {
   local say=log sha; [[ "${2:-}" == quiet ]] && say=:
   [[ "$REDO" != "$1" && -f "$ST/$1.done" ]] || return 1
   # The revision the step ran for. A marker from before v1.8 has no revision line: only the oldest revision existed.
   local mrev; mrev="$(sed -n 's/^revision //p' "$ST/$1.done")"
   [[ -n "$mrev" ]] || mrev="$(checkpoint_revs "$CHECKPOINT" | tail -1 | cut -d' ' -f1)"
-  if [[ "$mrev" != "$REV" ]]; then $say "step $1: done for revision $mrev, not $REV; redoing it"; return 1; fi
+  if [[ "$mrev" != "$(step_rev "$1")" ]]; then $say "step $1: done for revision $mrev, not $(step_rev "$1"); redoing it"; return 1; fi
   if ! outputs_ok "$1"; then $say "step $1: marked done but an output is missing or the wrong size; redoing it"; return 1; fi
-  if [[ "$1" == pack ]]; then
-    local had; had="$(sed -n 's/^image //p' "$ST/pack.done")"
+  if [[ "$1" == pack || "$1" == drafter-pack ]]; then
+    local had file; had="$(sed -n 's/^image //p' "$ST/$1.done")" file="$(pack_file "$1")"
     # The same packer: v1.4 native markers wrote "native dgx-weights sha256:<sha>" for the same binary.
     [[ "$had" == "$IMAGE_ID" || "native $IMAGE_ID" == "$had" ]] && return 0
-    [[ "${2:-}" == quiet ]] && return 1   # the plan (quiet) does not hash
-    if (( DRY )); then log "step pack: the marker names another packer ($had); a real run hashes the pack against $PACKS and keeps it if listed"; return 1; fi
-    log "step pack: the marker names another packer ($had; this run's: $IMAGE_ID); hashing the pack against $PACKS"
-    if sha="$(pack_released)"; then
-      log "step pack: $DGXW is the released pack ($sha, listed in packs.tsv for $PREP_KEY): kept; the marker now names this packer"
-      mark pack "sha256 $sha"; return 0
+    [[ " $NOT_RELEASED " != *" $1 "* ]] || return 1
+    [[ "${2:-}" == quiet ]] && return 2   # the plan (quiet) does not hash
+    if (( DRY )); then log "step $1: the marker names another packer ($had); a real run hashes the pack against $PACKS and keeps it if listed"; return 2; fi
+    log "step $1: the marker names another packer ($had; this run's: $IMAGE_ID); hashing the pack against $PACKS"
+    if sha="$(pack_released "$file")"; then
+      log "step $1: $file is the released pack ($sha, listed in packs.tsv for $PREP_KEY): kept; the marker now names this packer"
+      mark "$1" "sha256 $sha"; return 0
     fi
-    $say "step pack: $DGXW is not a released pack for $PREP_KEY (packs.tsv); redoing it"; return 1
+    NOT_RELEASED+=" $1"; $say "step $1: $file is not a released pack for $PREP_KEY (packs.tsv); redoing it"; return 1
   fi
 }
 
@@ -446,8 +493,12 @@ elif [[ -n "$PREV_CKPT" ]]; then
 fi
 
 missing=$(mf hub | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$HUB/$p")" == "$s" ]] || echo "$p ($(fsize "$HUB/$p") bytes, want $s)"; done)
+if [[ -z "$missing" && -n "$DREV" ]]; then
+  missing=$(drafter_mf mf hub | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DHUB/$p")" == "$s" ]] || echo "the drafter's $p ($(fsize "$DHUB/$p") bytes, want $s)"; done)
+fi
 [[ -z "$missing" ]] || { log "the Hub snapshot is incomplete or differs from the pinned sizes:"; echo "$missing" | sed 's/^/   /'; exit 4; }
 log "hub snapshot: $(mf hub | wc -l) files at their pinned sizes, $(gib "$(mf hub | cut -f3 | sum_sizes)")"
+[[ -z "$DREV" ]] || log "drafter $DREPO @ $DREV: $(drafter_mf mf hub | wc -l) files at their pinned sizes, $(gib "$(drafter_mf mf hub | cut -f3 | sum_sizes)")"
 
 # What an interrupted step left behind goes before the disk is looked at: that step writes it from the start.
 leftover=0
@@ -463,6 +514,19 @@ drop_partial() {  # drop_partial STEP FILE...
 if has_step decode; then drop_partial decode "$DEC"/*.partial; fi
 if has_step ple; then drop_partial ple "$PK/$ROWS.partial"; fi
 drop_partial pack "$PK/$DGXW.partial"
+if has_step drafter-pack; then   # Muse's packer writes FILE.part and renames it
+  drop_partial pack "$PK/$DGXW.partial.part"
+  drop_partial drafter-pack "$PK/$DDGXW.partial" "$PK/$DDGXW.partial.part"
+fi
+
+# After an update the packer is another one. Its finished packs are hashed here, before the disk is looked at: a released
+# pack counts as written. A dry run does not hash: it adds up what a real run writes if a pack is not a released one.
+unsure=0
+plan_pack() {  # plan_pack STEP BYTES
+  local rc=0; is_done "$1" quiet || rc=$?
+  if (( rc == 2 && ! DRY )); then rc=0; is_done "$1" || rc=$?; fi
+  case "$rc" in 0) ;; 2) unsure=$(( unsure + $2 )) ;; *) need=$(( need + $2 )) ;; esac
+}
 
 # Disk: every output still to be written, plus 2% and 4 GiB. Decoded shards already in place count as written.
 need=0
@@ -471,7 +535,8 @@ if has_step decode; then
 fi
 if has_step ple; then is_done ple quiet || need=$(( need + $(msize packed "$ROWS") )); fi
 if has_step tokenizer; then is_done tokenizer quiet || need=$(( need + $(mf tokenizer | cut -f3 | sum_sizes) )); fi
-is_done pack quiet || need=$(( need + $(dgxw_bytes) ))
+plan_pack pack "$(dgxw_bytes)"
+if has_step drafter-pack; then drafter_mf plan_pack drafter-pack "$(ddgxw_bytes)"; fi
 want=$(( need + need / 50 + (4 << 30) ))
 probe="$OUT"; while [[ ! -d "$probe" ]]; do probe="$(dirname "$probe")"; done
 avail=$(df -B1 --output=avail "$probe" | tail -1 | tr -d ' ')
@@ -479,31 +544,36 @@ avail=$(df -B1 --output=avail "$probe" | tail -1 | tr -d ' ')
 if [[ "$CHECKPOINT" == fp4local ]]; then
   log "disk: $(gib "$need") still to write (all outputs: $(gib "$(mf decoded | cut -f3 | sum_sizes)") decoded + $(gib "$(msize packed "$ROWS")") rows + $(gib "$(msize packed "$DGXW")") packed); $(gib "$want") wanted with margin, $(gib "$avail") free on $probe"
 else
-  log "disk: $(gib "$need") still to write (all outputs: $(has_step ple && echo "$(gib "$(msize packed "$ROWS")") rows + ")$(gib "$(dgxw_bytes)") packed$([[ "$(msize packed "$DGXW")" == - ]] && echo ", estimated: not pinned yet")); $(gib "$want") wanted with margin, $(gib "$avail") free on $probe"
+  log "disk: $(gib "$need") still to write (all outputs: $(has_step ple && echo "$(gib "$(msize packed "$ROWS")") rows + ")$(has_step drafter-pack && echo "$(gib "$(ddgxw_bytes)") drafter + ")$(gib "$(dgxw_bytes)") packed$([[ "$(msize packed "$DGXW")" == - ]] && echo ", estimated: not pinned yet")); $(gib "$want") wanted with margin, $(gib "$avail") free on $probe"
 fi
 (( need == 0 || avail >= want )) || { log "not enough free disk on $probe"; exit 4; }
+(( unsure == 0 )) || log "disk: up to $(gib "$unsure") more if a real run finds that a finished pack is not a released one"
 
 if (( ! DRY )); then
   mf hub | awk -F'\t' '{print $4 "  " $2}' > "$ST/expected-hub.sha256"
+  [[ -z "$DREV" ]] || drafter_mf mf hub | awk -F'\t' '{print $4 "  " $2}' > "$ST/expected-drafter.sha256"
   mf decoded | awk -F'\t' '$2 ~ /^model-[0-9]+-of-[0-9]+\.safetensors$/ {print $4 "  " $2}' > "$ST/expected-decoded-shards.sha256"
   mf decoded | awk -F'\t' '$2 !~ /^model-[0-9]+-of-[0-9]+\.safetensors$/ {print $4 "  " $2}' > "$ST/expected-decoded-other.sha256"
 fi
 
 # --- 1. hub-verify -----------------------------------------------------------------------------------------------
-if (( SKIP_HUB_VERIFY )); then log "step hub-verify: skipped (--skip-hub-verify)"
-elif is_done hub-verify; then log "step hub-verify: done earlier, skipped"
-else
-  begin hub-verify
-  if step_py csf_decode.py --verify "$P_HUB" "$P_OUT/prepare/expected-hub.sha256" --jobs "$JOBS"; then
-    finish hub-verify done; mark hub-verify
+verify_hub() {  # verify_hub STEP SNAPSHOT LIST: SNAPSHOT as the step sees it, LIST its file of hashes in OUT/prepare
+  local rc
+  if (( SKIP_HUB_VERIFY )); then log "step $1: skipped (--skip-hub-verify)"; return 0; fi
+  if is_done "$1"; then log "step $1: done earlier, skipped"; return 0; fi
+  begin "$1"
+  if step_py csf_decode.py --verify "$2" "$P_OUT/prepare/$3" --jobs "$JOBS"; then
+    finish "$1" done; mark "$1"
   else
-    rc=$?; finish hub-verify failed
+    rc=$?; finish "$1" failed
     # csf_decode.py ends with 1 for a file that differs; docker's own errors and a stopped container have other codes.
     if (( rc == 1 )); then log "the Hub snapshot does not match the pinned sha256 (see above); download it again"
     else log "the check of the Hub snapshot could not run (exit code $rc, see above)"; fi
     exit 5
   fi
-fi
+}
+verify_hub hub-verify "$P_HUB" expected-hub.sha256
+if has_step drafter-verify; then verify_hub drafter-verify "$P_DHUB" expected-drafter.sha256; fi
 
 # --- 2. decode ---------------------------------------------------------------------------------------------------
 if ! has_step decode; then log "step decode: not needed for $CHECKPOINT"
@@ -529,7 +599,7 @@ record_sha() {  # record_sha FILE [PATH]: hash it (at PATH), compare with the ma
   else log "$f sha256 $got differs from the manifest's $want"; return 1; fi
   { grep -v "  $f\$" "$PK/SHA256SUMS" 2>/dev/null || true; echo "$got  $f"; } > "$PK/SHA256SUMS.tmp" && mv "$PK/SHA256SUMS.tmp" "$PK/SHA256SUMS"
 }
-if ! has_step ple; then log "step ple: not needed for $CHECKPOINT (the server reads the PLE rows from the checkpoint)"
+if ! has_step ple; then log "step ple: not needed for $CHECKPOINT$([[ $CHECKPOINT == muse ]] || echo ' (the server reads the PLE rows from the checkpoint)')"
 elif is_done ple; then log "step ple: done earlier, skipped"
 else
   begin ple
@@ -565,8 +635,38 @@ else
   else finish tokenizer failed; exit 5; fi
 fi
 
+# --- 4. pack (Muse: no GPU) ----------------------------------------------------------------------------------------
+# muse_pack STEP SNAPSHOT [--drafter]: SNAPSHOT as the step sees it. The packer's own line says that the pack is whole.
+muse_pack() {
+  local step="$1" snapshot="$2" file rev mem from=0 ok=1; shift 2
+  file="$(pack_file "$step")" rev="$(step_rev "$step")"
+  if is_done "$step"; then log "step $step: done earlier, skipped"; return 0; fi
+  if (( ! DRY )); then
+    mem=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+    (( mem >= MIN_MEM_GIB )) || { log "step $step: MemAvailable is $mem GiB; the pack needs $MIN_MEM_GIB"; exit 2; }
+  fi
+  begin "$step"
+  (( DRY )) || { rm -f "$PK/$file.partial" "$PK/$file.partial.part"; from=$(wc -l < "$ST/prepare-weights.log"); }
+  if (( NATIVE )); then run "$WEIGHTS_BIN" write "$snapshot" "$P_OUT/packed/$file.partial" "$@" || ok=0
+  else run "${RUN[@]}" --runtime runc -e NVIDIA_VISIBLE_DEVICES=void --network none --entrypoint "/opt/dgxer/$MODEL/dgx-weights" "$IMAGE" \
+    write "$snapshot" "$P_OUT/packed/$file.partial" "$@" || ok=0; fi
+  if (( ok && ! DRY )); then
+    grep -q "^MUSE PACK write: OK: .* revision $rev\$" < <(tail -n "+$((from + 1))" "$ST/prepare-weights.log") || { log "$file.partial: the packer did not report a whole pack of revision $rev"; ok=0; }
+    [[ "$(head -c 8 "$PK/$file.partial" 2>/dev/null)" == DGXW0001 ]] || { log "$file.partial: bad magic"; ok=0; }
+    [[ "$(head -c 80 "$PK/$file.partial" 2>/dev/null | tail -c 64 | tr -d '\0')" == "$rev" ]] || { log "$file.partial: header revision is not $rev"; ok=0; }
+    size_ok "$PK/$file.partial" "$file" || { log "$file.partial is $(fsize "$PK/$file.partial") bytes, want $(msize packed "$file") (- = not pinned: any non-empty file)"; ok=0; }
+  fi
+  # Only a pack with the right hash replaces an earlier one.
+  if (( ok )) && record_sha "$file" "$PK/$file.partial" && { (( DRY )) || mv "$PK/$file.partial" "$PK/$file"; }; then
+    finish "$step" done; mark "$step" "sha256 $(awk -v f="$file" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
+  else finish "$step" failed; exit 5; fi
+}
+
 # --- 4. pack (GPU) -----------------------------------------------------------------------------------------------
-if is_done pack; then log "step pack: done earlier, skipped"
+if has_step drafter-pack; then
+  muse_pack pack "$P_HUB"
+  drafter_mf muse_pack drafter-pack "$P_DHUB" --drafter
+elif is_done pack; then log "step pack: done earlier, skipped"
 else
   if (( ! DRY )); then
     mem=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
@@ -613,7 +713,7 @@ weights_env() {
     echo "# Written by tools/prepare-weights.sh $(date -Iseconds). Source it before tools/serve-engine.sh."
     echo "MODEL_HOST=$DEC_REPO"
   else
-    echo "# Written by tools/prepare-weights.sh --checkpoint $CHECKPOINT $(date -Iseconds). Source it before tools/serve-engine.sh."
+    echo "# Written by tools/prepare-weights.sh --checkpoint $CHECKPOINT $(date -Iseconds).$(has_step drafter-pack || echo " Source it before tools/serve-engine.sh.")"
     echo "MODEL_HOST=$(dirname "$(dirname "$HUB")")"
   fi
   echo "MODEL_REV=$REV"
@@ -627,6 +727,11 @@ weights_env() {
   else
     echo "TOKENIZER="
     echo "CHAT_TEMPLATE="
+  fi
+  if has_step drafter-pack; then
+    echo "DRAFTER_HOST=$(dirname "$(dirname "$DHUB")")"
+    echo "DRAFTER_REV=$DREV"
+    echo "DRAFTER_PACKED=$PK/$DDGXW"
   fi
   # Always written, so that a BF16 weights.env sourced earlier does not carry bf16 to an FP8 pack.
   if [[ "$DENSE" == bf16 ]]; then echo "DENSE_PRECISION=bf16"; else echo "DENSE_PRECISION="; fi

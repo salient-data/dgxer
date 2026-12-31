@@ -57,6 +57,14 @@ open `tests/data/{FIXTURE_SUBDIR}{name}`). `sample_ref.bin` is synthetic and sha
 - **Not ported.** `qsa_layer_ref.py` and the QSA tests assume BF16 attention weights and stop at Qwen4. Several
   Qwen3.8 literals remain in the Rust tests.
 
+## The prompt format of Muse Glimmer
+
+`crates/server/tests/data/encoder_muse_cases.json` holds 151 requests with the prompts that the checkpoint's own
+`chat_template.jinja` gives for them. It is not distributed, because each prompt repeats the template's text. Without it,
+the tests in `crates/server/src/encoder_muse.rs` that compare with it skip, and those that need the checkpoint too fail
+with a message. `own_requests_give_the_described_prompt` always runs: six requests with the expected conversation, and
+the SHA-256 of the template's whole prompt for each.
+
 ## PLE table fixtures (shipped checkpoints)
 
 `crates/ple/tests/rows_ref.rs` and `hash_ref.rs` check the PLE n-gram table on the checkpoints the server ships for,

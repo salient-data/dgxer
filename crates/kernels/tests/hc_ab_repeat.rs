@@ -23,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, names, prefill as pf};
+use dgx_kernels::{dense, names, prefill as pf};
 
 mod bf16_gate;
 use bf16_gate::*;
@@ -169,7 +169,7 @@ fn hc_ab_repeat() {
     let (up_runs, gemm_runs) = (env_n("HCA_UP_RUNS", 1000), env_n("HCA_GEMM_RUNS", 333));
     let label = std::env::var("HCA_LABEL").unwrap_or_else(|_| "unlabelled".into());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     let e = Env { ctx, module, stream };
     println!("HCAB round {label}: w16-sync M={UP_M} x {up_runs}, gemm-sync M={GEMM_M} x {gemm_runs}; pdl off");

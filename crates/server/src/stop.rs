@@ -127,6 +127,20 @@ impl StopFilter {
         out
     }
 
+    /// Muse: reasoning has gone by, so blanks before the next character are not the answer.
+    #[cfg(dgx_muse)]
+    pub fn thought(&mut self) {
+        self.lead = true;
+    }
+
+    /// Muse: a message has ended. What is held is released, and no match goes on into the next message.
+    #[cfg(dgx_muse)]
+    pub fn end_message(&mut self) -> Vec<Piece> {
+        self.markers.clear();
+        self.lead &= self.held.iter().all(|p| is_blank(&p.text));
+        std::mem::take(&mut self.held)
+    }
+
     /// End of stream without a stop string: release everything held.
     pub fn flush(&mut self) -> Vec<Piece> {
         if self.matched.is_some() {

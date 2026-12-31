@@ -46,6 +46,9 @@ struct Node {
     /// The page holds a row the decode kernels wrote (a prompt's last row, fed by the first round, or a
     /// completion's rows): a later prefill-written copy of the same block replaces it on insert,
     /// so a restore reads the KV a cold recompute writes.
+    /// A completion's snapshot stays as the decode kernels computed it. That mix is meant: a hit on a completion is not
+    /// bit-equal to a cold run in either case, and crates/engine/tests/replaced_pages.rs found no shift of its logits from
+    /// the replaced pages (ten turns, which show only a clear shift). A hit at a boundary of 2,048 tokens reads prefill-written state and pages.
     decode: bool,
     /// A prompt went through this block. False: only replies did ([`PrefixCache::evict_unprotected`]).
     prompt: bool,
@@ -59,6 +62,8 @@ struct Node {
     last_use: u64,
     /// Cached completions ending in this node's next block.
     tails: Vec<Tail>,
+    /// The cache's level when the block snapshot entered or was last restored ([`PrefixCache::evict_protected`]).
+    level: u64,
 }
 
 /// A cached snapshot: (recency, depth, node, tail index; None: the block snapshot). Recency is the node's
@@ -74,6 +79,8 @@ struct Tail {
     page: Option<u32>,
     snap: u32,
     last_use: u64,
+    /// As [`Node::level`], for this completion's snapshot.
+    level: u64,
 }
 
 /// What a lookup found. The caller now owns one reference to each of
@@ -109,6 +116,12 @@ pub struct PrefixCache {
     /// Page swap off (DGX_DECODE_PAGE_SWAP=0): blocks are still flagged, but no page is replaced (the cache
     /// behaves as before the page swap).
     swap_off: bool,
+    /// The highest price of a protected snapshot dropped so far ([`evict_protected`](Self::evict_protected)); 0 again
+    /// when the cache is empty.
+    level: u64,
+    /// Protected holders that went for another session's request (tests).
+    #[cfg(test)]
+    paid_by_others: usize,
 }
 
 impl PrefixCache {
@@ -176,6 +189,18 @@ impl PrefixCache {
             n.last_use = self.clock;
             self.lru.insert((n.last_use, Reverse(n.depth), i));
         }
+    }
+
+    /// The block snapshots where the text ends that a cached prompt and one of `prompts` share, before each goes on in
+    /// its own way. The cache alone knows a fork only when both prompts are in it.
+    pub(crate) fn ends_shared_with(&self, prompts: &[Vec<u32>]) -> HashSet<usize> {
+        let end = |p: &Vec<u32>| {
+            let path = self.walk(p);
+            let known = path.iter().take_while(|&&i| self.node(i).prompt).count();
+            let goes_on = known > 0 && known < p.len() / BLOCK && self.node(path[known - 1]).prompt_children > 0;
+            path[..if goes_on { known } else { 0 }].iter().rev().copied().find(|&i| self.node(i).snap.is_some())
+        };
+        prompts.iter().filter_map(end).collect()
     }
 
     /// The longest cached path of full blocks of `tokens`.
@@ -280,7 +305,7 @@ impl PrefixCache {
             pages.retain_cached(p);
         }
         self.clock += 1;
-        let tail = Tail { tokens: rest.into(), page, snap, last_use: self.clock };
+        let tail = Tail { tokens: rest.into(), page, snap, last_use: self.clock, level: self.level };
         self.nodes[last].as_mut().unwrap().tails.push(tail);
         None
     }
@@ -340,6 +365,7 @@ impl PrefixCache {
                         children: HashMap::new(),
                         last_use: 0,
                         tails: Vec::new(),
+                        level: 0,
                     };
                     pages.retain_cached(seq_pages[b]);
                     let id = match self.free_ids.pop() {
@@ -382,7 +408,11 @@ impl PrefixCache {
             let ok = pos > 0 && pos % SNAP_EVERY == 0 && pos / BLOCK <= blocks;
             let node = ok.then(|| path[pos / BLOCK - 1]);
             match node {
-                Some(i) if self.node(i).snap.is_none() => self.nodes[i].as_mut().unwrap().snap = Some(s),
+                Some(i) if self.node(i).snap.is_none() => {
+                    let level = self.level;
+                    let n = self.nodes[i].as_mut().unwrap();
+                    (n.snap, n.level) = (Some(s), level);
+                }
                 _ => rejected.push(s),
             }
         }
@@ -420,6 +450,9 @@ impl PrefixCache {
             }
         }
         self.free_ids.push(i);
+        if self.is_empty() {
+            self.level = 0;
+        }
         true
     }
 
@@ -437,12 +470,14 @@ impl PrefixCache {
 
     /// Drops the least recently used snapshot (keeping the blocks), so the
     /// snapshot pool has a free slot: a node's oldest completion tail (with its
-    /// page) before its block snapshot. False if no snapshot can be freed.
+    /// page) before its block snapshot. One that a running request copies stays: dropping it
+    /// frees no slot. False if no snapshot can be freed.
     pub fn evict_snapshot(&mut self, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
-        let victim = self.lru.iter().map(|&(_, _, i)| i).find(|&i| self.node(i).snap.is_some() || !self.node(i).tails.is_empty());
+        let frees = |s: u32| snaps.refs(s) == 1;
+        let victim = self.lru.iter().map(|&(_, _, i)| i).find(|&i| self.node(i).snap.is_some_and(frees) || self.node(i).tails.iter().any(|t| frees(t.snap)));
         let Some(i) = victim else { return false };
         let n = self.nodes[i].as_mut().unwrap();
-        if let Some(t) = n.tails.iter().enumerate().min_by_key(|(_, t)| t.last_use).map(|(t, _)| t) {
+        if let Some(t) = n.tails.iter().enumerate().filter(|(_, t)| frees(t.snap)).min_by_key(|(_, t)| t.last_use).map(|(t, _)| t) {
             let t = n.tails.swap_remove(t);
             snaps.release(t.snap);
             if let Some(p) = t.page {
@@ -459,9 +494,10 @@ impl PrefixCache {
     /// this: a cold prompt's boundary slots must not evict other conversations' cached turns,
     /// each of which is one slot that saves a whole re-prefill (with four concurrent 32K
     /// conversations on 16 slots, LRU eviction lost three of four follow-ups to a cold
-    /// admission). False if no block snapshot can be freed.
+    /// admission). One that a running request copies stays: dropping it frees no slot. False if no block snapshot
+    /// can be freed.
     pub fn evict_block_snapshot(&mut self, snaps: &mut RefPool) -> bool {
-        let victim = self.lru.iter().map(|&(_, _, i)| i).find(|&i| self.node(i).snap.is_some());
+        let victim = self.lru.iter().map(|&(_, _, i)| i).find(|&i| self.node(i).snap.is_some_and(|s| snaps.refs(s) == 1));
         let Some(i) = victim else { return false };
         snaps.release(self.nodes[i].as_mut().unwrap().snap.take().unwrap());
         true
@@ -662,15 +698,16 @@ impl PrefixCache {
     /// Under LRU, with the least recently used conversation's deepest node going first, a follow-up turn
     /// lost the one snapshot it needed: F1A S8 had 17 of 40 follow-ups restore nothing. With one count for everything
     /// under a root block, the sessions of one client shared `keep` snapshots, because their prompts begin alike.
-    /// False if every holder is protected.
-    pub fn evict_unprotected(&mut self, keep: usize, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
+    /// One that a running request copies stays, because dropping it frees no slot, and so do the block snapshots `spare`
+    /// ([`ends_shared_with`](Self::ends_shared_with)). False if no other is unprotected.
+    pub fn evict_unprotected(&mut self, keep: usize, spare: &HashSet<usize>, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
         let trunk = self.trunk();
         let open = self.unprotected(keep, &trunk);
         let order = |&(t, depth, i, _): &Holder| {
             let depth = depth as i64;
             if trunk.contains(&i) { (t, true, depth) } else { (t, false, -depth) }
         };
-        let Some(victim) = open.into_iter().min_by_key(order) else { return false };
+        let Some(victim) = open.into_iter().filter(|h| self.frees_slot(h, snaps) && !(h.3.is_none() && spare.contains(&h.2))).min_by_key(order) else { return false };
         self.drop_holder(victim, pages, snaps);
         true
     }
@@ -692,6 +729,28 @@ impl PrefixCache {
         open
     }
 
+    #[cfg(test)]
+    pub(crate) fn paid_by_others(&self) -> usize {
+        self.paid_by_others
+    }
+
+    #[cfg(test)]
+    pub(crate) fn level(&self) -> u64 {
+        self.level
+    }
+
+    /// How many holders no session protects and no running request copies (tests).
+    #[cfg(test)]
+    pub(crate) fn open_holders(&self, keep: usize, snaps: &RefPool) -> usize {
+        self.unprotected(keep, &self.trunk()).iter().filter(|h| self.frees_slot(h, snaps)).count()
+    }
+
+    /// The tokens up to the protected snapshot of the common beginning, 0 without one (tests).
+    #[cfg(test)]
+    pub(crate) fn shared_front(&self) -> usize {
+        self.common_beginning(&self.trunk()).map_or(0, |i| self.node(i).depth * BLOCK)
+    }
+
     /// How many holders the session at the end of `prompt` protects; 0 for an end that was left behind (tests).
     #[cfg(test)]
     pub(crate) fn protected_of(&self, prompt: &[u32], keep: usize) -> usize {
@@ -701,20 +760,120 @@ impl PrefixCache {
         self.holders().iter().filter(|h| self.session_of(h.2, &trunk) == Some(top) && !open.contains(h)).count()
     }
 
-    /// The holders of the session that `prompt`, a running lane's, belongs to, most recent first, deepest first among
-    /// equals. Empty: the prompt leaves the tree beside another session's, so it starts one. None: no sessions fork
-    /// above or beside it.
-    pub(crate) fn own_holders(&self, prompt: &[u32]) -> Option<Vec<Holder>> {
+    /// The session that `prompt` goes on with, or an earlier prompt of which it is. None: it starts one, also when it
+    /// leaves the tree beside another session's prompt, inside a block too.
+    fn session_at(&self, prompt: &[u32], trunk: &HashSet<usize>) -> Option<usize> {
         let path = self.walk(prompt);
         let known = path.iter().take_while(|&&i| self.node(i).prompt).count();
         let last = *path[..known].last()?;
-        if known < prompt.len() / BLOCK && self.node(last).prompt_children > 0 {
-            return Some(Vec::new());
+        // An earlier prompt sent again leaves nothing: some block below holds all of what is left of it.
+        let rest = &prompt[known * BLOCK..];
+        let inside = |c: &usize| rest.len() < BLOCK && self.node(*c).tokens.starts_with(rest);
+        if self.node(last).prompt_children > 0 && !self.node(last).children.values().any(inside) {
+            return None;
         }
+        self.session_of(last, trunk)
+    }
+
+    /// The holders of the session that `prompt` goes on with, most recent first, deepest first among equals.
+    pub(crate) fn own_holders(&self, prompt: &[u32]) -> Vec<Holder> {
         let trunk = self.trunk();
-        let top = self.session_of(last, &trunk)?;
-        self.node(top).parent?;
-        Some(self.holders().into_iter().filter(|h| self.session_of(h.2, &trunk) == Some(top)).collect())
+        let Some(me) = self.session_at(prompt, &trunk) else { return Vec::new() };
+        self.holders().into_iter().filter(|h| self.session_of(h.2, &trunk) == Some(me)).collect()
+    }
+
+    fn slot(&self, &(_, _, i, tail): &Holder) -> u32 {
+        tail.map_or_else(|| self.node(i).snap.unwrap(), |t| self.node(i).tails[t].snap)
+    }
+
+    /// Whether dropping `h` frees its slot: no running request copies the snapshot.
+    pub(crate) fn frees_slot(&self, h: &Holder, snaps: &RefPool) -> bool {
+        snaps.refs(self.slot(h)) == 1
+    }
+
+    /// The tokens that the text of `h` reads again when `h` is gone: its length less that of the deepest other snapshot,
+    /// boundary or end, that the same text restores.
+    fn loss(&self, &(_, _, i, tail): &Holder) -> u64 {
+        // The text past the block looked at, as far as one block: a tail there must match it.
+        let mut next: &[u32] = tail.map_or(&[], |t| &self.node(i).tails[t].tokens);
+        let end = self.node(i).depth * BLOCK + next.len();
+        let mut at = Some(i);
+        while let Some(j) = at {
+            let n = self.node(j);
+            let here = n.depth * BLOCK;
+            let block = (n.snap.is_some() && (j, None) != (i, tail)).then_some(here);
+            let tails = n.tails.iter().enumerate().filter(|&(t, tl)| (j, Some(t)) != (i, tail) && next.starts_with(&tl.tokens));
+            if let Some(best) = tails.map(|(_, tl)| here + tl.tokens.len()).chain(block).max() {
+                return (end - best) as u64;
+            }
+            next = &n.tokens;
+            at = n.parent;
+        }
+        end as u64
+    }
+
+    /// Retention `recent2`, when [`evict_unprotected`](Self::evict_unprotected) finds nothing: drops a protected
+    /// holder for the session that `own` goes on with, which has `taken` more snapshots in its running request.
+    ///
+    /// With `keep` or more in all, the session gives up its own oldest. Otherwise the cheapest holder of the other
+    /// sessions goes; the trunk's are no candidates. The price is what the session would read again
+    /// ([`loss`](Self::loss)) plus the cache's level when the snapshot entered or was last restored. The level rises to
+    /// each price paid, so a snapshot that nobody uses gets cheaper compared with new ones, and none stays for ever.
+    ///
+    /// A snapshot that a running request copies counts as its session's, but is never dropped: that frees no slot.
+    /// False if no holder can go.
+    pub fn evict_protected(&mut self, keep: usize, own: &[u32], taken: usize, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
+        let trunk = self.trunk();
+        let me = self.session_at(own, &trunk);
+        let (mut mine, mut others) = (Vec::new(), Vec::new());
+        for h in self.holders() {
+            match self.session_of(h.2, &trunk) {
+                Some(s) if Some(s) == me => mine.push(h),
+                Some(_) => others.push(h),
+                None => {}
+            }
+        }
+        let own_oldest = if mine.len() + taken >= keep { mine.into_iter().rev().find(|h| self.frees_slot(h, snaps)) } else { None };
+        let victim = match own_oldest {
+            Some(h) => h,
+            None => {
+                let price = |h: &Holder| {
+                    let n = self.node(h.2);
+                    h.3.map_or(n.level, |t| n.tails[t].level).saturating_add(self.loss(h))
+                };
+                let priced = others.into_iter().filter(|h| self.frees_slot(h, snaps)).map(|h| (price(&h), h));
+                // Among equals the least recently used, the deepest first.
+                let Some((price, h)) = priced.min_by_key(|&(p, (t, depth, i, _))| (p, t, Reverse(depth), i)) else { return false };
+                self.level = self.level.max(price);
+                #[cfg(test)]
+                {
+                    self.paid_by_others += 1;
+                }
+                h
+            }
+        };
+        self.drop_holder(victim, pages, snaps);
+        true
+    }
+
+    /// A request got its pages and restores `snap`, at `tokens`: the snapshot's level is the present one. A lookup alone
+    /// does not do this, because the request may still be refused, and the snapshots it only passes stay as they are.
+    pub fn renew_level(&mut self, tokens: &[u32], snap: u32) {
+        let level = self.level;
+        let Some(&i) = self.walk(tokens).last() else { return };
+        let n = self.nodes[i].as_mut().unwrap();
+        if n.snap == Some(snap) {
+            n.level = level;
+        }
+        n.tails.iter_mut().filter(|t| t.snap == snap).for_each(|t| t.level = level);
+    }
+
+    /// Whether [`insert_completion_from`](Self::insert_completion_from) would take a completion of these tokens: at
+    /// least one full block, and not cached yet.
+    pub fn takes_completion(&self, tokens: &[u32]) -> bool {
+        let full = tokens.len() / BLOCK;
+        let path = self.walk(tokens);
+        full > 0 && !(path.len() == full && self.node(path[full - 1]).tails.iter().any(|t| *t.tokens == tokens[full * BLOCK..]))
     }
 
     /// Evicts everything (for tests and shutdown).
@@ -1100,15 +1259,15 @@ mod tests {
             assert!(c.trunk().is_empty(), "the reply after {n} tokens made a fork");
             check_prompt_marks(&c);
         }
-        assert!(c.own_holders(&a).is_none(), "one session under its root block");
+        assert_eq!(c.own_holders(&a).len(), 3, "one session under its root block");
         // An edit at 1,280 tokens: block 20 is the last common one.
         let mut b = a[..1280].to_vec();
         b.extend(seq(2, 1000));
-        assert_eq!(c.own_holders(&b).map(|h| h.len()), Some(0), "a new session beside the old one");
+        assert_eq!(c.own_holders(&b).len(), 0, "a new session beside the old one");
         cache_turn(&mut c, &b, &seq(20, 200), &mut pages, &mut snaps);
         check_prompt_marks(&c);
         assert_eq!(c.trunk().len(), 20);
-        assert_eq!(c.own_holders(&b).map(|h| h.len()), Some(1));
+        assert_eq!(c.own_holders(&b).len(), 1);
         // The old side is the older one and goes first.
         while !c.trunk().is_empty() {
             assert!(c.evict_one(&mut pages, &mut snaps));
@@ -1134,10 +1293,10 @@ mod tests {
         }
         assert_eq!((c.snapshots(), c.completions(), snaps.free_count()), (4, 3, 0));
         for left in [2, 1, 0] {
-            assert!(c.evict_unprotected(2, &mut pages, &mut snaps));
+            assert!(c.evict_unprotected(2, &HashSet::new(), &mut pages, &mut snaps));
             assert_eq!(c.completions(), left);
         }
-        assert!(!c.evict_unprotected(2, &mut pages, &mut snaps), "the common boundary is protected");
+        assert!(!c.evict_unprotected(2, &HashSet::new(), &mut pages, &mut snaps), "the common boundary is protected");
         for p in &p {
             let h = c.lookup(p, &mut pages, &mut snaps);
             assert_eq!(h.tokens, 2048);
@@ -1178,7 +1337,7 @@ mod tests {
                 marked += c.nodes.iter().flatten().filter(|n| n.left).count();
                 c.evict_for_pages(200, &mut pages, &mut snaps);
                 while snaps.free_count() < 4 {
-                    assert!(c.evict_unprotected(2, &mut pages, &mut snaps) || c.evict_snapshot(&mut pages, &mut snaps));
+                    assert!(c.evict_unprotected(2, &HashSet::new(), &mut pages, &mut snaps) || c.evict_snapshot(&mut pages, &mut snaps));
                 }
                 if next(2) == 0 {
                     let q = run_and_cache(&mut c, &p, &mut pages, &mut snaps);

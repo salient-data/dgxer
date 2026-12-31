@@ -18,7 +18,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args, sys};
-use dgx_kernels::{FATBIN, dense, names, prefill as pf};
+use dgx_kernels::{dense, names, prefill as pf};
 use dgx_model::CheckpointIndex;
 
 const H: usize = dgx_shapes::HIDDEN;
@@ -147,7 +147,7 @@ struct Env {
 fn env() -> Env {
     let serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     let ckpt = CheckpointIndex::open(&dgx_model::default_checkpoint_dir().expect("checkpoint")).expect("index");
     Env { ctx, module, stream, ckpt, _serial: serial }
@@ -414,7 +414,7 @@ fn pf_proj_out_matches_reference_and_decode() {
             let (wp, sp2, xp, ldx, mm2, rp2, ldr2, ip2, ldi2, pp, cp) =
                 (p.w.device_ptr(), p.s.device_ptr(), xsd.device_ptr(), k as i32, c.len() as i32, rsd.device_ptr(), W as i32,
                  isd.device_ptr(), 4i32, partial.device_ptr(), counters.device_ptr());
-            let cfg = LaunchConfig { grid: (dense::PROJ_OUT_GRID, 1, 1), block: (dense::PROJ_OUT_THREADS, 1, 1), shared_mem_bytes: 0, pdl: false };
+            let cfg = LaunchConfig { grid: (dense::proj_out_grid(names::GEMV_PROJ_OUT[2]), 1, 1), block: (dense::PROJ_OUT_THREADS, 1, 1), shared_mem_bytes: 0, pdl: false };
             unsafe { dgx_gpu::launch_plus!(e.stream, &fdec, &cfg, dgx_shapes::IS_QWEN4, 0u64; wp, sp2, xp, ldx, mm2, rp2, ldr2, ip2, ldi2, pp, cp).unwrap() };
             e.stream.synchronize().unwrap();
             let dec = rsd.to_vec().unwrap();

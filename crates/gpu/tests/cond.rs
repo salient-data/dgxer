@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use dgx_gpu::{CondHandle, CondKind, Context, Event, Function, Graph, HostBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 
 struct Env {
     ctx: Arc<Context>,
@@ -22,7 +22,7 @@ static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn env() -> Env {
     let ctx = Context::new(0).unwrap();
-    let m = Module::load(&ctx, FATBIN).unwrap();
+    let m = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     Env {
         set: m.function(names::COND_SET).unwrap(),
         step: m.function(names::COND_WHILE_STEP).unwrap(),

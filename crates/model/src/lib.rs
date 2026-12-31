@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod index;
+pub mod muse;
 
 pub use config::{ModelConfig, TextConfig};
 pub use dgx_shapes::VISION_MAX_GRID;

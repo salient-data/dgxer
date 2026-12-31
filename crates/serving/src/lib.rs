@@ -46,6 +46,10 @@
 //! let _ = dgx_engine::vision::VisionTower::set_wrong_positions;
 //! ```
 
+// A Muse Glimmer build takes its own engine under the name of the other one. `dgx-muse` has the names used here.
+#[cfg(dgx_muse)]
+extern crate dgx_muse as dgx_engine;
+
 mod admit_gate;
 pub mod config;
 mod hang_watch;
@@ -54,7 +58,13 @@ mod pictures;
 mod ple_watch;
 pub mod robust;
 pub mod sample;
+#[cfg(not(dgx_muse))]
 pub mod start_memory;
+#[cfg(dgx_muse)]
+#[path = "start_memory_muse.rs"]
+pub mod start_memory;
+#[cfg(dgx_muse)]
+mod text_first;
 mod tower;
 mod worker;
 
@@ -78,7 +88,10 @@ pub const KV_BACKFILL_WINDOW_S: u64 = 60;
 /// confidence stop for every lane. A round's rows are capped by DGX_ROUND_ROWS
 /// (default 64; [`dgx_spec::round::round_rows_env`]), not here.
 pub fn spec_config(dir: &std::path::Path) -> anyhow::Result<SpecConfig> {
+    #[cfg(not(dgx_muse))]
     let cfg = dgx_model::ModelConfig::from_file(&dir.join("config.json"))?;
+    #[cfg(dgx_muse)]
+    let cfg = dgx_model::muse::Config::from_file(&dir.join("config.json"))?;
     use dgx_engine::round_forward::{BATCH, CONF_STOP, SINGLE_DEPTH};
     Ok(SpecConfig { max_depth: SINGLE_DEPTH, stop: CONF_STOP, batch: BATCH, rope_theta: cfg.text_config.rope_parameters.rope_theta, fixed_depth: false, cum_stop: 0.0 })
 }
@@ -87,9 +100,16 @@ pub fn spec_config(dir: &std::path::Path) -> anyhow::Result<SpecConfig> {
 /// verifies up to max_depth + 1 rows (9 at the default depth 8), and with copy
 /// drafts on (`DGX_COPY`, on by default) up to the widest copy window + 1
 /// (32 at the default 15 widening to 31).
+///
+/// Muse Glimmer has neither drafts: `DGX_COPY` and its default do not count there.
 pub fn seq_rows(spec: Option<&SpecConfig>) -> usize {
-    let copy = dgx_engine::copy_index::CopyConfig::from_env().ok().filter(|c| c.enabled).map_or(0, |c| c.max_width.min(31) as usize + 1);
+    let copy = if dgx_shapes::IS_MUSE { 0 } else { copy_rows() };
     spec.map_or(dgx_kernels::QSA_ATTEND_ROWS, |s| (s.max_depth as usize + 1).max(copy).max(dgx_kernels::QSA_ATTEND_ROWS))
+}
+
+/// The rows of a lane that verifies the widest copy; 0 with copy drafts off.
+fn copy_rows() -> usize {
+    dgx_engine::copy_index::CopyConfig::from_env().ok().filter(|c| c.enabled).map_or(0, |c| c.max_width.min(31) as usize + 1)
 }
 
 /// Context positions kept free past a request's last token. Admission reserves
@@ -124,6 +144,17 @@ pub fn page_reserve_covers(seq_rows: usize, round_tokens: usize) -> anyhow::Resu
     Ok(())
 }
 
+/// Checks the draft depth, the lanes and the rows of a round against each other. The worker's loop relies on it:
+/// the page margin (`round_tokens`) holds two queued rounds of a draft, and a round has a row for every lane.
+/// dgx-serve-cuda runs this before it loads anything.
+pub fn rounds_fit(depth: u32, lanes: usize, round_rows: usize, round_tokens: usize) -> anyhow::Result<()> {
+    let need = 2 * (depth as usize + 1);
+    anyhow::ensure!(need <= round_tokens, "draft depth {depth} needs a page margin of {need} tokens (two queued rounds), but round_tokens (DGX_ROUND_TOKENS) is {round_tokens}: raise it, or lower fixed_depth");
+    anyhow::ensure!(depth as usize <= dgx_spec::round::MAX_DRAFT, "draft depth {depth}: a round takes drafts of up to {} tokens: lower fixed_depth", dgx_spec::round::MAX_DRAFT);
+    anyhow::ensure!(lanes <= round_rows, "{lanes} lanes need a row each in a round, but round_rows (DGX_ROUND_ROWS) is {round_rows}: raise it, or lower lanes");
+    Ok(())
+}
+
 /// The deterministic test mode: every lane drafts `depth` deep, no confidence
 /// stop, so greedy output does not depend on which lanes run together (a k-row
 /// verify is not bit-identical to k one-row verifies).
@@ -145,6 +176,8 @@ pub(crate) enum Msg {
     /// which it holds until admission.
     Submit(RequestId, Box<GenerateRequest>, mpsc::UnboundedSender<dgx_server::engine::EngineEvent>, Arc<AtomicUsize>, WaitTicket),
     Cancel(RequestId),
+    /// The server has the whole answer (a stop string): the lane ends as at the model's own stop.
+    Finish(RequestId),
 }
 
 /// Gauges the worker publishes.
@@ -163,16 +196,29 @@ pub(crate) struct Counts {
     pub ple: std::sync::OnceLock<Arc<dgx_ple::ReaderFailure>>,
     /// The front request admission has deferred for KV pages, and since when (None: no deferral).
     pub kv_wait: Mutex<Option<(RequestId, std::time::Instant)>>,
-    /// The KV page pool, as of the worker's last pass (None before its first).
+    /// The KV page pool, as of the worker's last pass (None until the worker is ready).
     pub kv_pool: Mutex<Option<dgx_server::engine::KvPool>>,
     /// The requests whose [`Msg::Cancel`] is on its way to the worker's loop: an open prompt reads this between two
     /// pieces, where the channel is not read while lanes decode.
     pub cancels: Mutex<Vec<RequestId>>,
+    /// The requests whose [`Msg::Finish`] is on its way. The server closes such a request's channel right after the
+    /// message, which alone would count as a client that has gone.
+    pub finishes: Mutex<Vec<RequestId>>,
+    /// What the clients of the requests on their way to the worker have been sent: each cell is put here before its
+    /// [`Msg::Submit`], and the worker takes it with that message. A cell stays behind only when the engine has failed.
+    #[cfg(dgx_muse)]
+    pub shown: Mutex<Vec<(RequestId, Arc<dgx_server::engine::Shown>)>>,
     /// Whether the GPU finishes what the worker gives it ([`hang_watch`]).
     pub progress: hang_watch::Progress,
 }
 
 impl Counts {
+    /// What `/metrics` says about the KV page pool from now on.
+    pub(crate) fn show_pool(&self, now: dgx_sched::PoolUse) {
+        let (total, free, evictable, promised) = (now.total, now.free, now.evictable, now.promised);
+        *self.kv_pool.lock().unwrap() = Some(dgx_server::engine::KvPool { total, free, evictable, promised, unreserved: now.unreserved() });
+    }
+
     /// Before the worker is sent [`Msg::Cancel`] for `id`.
     pub(crate) fn cancel_sent(&self, id: RequestId) {
         self.cancels.lock().unwrap().push(id);
@@ -181,6 +227,14 @@ impl Counts {
     /// The worker's loop has taken that message.
     pub(crate) fn cancel_taken(&self, id: RequestId) {
         self.cancels.lock().unwrap().retain(|&c| c != id);
+    }
+
+    /// The cell of request `id`, which the worker has received.
+    #[cfg(dgx_muse)]
+    pub(crate) fn shown_taken(&self, id: RequestId) -> Option<Arc<dgx_server::engine::Shown>> {
+        let mut cells = self.shown.lock().unwrap();
+        let i = cells.iter().position(|(c, _)| *c == id)?;
+        Some(cells.swap_remove(i).1)
     }
 
     /// The worker starts (Some) or ends (None) a deferral of the front request for KV pages.
@@ -308,16 +362,28 @@ impl Engine for CudaEngine {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let cached = Arc::new(AtomicUsize::new(0));
+        #[cfg(dgx_muse)]
+        let shown = Arc::<dgx_server::engine::Shown>::default();
+        #[cfg(dgx_muse)]
+        self.counts.shown.lock().unwrap().push((id, shown.clone()));
         if !self.send(Msg::Submit(id, Box::new(req), tx, cached.clone(), ticket)) {
             anyhow::bail!("engine worker stopped");
         }
         let engine: Arc<dyn Engine> = self;
-        Ok(RequestHandle::new(id, rx, engine).with_cached_tokens(cached))
+        let handle = RequestHandle::new(id, rx, engine).with_cached_tokens(cached);
+        #[cfg(dgx_muse)]
+        let handle = handle.with_shown(shown);
+        Ok(handle)
     }
 
     fn cancel(&self, id: RequestId) {
         self.counts.cancel_sent(id);
         self.send(Msg::Cancel(id));
+    }
+
+    fn finish(&self, id: RequestId) {
+        self.counts.finishes.lock().unwrap().push(id);
+        self.send(Msg::Finish(id));
     }
 
     fn running(&self) -> usize {
@@ -398,6 +464,32 @@ mod page_reserve_tests {
             let e = crate::page_reserve_covers((rt + BLOCK) / 2 + 1, rt).unwrap_err().to_string();
             assert!(!e.contains('\n'), "one line: {e}");
         }
+    }
+
+    #[test]
+    fn a_depth_or_lanes_that_a_round_cannot_hold_fail_with_one_line_that_names_the_settings() {
+        for (depth, lanes, rows, margin) in [(8, 8, 64, 32), (15, 32, 32, 32), (16, 64, 64, 34)] {
+            crate::rounds_fit(depth, lanes, rows, margin).unwrap();
+        }
+        // The page reserve alone lets both of these pass.
+        crate::page_reserve_covers(16 + 1, 32).unwrap();
+        for (depth, lanes, rows, says) in [(16, 8, 64, ["fixed_depth", "DGX_ROUND_TOKENS"]), (8, 64, 32, ["64 lanes", "DGX_ROUND_ROWS"])] {
+            let e = crate::rounds_fit(depth, lanes, rows, 32).unwrap_err().to_string();
+            assert!(!e.contains('\n') && says.iter().all(|s| e.contains(s)), "{e}");
+        }
+        assert!(crate::rounds_fit(dgx_spec::round::MAX_DRAFT as u32 + 1, 8, 64, 65536).is_err());
+    }
+
+    /// A server without a request yet has its pool in `/metrics`: the worker shows it before it reports ready.
+    #[test]
+    fn the_pool_is_shown_before_the_first_request() {
+        let c = crate::Counts::default();
+        assert!(c.kv_pool.lock().unwrap().is_none());
+        c.show_pool(Scheduler::new(Config { pages: 600, pages_per_lane: 260, snapshots: 4 }).pool_use());
+        let p = c.kv_pool.lock().unwrap().unwrap();
+        assert_eq!((p.total, p.free, p.evictable, p.promised, p.unreserved), (600, 600, 0, 0, 600));
+        let run = include_str!("worker.rs").split_once("pub(crate) fn run(").unwrap().1;
+        assert!(run.find("counts.show_pool(w.sched.pool_use());").unwrap() < run.find("counts.ready.store(true").unwrap());
     }
 
     #[test]

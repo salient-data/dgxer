@@ -629,7 +629,7 @@ impl DraftHead {
             let (ldc, ldbig, ldi, pp, ctr) = (CORE as i32, XW as i32, dgx_shapes::HC as i32, self.po_part.device_ptr(), self.po_ctr.device_ptr());
             for (r0, n) in pieces(m) {
                 let (core, big, ip, ni) = (core + (r0 * CORE * 2) as u64, xp + (r0 * XW * 2) as u64, self.inj_attn.device_ptr() + (r0 * dgx_shapes::HC * 2) as u64, n as i32);
-                let cfg = Self::cfg((dense::PROJ_OUT_GRID, 1, 1), dense::PROJ_OUT_THREADS, 0);
+                let cfg = Self::cfg((dense::proj_out_grid(names::GEMV_PROJ_OUT[dense::variant(n)]), 1, 1), dense::PROJ_OUT_THREADS, 0);
                 dgx_gpu::launch_plus!(s, &self.k.proj_out[dense::variant(n)], &cfg, q4, rs; wp, sp, core, ldc, ni, big, ldbig, ip, ldi, pp, ctr)?;
             }
 

@@ -2,6 +2,8 @@
 //! that holds one is a 400; in a tool result it becomes a note. The checkpoint's `config.json` says which model the
 //! server is, so the same tests cover Qwen4 and Qwen3.8; run them with a build and a checkpoint of the same model. A
 //! `$DGX_CHECKPOINT` without a tokenizer.json fails them; with none set and none found, each test prints "skipped".
+//! A Muse build has no image input yet: it runs every test with image input off only, and the other half stays open
+//! until Muse reads pictures (step 12).
 
 mod common;
 
@@ -78,6 +80,9 @@ struct Fixture {
 }
 
 fn fixture(images: bool) -> Option<Fixture> {
+    if images && cfg!(dgx_muse) {
+        return None;
+    }
     let set = std::env::var_os("DGX_CHECKPOINT").is_some();
     let Some(d) = dgx_model::default_checkpoint_dir().filter(|d| d.join("tokenizer.json").exists()) else {
         assert!(!set, "DGX_CHECKPOINT has no tokenizer.json");
@@ -144,8 +149,12 @@ impl Fixture {
         assert!(self.stand.prompts.lock().unwrap().is_empty(), "{path}");
     }
 
-    /// The block of a tool result holding `content`, as the model's prompt format writes it.
+    /// The block of a tool result holding `content`, as the model's prompt format writes it. Muse's also names the tool,
+    /// which is `record` in every request whose block is asked for.
     fn tool_block(&self, content: &str) -> String {
+        if cfg!(dgx_muse) {
+            return format!("<|start|>tool record<|message|><tool_output name=\"record\">\n{content}\n</tool_output><|eot|>");
+        }
         if self.qwen4 { format!("<|im_start|>tool\n{content}\n<|im_end|>") } else { format!("<tool_response>\n{content}\n</tool_response>") }
     }
 }
@@ -364,7 +373,16 @@ async fn count_tokens_counts_the_notes_as_the_request_does() {
 /// The engine's answers: a call of `record`, then words.
 fn script(f: &Fixture) {
     let call = "I will record.</think><tool_call>\n<function=record>\n<parameter=seconds>\n2\n</parameter>\n</function>\n</tool_call>";
-    f.replies.lock().unwrap().extend([f.tok.encode(call), f.tok.encode("Listening.</think>I cannot hear it.")]);
+    let mut words = "Listening.</think>I cannot hear it.";
+    let mut call = call;
+    if cfg!(dgx_muse) {
+        call = concat!(
+            " to=self<|message|>I will record.<|eom|><|start|>assistant to=record<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"record\">\n<atem:parameter name=\"seconds\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        );
+        words = " to=self<|message|>Listening.<|eom|><|start|>assistant to=user<|message|>I cannot hear it.";
+    }
+    f.replies.lock().unwrap().extend([f.tok.encode(call), f.tok.encode(words)]);
 }
 
 /// Claude Code's form of a conversation: it sends the reply's blocks back, the result as a `tool_result` in a user
@@ -418,7 +436,8 @@ const LOG_CHILD: &str = "DGX_TEST_AUDIO_VIDEO_LOG";
 
 /// The requests whose log the test below reads, one after another.
 async fn logged_requests() {
-    let (Some(off), Some(on)) = (fixture(false), fixture(true)) else { return };
+    let (Some(off), on) = (fixture(false), fixture(true)) else { return };
+    assert!(on.is_some() || cfg!(dgx_muse), "no server with image input on");
     let video = json!({"type": "video_url", "video_url": {"url": CLIP}});
     let audio = json!({"type": "input_audio", "input_audio": {"data": SOUND, "format": "wav"}});
     let file = json!({"type": "image_url", "image_url": {"url": picture_uri()}});
@@ -432,7 +451,9 @@ async fn logged_requests() {
     off.run(RESPONSES, &responses_tool(json!([a, v, a]))).await;
     // A refused request leaves no line, and with image input on a picture is not left out.
     assert_eq!(off.post(MESSAGES, &chat(json!([{"role": "user", "content": [clip]}]))).await.0, StatusCode::BAD_REQUEST);
-    on.run(CHAT, &chat_tool(json!([file, audio]))).await;
+    if let Some(on) = on {
+        on.run(CHAT, &chat_tool(json!([file, audio]))).await;
+    }
 }
 
 #[test]
@@ -451,9 +472,13 @@ fn each_request_logs_one_line_for_each_kind_it_left_out() {
         return;
     }
     let lines: Vec<&str> = log.lines().filter(|l| l.contains("of tool results")).collect();
-    let want: Vec<String> = [("audio", 1), ("image", 1), ("video", 2), ("audio", 3), ("audio", 3), ("audio", 2), ("video", 1), ("audio", 1)]
+    let mut want: Vec<String> = [("audio", 1), ("image", 1), ("video", 2), ("audio", 3), ("audio", 3), ("audio", 2), ("video", 1), ("audio", 1)]
         .map(|(kind, n)| format!("dgx-server: warning: left out of the prompt, {kind} parts of tool results: {n}"))
         .into();
+    if cfg!(dgx_muse) {
+        // The last line is of the request to the server with image input on, which Muse does not have.
+        want.pop();
+    }
     assert_eq!(lines, want, "{log}");
     for held in [SOUND, "secret-clip", "https://", "data:", "base64"] {
         assert!(!log.contains(held), "{held:?} in the log: {log}");

@@ -150,7 +150,7 @@ fn run(ctx: &std::sync::Arc<dgx_gpu::Context>, module: &std::sync::Arc<dgx_gpu::
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn qsa_union_matches_reference_and_bitmap() {
-    if !dgx_kernels::CEILING.union_tests {
+    if !dgx_kernels::under_test().union_tests {
         println!("qsa_union: SKIPPED: this model's attend has 16-bit block ids (qsa_attend_u16.cuh); it has no union_split to test");
         return;
     }

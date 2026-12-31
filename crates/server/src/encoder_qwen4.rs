@@ -39,8 +39,6 @@ pub enum RefusalClass {
     ArgumentsScalar,
     /// An array of tool arguments with a non-object item (`ext_bad-003`).
     ArgumentsItemNotObject,
-    /// D2: an integer outside the 64-bit range in tool arguments (`ext_args-002`, `-007`).
-    IntOutOfRange,
     /// D1: an image or video content part with vision off (`ext_unknown-001`, `-002`).
     MediaPart,
     /// R1: NaN or an infinity in tool arguments or tool schemas.
@@ -130,6 +128,10 @@ pub fn effective_effort(s: &Settings) -> Result<&'static str, Refusal> {
     }
 }
 
+// The words of these three constants, and of the sentence on the reasoning effort in `encode`'s system message, stand in
+// `encoding_qwen4.py` of nvidia/Qwen4-35B-A3B-NVFP4, revision 00b1f612ea8c24739c2fc38d010d92ce54349e22 (Apache-2.0; the
+// checkpoint's LICENSE file: "Copyright 2026 Alibaba Cloud"; the file itself has no header). The model was trained with
+// them. See THIRD_PARTY_NOTICES.md.
 const TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
 const TOOLS_EXAMPLE: &str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
@@ -300,23 +302,25 @@ fn media(p: &Py) -> Option<&'static str> {
     crate::api::part_kind(ty, |k| has(d, k)).ok().flatten()
 }
 
-/// The text of one content part (§4): a bare string or `{"type": "text", "text": ...}`. D1: image and video parts
+/// The text of one content part (§4): a bare string, `{"type": "text", "text": ...}` or `{"text": ...}`. D1: image and video parts
 /// are refused; any other part is refused too. With vision on, media parts do not reach it ([`piece`]).
 fn part_text(p: &Py, i: usize, j: usize) -> Result<&str, Refusal> {
     let bad = |m: String| refuse(RefusalClass::Malformed, "messages", format!("messages.{i}.content.{j}: {m}"));
+    let text = |d| match get(d, "text") {
+        Some(Py::Str(s)) => Ok(s.as_str()),
+        _ => Err(bad("a text part needs a string text".into())),
+    };
     match p {
         Py::Str(s) => Ok(s),
         Py::Dict(d) => match get(d, "type") {
-            Some(Py::Str(t)) if t == "text" => match get(d, "text") {
-                Some(Py::Str(s)) => Ok(s),
-                _ => Err(bad("a text part needs a string text".into())),
-            },
+            Some(Py::Str(t)) if t == "text" => text(d),
             Some(Py::Str(t)) if matches!(t.as_str(), "image" | "image_url" | "input_image" | "video" | "video_url") => Err(refuse(
                 RefusalClass::MediaPart,
                 "messages",
                 format!("messages.{i}.content.{j}: image/video input not supported by this build"),
             )),
             Some(Py::Str(t)) => Err(bad(format!("unsupported content part type {}", shown(t)))),
+            _ if has(d, "text") => text(d),
             _ => Err(bad("content part has no type".into())),
         },
         _ => Err(bad("content part must be a string or an object".into())),
@@ -470,14 +474,9 @@ fn call_body(c: &Py, i: usize, k: usize) -> Result<String, Refusal> {
     Ok(body)
 }
 
-/// D2 and R1 on one argument value, nested values included.
+/// R1 on one argument value, nested values included.
 fn check_value(v: &Py, at: &dyn Fn() -> String) -> Result<(), Refusal> {
     match v {
-        Py::Int(s) if s.parse::<i64>().is_err() && s.parse::<u64>().is_err() => Err(refuse(
-            RefusalClass::IntOutOfRange,
-            "messages",
-            format!("{}: integer out of range in tool arguments", at()),
-        )),
         Py::Float(f) if !f.is_finite() => {
             Err(refuse(RefusalClass::NonFinite, "messages", format!("{}: non-finite number in tool arguments", at())))
         }
@@ -542,22 +541,19 @@ fn tool_schema(t: &Py, k: usize) -> Result<String, Refusal> {
         return Err(refuse(RefusalClass::NonFinite, "tools", format!("tools.{k}: non-finite number in a tool schema")));
     }
     let pos = |key: &str| d.iter().position(|(x, _)| x == key);
+    // The order of a JSON object's keys has no meaning, and the checkpoint knows `type` before `function`.
+    let ordered = |f: usize| {
+        let rest = d.iter().filter(|(x, _)| x != "type" && x != "function").cloned();
+        Py::Dict([("type".into(), Py::Str("function".into())), d[f].clone()].into_iter().chain(rest).collect())
+    };
     let wrapped = match (pos("type"), pos("function")) {
         (Some(ti), Some(fi)) => {
             if !matches!(get(d, "type"), Some(Py::Str(s)) if s == "function") {
                 return Err(form("type must be \"function\""));
             }
-            if ti > fi {
-                return Err(form("type must come before function"));
-            }
-            t.clone()
+            if ti < fi { t.clone() } else { ordered(fi) }
         }
-        (None, Some(_)) => {
-            if d.len() != 1 {
-                return Err(form("a tool with function and no type must have no other keys"));
-            }
-            Py::Dict(vec![("type".into(), Py::Str("function".into())), d[0].clone()])
-        }
+        (None, Some(fi)) => ordered(fi),
         (_, None) => Py::Dict(vec![("type".into(), Py::Str("function".into())), ("function".into(), t.clone())]),
     };
     Ok(wrapped.dumps())
@@ -735,11 +731,22 @@ mod tests {
     }
 
     #[test]
-    fn d2_and_r1_refusals() {
-        assert_eq!(body_of(r#"{"huge":98765432109876543210}"#).unwrap_err().class, RefusalClass::IntOutOfRange);
-        assert_eq!(body_of(r#""{\"huge\": 98765432109876543210}""#).unwrap_err().class, RefusalClass::IntOutOfRange);
-        assert_eq!(body_of(r#"{"x":[-9223372036854775809]}"#).unwrap_err().class, RefusalClass::IntOutOfRange);
-        assert!(body_of(r#"{"x":-9223372036854775808}"#).is_ok());
+    fn integers_of_any_size_and_r1_refusals() {
+        // `ext_args-002`, `-007`: the reference writes every digit.
+        for (args, digits) in [
+            (r#"{"huge":98765432109876543210}"#, "98765432109876543210"),
+            (r#""{\"huge\": 98765432109876543210}""#, "98765432109876543210"),
+            (r#"{"x":[-9223372036854775809]}"#, "[-9223372036854775809]"),
+            (r#"{"x":-9223372036854775808}"#, "-9223372036854775808"),
+            (r#"{"x":-98765432109876543210}"#, "-98765432109876543210"),
+            // Not integers: they keep the reference's form of a float.
+            (r#"{"x":1e30}"#, "1e+30"),
+            (r#""{\"x\": 1e+30}""#, "1e+30"),
+            (r#"{"x":-0.25}"#, "-0.25"),
+            (r#"{"x":98765432109876543210.0}"#, "9.876543210987654e+19"),
+        ] {
+            assert!(body_of(args).unwrap().contains(&format!("\n{digits}\n</parameter>")), "{args}");
+        }
         assert_eq!(body_of(r#""{\"x\": 1e400}""#).unwrap_err().class, RefusalClass::NonFinite);
         assert_eq!(body_of(r#""{\"x\": NaN}""#).unwrap_err().class, RefusalClass::NonFinite);
     }
@@ -770,9 +777,9 @@ mod tests {
     #[test]
     fn picture_grids() {
         let m = msgs(&format!(r#"[{{"role":"user","content":[{PIC}]}}]"#));
-        // Grid height and width in 16-pixel patches, and the token count.
+        // Grid height and width in patches, and the token count.
         for (h, w, n) in [(8, 34, 68), (14, 20, 70), (38, 50, 475), (48, 64, 768), (68, 120, 2040)] {
-            assert_eq!(crate::vision::image_tokens(h * 16, w * 16), n);
+            assert_eq!(crate::vision::image_tokens(h * crate::vision::PATCH, w * crate::vision::PATCH), n);
             let e = encode(&m, None, &seeing(&[n])).unwrap();
             let p = pic(n);
             assert_eq!(
@@ -978,7 +985,14 @@ mod tests {
         assert_eq!(schema(r#"{"type":"function","function":{"name":"a"},"x-meta":1}"#).unwrap(), r#"{"type": "function", "function": {"name": "a"}, "x-meta": 1}"#);
         assert_eq!(schema(r#"{"function":{"name":"a"}}"#).unwrap(), r#"{"type": "function", "function": {"name": "a"}}"#);
         assert_eq!(schema(r#"{"description":"no name"}"#).unwrap(), r#"{"type": "function", "function": {"description": "no name"}}"#);
-        for bad in [r#"{"function":{"name":"a"},"type":"function"}"#, r#"{"function":{"name":"a"},"x":1}"#, r#"{"type":"code","function":{"name":"a"}}"#] {
+        // Keys in another order, as a client that sorts them sends them, give the same text.
+        assert_eq!(schema(r#"{"function":{"name":"a"},"type":"function"}"#).unwrap(), r#"{"type": "function", "function": {"name": "a"}}"#);
+        for other in [r#"{"function":{"name":"a"},"type":"function","x":1}"#, r#"{"x":1,"function":{"name":"a"},"type":"function"}"#, r#"{"function":{"name":"a"},"x":1}"#, r#"{"x":1,"function":{"name":"a"}}"#] {
+            assert_eq!(schema(other).unwrap(), r#"{"type": "function", "function": {"name": "a"}, "x": 1}"#, "{other}");
+        }
+        // A form that was taken before keeps its text.
+        assert_eq!(schema(r#"{"type":"function","x":1,"function":{"name":"a"}}"#).unwrap(), r#"{"type": "function", "x": 1, "function": {"name": "a"}}"#);
+        for bad in [r#"{"type":"code","function":{"name":"a"}}"#, r#"{"function":{"name":"a"},"type":"code"}"#] {
             assert_eq!(schema(bad).unwrap_err().class, RefusalClass::ToolForm, "{bad}");
         }
     }
@@ -1049,12 +1063,11 @@ mod tests {
         // An explicit conflict in the request is still refused.
         let r = run(json!({"messages": user, "reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": false}}), &d).unwrap_err();
         assert_eq!(r.class, RefusalClass::ThinkingConflict);
-        // D2 needs the raw body: serde turns the literal into f64, pyjson keeps it an integer.
+        // The digits come from the raw body: serde turns the literal into f64, pyjson keeps it an integer.
         let raw = r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"n":98765432109876543210}}}]}]}"#;
         let b: Value = serde_json::from_str(raw).unwrap();
-        let r = qwen4_prompt(&b, Some(raw.as_bytes()), &none, DefaultEffort::default()).unwrap_err();
-        assert_eq!(r.class, RefusalClass::IntOutOfRange);
-        assert!(r.message.contains("integer out of range in tool arguments"));
+        let q = qwen4_prompt(&b, Some(raw.as_bytes()), &none, DefaultEffort::default()).unwrap();
+        assert!(q.segments.iter().any(|s| s.text.contains("\n98765432109876543210\n")));
         // add_generation_prompt false: no generation prompt.
         let q = run(json!({"messages": user, "add_generation_prompt": false}), &none).unwrap();
         assert_eq!(q.segments.last().unwrap().text, "<|im_end|>\n");

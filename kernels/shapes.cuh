@@ -1,16 +1,19 @@
 // Model shapes for the kernels, selected at build time by -DDGX_MODEL (crates/kernels/build.rs).
-// The values live in shapes.def; this header only picks a column and derives.
+// The values live in shapes.def (both Qwen models) and muse/shapes.def; this header only picks and derives.
 #pragma once
 
 #define DGX_MODEL_QWEN38 1
 #define DGX_MODEL_QWEN4 2
+#define DGX_MODEL_MUSE 3
 
 #if !defined(DGX_MODEL)
-#error "DGX_MODEL is not set: build with DGX_MODEL=qwen38 or DGX_MODEL=qwen4 (crates/kernels/build.rs passes it)"
+#error "DGX_MODEL is not set: build with DGX_MODEL=qwen38, qwen4 or muse (crates/kernels/build.rs passes it)"
 #elif DGX_MODEL == DGX_MODEL_QWEN38
 #define DGX_SHAPE(name, qwen38, qwen4) constexpr int name = qwen38;
 #elif DGX_MODEL == DGX_MODEL_QWEN4
 #define DGX_SHAPE(name, qwen38, qwen4) constexpr int name = qwen4;
+#elif DGX_MODEL == DGX_MODEL_MUSE
+#define DGX_SHAPE(name, value) constexpr int name = value;
 #else
 #error "DGX_MODEL has an unknown value"
 #endif
@@ -18,7 +21,9 @@
 namespace dgx_shape {
 // shapes.def's MAX_CTX is the longest context any build of the kernels serves. crates/kernels/build.rs also compiles
 // Qwen4's kernels for a shorter one, with -DDGX_KERNELS_MAX_CTX=<tokens>; the kernels then see that value as MAX_CTX.
-#if defined(DGX_KERNELS_MAX_CTX)
+#if DGX_MODEL == DGX_MODEL_MUSE
+#include "muse/shapes.def"
+#elif defined(DGX_KERNELS_MAX_CTX)
 #define MAX_CTX MAX_CTX_CEILING
 #include "shapes.def"
 #undef MAX_CTX

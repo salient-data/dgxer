@@ -26,7 +26,7 @@ pub fn pool_bytes(layer_types: &[LayerType], mtp: bool, opts: &Options) -> u64 {
     let draft = if mtp { pages * 2 * page * kv_row + pages * 16 * 128 } else { 0 };
     let snapshots = n_snap * (ng * (state + conv) + nq * ring + hist + if mtp { ring } else { 0 });
     // Four bytes an element: the region list of a check of the cached state.
-    let lists = (2 * nq + 2) * pages + 2 * ng + nq + 1;
+    let lists = crate::insert_check::list_len(nq as usize, ng as usize, pages as usize, opts.snapshots) as u64;
     kv + ck + 2 * (draft + snapshots) + 4 * lists
 }
 
@@ -43,7 +43,7 @@ mod tests {
         "snap_conv: zeros(&ctx, (n_snap * ng * GDN_CONV).max(1))?,",
         "snap_ring: zeros(&ctx, (n_snap * nq * RING).max(1))?,",
         "snap_hist: zeros(&ctx, (n_snap * HIST).max(1))?,",
-        "nf_regions: zeros(&ctx, (2 * nq + 2) * pages + 2 * ng + nq + 1)?,",
+        "nf_regions: zeros(&ctx, insert_check::list_len(nq, ng, pages, n_snap))?,",
         "mtp_kv: zeros(&ctx, if mtp { pages * 2 * PAGE * KV_ROW } else { 1 })?,",
         "mtp_ck: zeros(&ctx, if mtp { pages * 16 * 128 } else { 1 })?,",
         "snap_mtp_ring: zeros(&ctx, if mtp { (n_snap * RING).max(1) } else { 1 })?,",

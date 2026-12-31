@@ -33,7 +33,7 @@ fn texts(rng: &mut Rng, len: usize) -> Vec<Vec<u32>> {
 
 fn run(cfg: CopyConfig, seed: u64) {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     let (lanes, ctx_max, prompt, rounds) = (3usize, 4096usize, 500usize, 120usize);
     let mut rng = Rng(seed);
@@ -104,7 +104,7 @@ fn device_matches_reference() {
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn build_time_262k() {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     let n = 262_144;
     let mut rng = Rng(5);

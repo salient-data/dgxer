@@ -24,6 +24,11 @@ use tower::ServiceExt;
 
 const IMAGE_NOTE: &str = "[image omitted: this server's model reads text only]";
 
+/// The message of `role` holding `content`, as the model's prompt format writes it.
+fn block(role: &str, content: &str) -> String {
+    if cfg!(dgx_muse) { format!("<|start|>{role}<|message|>{content}<|eot|>") } else { format!("<|im_start|>{role}\n{content}<|im_end|>") }
+}
+
 fn ckpt() -> Option<PathBuf> {
     let d = dgx_model::default_checkpoint_dir()?;
     d.join("tokenizer.json").exists().then_some(d)
@@ -98,8 +103,11 @@ async fn an_image_url_part_becomes_the_note() {
     let (s, r) = chat(&f, json!([{"role": "user", "content": [image_url()]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains(&format!("<|im_start|>user\n{IMAGE_NOTE}<|im_end|>")), "{p}");
+    assert!(p.contains(&block("user", IMAGE_NOTE)), "{p}");
     assert!(!p.contains("<|vision_start|>") && !p.contains("<|image_pad|>"), "{p}");
+    if cfg!(dgx_muse) {
+        assert!(MEDIA_TOKENS.iter().all(|t| !p.contains(t)), "{p}");
+    }
     f.assert_no_media();
 }
 
@@ -110,7 +118,7 @@ async fn text_and_image_join_as_on_the_anthropic_route() {
         {"type": "text", "text": "What is this?"}, image_url(), {"type": "text", "text": "Be brief."}]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains(&format!("<|im_start|>user\nWhat is this?\n\n{IMAGE_NOTE}\n\nBe brief.<|im_end|>")), "{p}");
+    assert!(p.contains(&block("user", &format!("What is this?\n\n{IMAGE_NOTE}\n\nBe brief."))), "{p}");
     f.assert_no_media();
 }
 
@@ -124,7 +132,9 @@ async fn an_image_in_a_tool_message_becomes_the_note() {
         {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "saved"}, image_url()]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    let result = if qwen4() {
+    let result = if cfg!(dgx_muse) {
+        format!("<|start|>tool screenshot<|message|><tool_output name=\"screenshot\">\nsaved\n\n{IMAGE_NOTE}\n</tool_output><|eot|>")
+    } else if qwen4() {
         format!("<|im_start|>tool\nsaved\n\n{IMAGE_NOTE}\n<|im_end|>")
     } else {
         format!("<tool_response>\nsaved\n\n{IMAGE_NOTE}\n</tool_response>")
@@ -147,26 +157,18 @@ async fn audio_and_video_are_refused_and_files_and_system_images_stay() {
     let system = json!({"role": "system", "content": [{"type": "text", "text": "Be terse."}, {"type": "image_url", "image_url": {"url": "https://x/y.png"}}]});
     let file = json!({"type": "file", "file": {"file_data": "AAAA", "filename": "a.pdf"}});
     let picture = json!({"image_url": {"url": "https://x/z.png"}});
-    // Qwen4 makes a note of a picture alone: it refuses files, naming the part.
-    if qwen4() {
-        let (s, r) = chat(&f, json!([system, {"role": "user", "content": [picture]}])).await;
-        assert_eq!(s, StatusCode::OK, "{r}");
-        let p = f.last_prompt();
-        assert!(p.contains(&format!("<|im_start|>system\nBe terse.\n\n{IMAGE_NOTE}<|im_end|>")), "{p}");
-        assert!(p.contains(&format!("<|im_start|>user\n{IMAGE_NOTE}<|im_end|>")), "{p}");
-        f.assert_no_media();
-        let (s, r) = chat(&f, json!([{"role": "user", "content": [file]}])).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-        let m = r["error"]["message"].as_str().unwrap_or_default();
-        assert!(m.starts_with("messages.0.content.0: ") && m.contains("unsupported content part type"), "{r}");
-        return;
-    }
     let (s, r) = chat(&f, json!([system, {"role": "user", "content": [file, picture]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains(&format!("<|im_start|>system\nBe terse.\n\n{IMAGE_NOTE}<|im_end|>")), "{p}");
+    // Muse's one system message holds the caller's text between the server's date and the effort's strength.
+    let instructions = if cfg!(dgx_muse) {
+        format!(".\n\nBe terse.\n\n{IMAGE_NOTE}\n\nReasoning strength: ")
+    } else {
+        format!("<|im_start|>system\nBe terse.\n\n{IMAGE_NOTE}<|im_end|>")
+    };
+    assert!(p.contains(&instructions), "{p}");
     let notes = ["file", "image"].map(|k| format!("[{k} omitted: this server's model reads text only]")).join("\n\n");
-    assert!(p.contains(&format!("<|im_start|>user\n{notes}<|im_end|>")), "{p}");
+    assert!(p.contains(&block("user", &notes)), "{p}");
     f.assert_no_media();
 }
 
@@ -175,18 +177,11 @@ async fn text_only_part_lists_render_as_before() {
     let Some(f) = fixture() else { return };
     // The template concatenates text parts; an extra `image` key on a text
     // part no longer makes the template treat it as an image.
-    let mut second = json!({"text": "world", "image": "ignored"});
-    // Qwen4 refuses a part without a type; with one, the extra key changes nothing there either.
-    if qwen4() {
-        let (s, r) = chat(&f, json!([{"role": "user", "content": [{"type": "text", "text": "Hello, "}, second]}])).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-        assert_eq!(r["error"]["message"], "messages.0.content.1: content part has no type", "{r}");
-        second["type"] = json!("text");
-    }
+    let second = json!({"text": "world", "image": "ignored"});
     let (s, r) = chat(&f, json!([{"role": "user", "content": [{"type": "text", "text": "Hello, "}, second]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains("<|im_start|>user\nHello, world<|im_end|>"), "{p}");
+    assert!(p.contains(&block("user", "Hello, world")), "{p}");
     f.assert_no_media();
 }
 
@@ -207,23 +202,26 @@ async fn placeholder_tokens_in_text_stay_text() {
     let (s, r) = chat(&f, json!([{"role": "user", "content": format!("Explain {spelled}")}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     f.assert_no_media();
-    // The spelling survives as plain text.
-    assert!(f.last_prompt().contains(&format!("Explain {spelled}<|im_end|>")), "{}", f.last_prompt());
+    // The spelling survives as plain text. Muse's prompt breaks every "<|" of a message, so that no text of a caller
+    // reads as structure.
+    let kept = if cfg!(dgx_muse) { format!("Explain {}<|eot|>", spelled.replace("<|", "< |")) } else { format!("Explain {spelled}<|im_end|>") };
+    assert!(f.last_prompt().contains(&kept), "{}", f.last_prompt());
 
     // /v1/completions, as a string and as token ids.
-    let (s, r) = post(&f.app, "/v1/completions", json!({"model": "m", "max_tokens": 5, "prompt": "a <|image_pad|> b"})).await;
+    let (pad_name, start_name) = if cfg!(dgx_muse) { ("<|image|>", "<|image_start|>") } else { ("<|image_pad|>", "<|vision_start|>") };
+    let (s, r) = post(&f.app, "/v1/completions", json!({"model": "m", "max_tokens": 5, "prompt": format!("a {pad_name} b")})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     f.assert_no_media();
-    let pad = f.tok.token_to_id("<|image_pad|>").expect("the checkpoint has <|image_pad|>");
+    let pad = f.tok.token_to_id(pad_name).expect("the checkpoint has the image token");
     let hello = f.tok.encode("hello");
     let ids: Vec<u32> = hello.iter().copied().chain([pad]).chain(hello.iter().copied()).collect();
     let (s, r) = post(&f.app, "/v1/completions", json!({"model": "m", "max_tokens": 5, "prompt": ids})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     f.assert_no_media();
-    assert_eq!(f.last_prompt(), "hello<|image_pad|>hello");
+    assert_eq!(f.last_prompt(), format!("hello{pad_name}hello"));
 
     // /tokenize reports the same ids the engine would get.
-    let (s, r) = post(&f.app, "/tokenize", json!({"prompt": "<|vision_start|>"})).await;
+    let (s, r) = post(&f.app, "/tokenize", json!({"prompt": start_name})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let toks: Vec<u32> = r["tokens"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
     assert!(toks.len() > 1 && toks.iter().all(|i| !f.tok.is_media(*i)), "{r}");

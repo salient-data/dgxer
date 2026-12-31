@@ -6,6 +6,7 @@
 pub mod anthropic;
 pub mod api;
 pub mod auth;
+pub mod encoder_muse;
 pub mod encoder_qwen4;
 #[cfg(test)]
 mod media_order_tests;
@@ -13,8 +14,13 @@ pub mod engine;
 pub mod grammar;
 mod intake;
 pub mod mock;
+#[cfg(dgx_muse)]
+mod muse_server;
 pub mod net;
 pub mod parser;
+pub mod parser_muse;
+#[cfg(test)]
+mod parser_muse_accept;
 pub mod pictures;
 pub mod pixels;
 pub mod pyjson;
@@ -26,11 +32,14 @@ pub mod template;
 pub mod tokenizer;
 mod vocab_env;
 pub mod vision;
+#[cfg(dgx_muse)]
+pub mod vision_muse;
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+#[cfg_attr(dgx_muse, allow(unused_imports))]
 use serde_json::{Map, Value, json};
 
 /// Loads tokenizer, template and generation defaults from a checkpoint
@@ -72,6 +81,15 @@ impl ModelFiles {
 
     pub fn chat_template_path(&self, ckpt: &Path) -> std::path::PathBuf {
         self.chat_template.clone().unwrap_or_else(|| ckpt.join("chat_template.jinja"))
+    }
+}
+
+/// The ids that end an answer: those of the checkpoint's `generation_config.json`, else the tokenizer's two end tokens.
+fn stop_ids(generation: &Value, tok: &tokenizer::Tokenizer) -> Vec<u32> {
+    match &generation["eos_token_id"] {
+        Value::Array(a) => a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect(),
+        Value::Number(n) => vec![n.as_u64().unwrap_or(0) as u32],
+        _ => vec![tok.im_end, tok.endoftext],
     }
 }
 
@@ -128,22 +146,33 @@ pub fn app_state_with_files(
     tok.load_data_mode(&tokenizer_path)?;
     let rv = real_vocab(&tok, &tokenizer_path)?;
     let tok = Arc::new(tok);
+    #[cfg(dgx_muse)]
+    anyhow::ensure!(files.chat_template.is_none(), "--chat-template is not used by Muse Glimmer, whose prompt is built in code: start without it");
+    // Muse's prompt is built in code (encoder_muse.rs): its chat template is not read.
+    #[cfg(dgx_muse)]
+    let template_src = String::new();
+    #[cfg(not(dgx_muse))]
     let template_path = files.chat_template_path(ckpt);
+    #[cfg(not(dgx_muse))]
     let template_src = std::fs::read_to_string(&template_path).map_err(|e| anyhow::anyhow!("{}: {e}", template_path.display()))?;
     let vision_template = if vision.enabled {
         vision.validate()?;
-        Some(vision::VisionTemplate::from_source(&template_src)?)
+        // Muse's pictures are placed in code, like its whole prompt.
+        #[cfg(dgx_muse)]
+        let placed = vision::VisionTemplate::unused()?;
+        #[cfg(not(dgx_muse))]
+        let placed = vision::VisionTemplate::from_source(&template_src)?;
+        Some(placed)
     } else {
         None
     };
     let template = template::ChatTemplate::from_source(template_src)?;
     let generation: Value = serde_json::from_slice(&std::fs::read(ckpt.join("generation_config.json"))?)?;
-    let eos: Vec<u32> = match &generation["eos_token_id"] {
-        Value::Array(a) => a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect(),
-        Value::Number(n) => vec![n.as_u64().unwrap_or(0) as u32],
-        _ => vec![tok.im_end, tok.endoftext],
-    };
+    let eos = stop_ids(&generation, &tok);
+    #[cfg_attr(dgx_muse, allow(unused_mut))]
     let mut defaults = Map::new();
+    // Muse always reasons, so it takes no default for `enable_thinking`.
+    #[cfg(not(dgx_muse))]
     defaults.insert("enable_thinking".into(), json!(false));
     let decode_pool = pixels::DecodePool::default().for_output_limit(vision.max_image_pixels);
     let cfg = api::ServerConfig {
@@ -160,7 +189,10 @@ pub fn app_state_with_files(
         qwen4_default_effort: files.qwen4_default_effort,
     };
     Ok(Arc::new(api::AppState {
+        #[cfg(not(dgx_muse))]
         qwen3: parser::Qwen3Grammar::new(&tok)?,
+        #[cfg(dgx_muse)]
+        qwen3: parser_muse::MuseGrammar::new(&tok)?,
         grammars: grammar::GrammarCompiler::new(&tok)?,
         cfg,
         engine,
@@ -190,6 +222,7 @@ pub fn mock_engine(tok: &tokenizer::Tokenizer, mode: mock::MockMode, per_token_d
 
 /// [`mock_engine`] with at most `lanes` requests generating at once and the
 /// wait-queue limits `queue` (tests of 429 and 503).
+#[cfg(not(dgx_muse))]
 pub fn mock_engine_queued(
     tok: &tokenizer::Tokenizer,
     mode: mock::MockMode,
@@ -200,3 +233,5 @@ pub fn mock_engine_queued(
     let im_start = tok.token_to_id("<|im_start|>").ok_or_else(|| anyhow::anyhow!("no <|im_start|>"))?;
     Ok(mock::MockEngine::new(mock::MockConfig { mode, per_token_delay, im_start, im_end: tok.im_end, user_header: tok.encode("user\n"), lanes, queue }))
 }
+#[cfg(dgx_muse)]
+pub use muse_server::mock_engine_queued;

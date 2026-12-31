@@ -166,7 +166,8 @@ fn the_unit_goes_to_stdout_alone_and_systemd_accepts_it() {
     let vdir = prefix.join("share/dgxer/versions/v1.10/qwen4/bin");
     std::fs::create_dir_all(&vdir).unwrap();
     std::fs::create_dir_all(prefix.join("bin")).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_dgxer"), vdir.join("dgxer")).unwrap();
+    // Another process copies: a write handle that a parallel test's child inherits would make the file busy.
+    assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_dgxer")).arg(vdir.join("dgxer")).status().unwrap().success());
     std::os::unix::fs::symlink(vdir.join("dgxer"), prefix.join("bin/dgxer")).unwrap();
     let o = Command::new(prefix.join("bin/dgxer")).args(["service", "--recipe", "qwen4-1m"]).env("XDG_CONFIG_HOME", h.d.join("config")).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

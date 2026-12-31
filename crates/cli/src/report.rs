@@ -48,7 +48,7 @@ pub const WORDS: &[(&str, &[&str])] = &[
 /// shown as one of three words ([`listens`]).
 pub const TEXTS: &[&str] = &[
     "host", "checkpoint", "model", "packed", "chat_template", "tokenizer", "api_key", "api_key_file", "copy_width", "ple_rows", "ple_sqpoll_cpus",
-    "ple_reader_cpu", "allowed_hosts",
+    "ple_reader_cpu", "allowed_hosts", "drafter_checkpoint", "drafter_packed",
 ];
 
 /// Phrases that are counted in a server's log. The lines that hold them are not copied.
@@ -151,7 +151,7 @@ pub struct Server {
 fn parse_kernels(s: &str) -> Option<(&'static str, u64)> {
     let f: Vec<&str> = s.split_whitespace().collect();
     let [family, "up", "to", n, "tokens"] = f.as_slice() else { return None };
-    Some((["qwen4", "qwen38"].into_iter().find(|x| x == family)?, n.parse().ok()?))
+    Some((crate::update::MODELS.iter().copied().find(|x| x == family)?, n.parse().ok()?))
 }
 
 /// How many lines of `log` hold each of [`PHRASES`]; a phrase that no line holds is left out.
@@ -269,8 +269,11 @@ pub fn text(f: &Facts) -> String {
         Some(b) => format!("name: one of the user's own, which extends {}", builtin_shown(b)),
         None => "name: one of the user's own".into(),
     });
-    line(format!("model: {}", word(r.str("model", "family").unwrap_or(""), &["qwen4", "qwen38"])));
+    line(format!("model: {}", word(r.str("model", "family").unwrap_or(""), crate::update::MODELS)));
     line(format!("checkpoint: {}", revision(r.str("model", "revision").unwrap_or(""))));
+    if let Some((_, rev)) = r.drafter() {
+        line(format!("drafter: {}", revision(&rev)));
+    }
     line("settings (* = not from a built-in recipe):".into());
     let mut others = 0;
     for (k, (v, origin)) in r.tables.get("serve").into_iter().flatten() {

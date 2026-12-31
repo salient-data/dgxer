@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, WaitCond, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 use dgx_ple::table::DirectBuf;
 use dgx_ple::{NgramHasher, PleReader, PleTable, ReaderConfig, RowFormat};
@@ -34,7 +34,7 @@ fn rounds_with_ple_join_and_draft_prefetch() {
     let hasher = NgramHasher::from_checkpoint(&idx, eos).unwrap();
     let table = Arc::new(PleTable::open(&idx).unwrap());
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let streams = [Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap(), Stream::new(&ctx).unwrap()];
     let mut reader = PleReader::start(&ctx, table.clone(), ReaderConfig { cache_bytes: 64 << 20, reader_cpu: None, sqpoll_cpus: None, ..Default::default() }).unwrap();
 

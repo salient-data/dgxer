@@ -9,8 +9,8 @@ Options:
   --from-source      build dgxer on this machine instead (for developers; needs CUDA's nvcc and Rust)
   --version vX.Y.Z   the release to install (default: the newest release this script pins, see pinned_sha)
   --prefix DIR       install root, an absolute path (default: ~/.local)
-  --model M          with --from-source: qwen4, qwen38 or both (default: qwen4); a build serves one model, the
-                     container image serves all of them
+  --model M          with --from-source: qwen4, qwen38 or muse, or several with commas (default: qwen4); both means
+                     qwen4,qwen38; a build serves one model, the container image serves all of them
   --recipe NAME      what dgxer setup downloads, prepares and starts afterwards (several: repeat it)
   --no-setup         install only; dgxer setup does the rest at any time
   --yes              answer yes to every question (installing Rust, uninstalling); with --recipe, setup asks nothing

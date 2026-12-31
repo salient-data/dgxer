@@ -203,7 +203,8 @@ fn kind_word(k: &Kind) -> &'static str {
 pub enum Tool {
     /// dgx-serve-cuda.
     Serve,
-    /// dgx-weights (the cargo example `weights`), which `dgxer prepare` runs to pack the weights.
+    /// dgx-weights, which `dgxer prepare` runs to pack the weights: one program for the Qwen models, another for Muse
+    /// ([`packer_target`]).
     Weights,
 }
 
@@ -228,13 +229,26 @@ impl Tool {
             Tool::Weights => format!("DGXER_WEIGHTS_BIN_{f}"),
         }
     }
-    /// Where a native build leaves it under a target directory.
-    pub fn built(self, target: &Path) -> PathBuf {
+    /// Where a native build of `family` leaves it under a target directory.
+    pub fn built(self, target: &Path, family: &str) -> PathBuf {
         match self {
             Tool::Serve => target.join("release/dgx-serve-cuda"),
-            Tool::Weights => target.join("release/examples/weights"),
+            Tool::Weights => match packer_target(family) {
+                ["--example", name] => target.join("release/examples").join(name),
+                [_, name] => target.join("release").join(name),
+            },
         }
     }
+}
+
+/// The cargo target that is installed as `dgx-weights` for `family`: the kind and the name. [`packer_package`] holds it.
+pub fn packer_target(family: &str) -> [&'static str; 2] {
+    if family == "muse" { ["--bin", "muse_pack"] } else { ["--example", "weights"] }
+}
+
+/// The cargo package of [`packer_target`].
+pub fn packer_package(family: &str) -> &'static str {
+    if family == "muse" { "dgx-muse" } else { "dgx-loader" }
 }
 
 /// Where to find the serve binary of `family`: [`find_tool`] for [`Tool::Serve`], without a source tree.
@@ -256,7 +270,7 @@ pub fn find_tool(tool: Tool, family: &str, explicit: Option<&Path>, build_target
         return Ok(PathBuf::from(p));
     }
     if let Some(t) = build_target {
-        let b = tool.built(t);
+        let b = tool.built(t, family);
         if b.is_file() {
             return Ok(b);
         }

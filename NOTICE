@@ -5,5 +5,9 @@ Salient Data licenses its contributions to dgxer under the Apache License, Versi
 NVIDIA retains its rights in incorporated CUDA Toolkit material. THIRD_PARTY_NOTICES.md identifies that
 material, the Rust crates linked into the binaries, the other parts of the container image, and their licenses.
 
-dgxer contains no model material. It can serve the checkpoint nvidia/Qwen3.8-Flash-Next-NVFP4, which you download
+dgxer contains no model weights and no tokenizer files. Two of its prompt encoders hold short parts of the prompt
+templates of Muse Glimmer (from Meta) and Qwen4 (Copyright 2026 Alibaba Cloud), both under the Apache License,
+Version 2.0. THIRD_PARTY_NOTICES.md lists them.
+
+dgxer can serve the checkpoint nvidia/Qwen3.8-Flash-Next-NVFP4, which you download
 yourself. For that checkpoint: Built on NVIDIA Cosmos.

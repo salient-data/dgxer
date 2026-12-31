@@ -1,0 +1,27 @@
+[package]
+name = "dgx-muse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dgx-gpu.workspace = true
+dgx-kernels.workspace = true
+dgx-loader.workspace = true
+dgx-model.workspace = true
+dgx-ple.workspace = true
+dgx-shapes.workspace = true
+# Only what knows no layer of a model: options, events, the copy index, rotary tables.
+dgx-engine.workspace = true
+dgx-spec = { path = "../spec" }
+anyhow.workspace = true
+
+[dev-dependencies]
+# The scheduler of the pages, for the model of gate G7a.
+dgx-sched = { path = "../sched" }
+
+[features]
+debug-poison = []
+# VisionTower::read_end, for the program of take 12E alone. No server is built with it.
+check-end = []

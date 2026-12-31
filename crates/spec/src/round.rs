@@ -721,6 +721,10 @@ pub struct RoundBufs {
     pub draft_ring: HostBuffer<i32>,
     /// The next round's rows, written at the end of each round (tag last).
     pub next: HostBuffer<NextRound>,
+    /// Slots of [`NextRound`], round t in slot t % len, for a graph whose rounds do not wait for the host. There [`next`](Self::next) can hold
+    /// round t + 1 before the host has read round t. The caller launches [`names::ROUND_PUBLISH`] into the round's slot behind each graph.
+    /// None (the default): rounds wait for the host's table, and [`next`](Self::next) is enough.
+    pub rounds: Option<HostBuffer<NextRound>>,
     /// Per-sequence draft depth caps, read by each round's commit (the cost
     /// model writes them between or during rounds).
     pub caps: HostBuffer<u32>,
@@ -792,6 +796,12 @@ pub struct RoundBufs {
     /// Copy drafts, captured after the commit when set. None: the graph is
     /// the MTP-only round.
     pub copy: Option<CopyRound>,
+    /// Whether the captured graph has a drafter (the default). False: the draft loop holds [`names::ROUND_DRAFT_CONTINUE`]
+    /// alone and never runs, so the greatest depth must be 0. A build without `mtp_draft_pick` needs it.
+    pub drafter: bool,
+    /// With [`drafter`](Self::drafter) false: `draft` fills the body of the loop, which runs once. It has to give all drafts of all sessions at once, in
+    /// the form of round_copy, and leave no session active; round_draft_continue then ends the loop. False: the default.
+    pub whole_drafts: bool,
 }
 
 struct K {
@@ -802,7 +812,8 @@ struct K {
     stamp: Function,
     sample_prep: Function,
     accept: Function,
-    pick: Function,
+    /// None without a drafter.
+    pick: Option<Function>,
 }
 
 impl RoundBufs {
@@ -840,6 +851,7 @@ impl RoundBufs {
                 b
             },
             next: HostBuffer::alloc_zeroed(ctx, 1)?,
+            rounds: None,
             caps: HostBuffer::alloc_zeroed(ctx, MAX_SEQ)?,
             log: HostBuffer::alloc_zeroed(ctx, RING_DEPTH * 4)?,
             n_seqs,
@@ -877,6 +889,8 @@ impl RoundBufs {
             sampled_min_len: std::env::var("DGX_COPY_SAMPLED_MIN_LEN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
             copy_tuning: CopyTuning::from_env(),
             copy: None,
+            drafter: true,
+            whole_drafts: false,
         })
     }
 
@@ -1015,11 +1029,7 @@ impl RoundBufs {
 
     /// The next round's rows once round `t` has published them.
     pub fn next_round(&self, t: u32) -> Option<NextRound> {
-        let p = self.next.as_slice().as_ptr();
-        // SAFETY: tag is written last behind a system fence; the copy follows the tag read.
-        let tag = unsafe { std::ptr::read_volatile(&(*p).tag) };
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        (tag == t).then(|| unsafe { std::ptr::read_volatile(p) })
+        published(self.rounds.as_ref().unwrap_or(&self.next).as_slice(), t)
     }
 
     /// Round `t`'s logprobs of sequence `s`'s emitted tokens, if current
@@ -1090,7 +1100,7 @@ impl RoundBufs {
             stamp: f(names::ROUND_STAMP)?,
             sample_prep: f(names::SAMPLE_PREP)?,
             accept: f(names::SAMPLE_ACCEPT)?,
-            pick: f(names::MTP_DRAFT_PICK)?,
+            pick: self.drafter.then(|| f(names::MTP_DRAFT_PICK)).transpose()?,
         };
         assert!(max_rows <= MAX_ROWS, "{max_rows} rows above MAX_ROWS");
         assert!(
@@ -1167,7 +1177,12 @@ impl RoundBufs {
             s.launch(&k.stamp, &one, &mut args![st, log, 1u32, depth])?;
             let body = s.add_conditional(wh, CondKind::While)?;
             w.begin_capture_into(&body[0])?;
-            if self.draft_step0_in_init {
+            if k.pick.is_none() {
+                // No drafter here, so no candidates either.
+                if self.whole_drafts {
+                    draft(w);
+                }
+            } else if self.draft_step0_in_init {
                 // Pass 0 reuses draft_init's candidates (the MTP catch-up); later passes run the model.
                 let ih = w.conditional_handle(0)?;
                 let ihh = ih.0;
@@ -1179,12 +1194,14 @@ impl RoundBufs {
             } else {
                 draft(w);
             }
-            let (dseqs, ident, dl, di, drows) = (self.at(off!(draft_seqs)), self.identity.device_ptr(), self.dcand.0.device_ptr(), self.dcand.1.device_ptr(), self.drows.device_ptr());
-            w.launch(&k.sample_prep, &LaunchConfig::linear(n, 512).with_pdl(true), &mut args![dseqs, ident, dl, di, nc, null, vocab, null, drows])?;
-            let (step, dtok, dqi, dqp, din, cum, dring, stride) = (self.at(off!(step)), self.at(off!(draft_tok)), self.at(off!(draft_q_ids)), self.at(off!(draft_q_p)), self.at(off!(draft_in)), self.at(off!(cum_q)), self.draft_ring.device_ptr(), DRAFT_RING as i32);
-            // Lanes that copied this round keep their drafts (round_copy).
-            let skip = if self.copy.is_some() { self.at(off!(copy)) } else { null };
-            w.launch(&k.pick, &LaunchConfig::linear(n, 64).with_pdl(true), &mut args![dseqs, drows, step, dtok, dqi, dqp, din, cum, dring, stride, skip])?;
+            if let Some(pick) = &k.pick {
+                let (dseqs, ident, dl, di, drows) = (self.at(off!(draft_seqs)), self.identity.device_ptr(), self.dcand.0.device_ptr(), self.dcand.1.device_ptr(), self.drows.device_ptr());
+                w.launch(&k.sample_prep, &LaunchConfig::linear(n, 512).with_pdl(true), &mut args![dseqs, ident, dl, di, nc, null, vocab, null, drows])?;
+                let (step, dtok, dqi, dqp, din, cum, dring, stride) = (self.at(off!(step)), self.at(off!(draft_tok)), self.at(off!(draft_q_ids)), self.at(off!(draft_q_p)), self.at(off!(draft_in)), self.at(off!(cum_q)), self.draft_ring.device_ptr(), DRAFT_RING as i32);
+                // Lanes that copied this round keep their drafts (round_copy).
+                let skip = if self.copy.is_some() { self.at(off!(copy)) } else { null };
+                w.launch(pick, &LaunchConfig::linear(n, 64).with_pdl(true), &mut args![dseqs, drows, step, dtok, dqi, dqp, din, cum, dring, stride, skip])?;
+            }
             w.launch(&k.cont, &one, &mut args![st, whh])?;
             w.end_capture_into()?;
             let (mb, params, gate) = (self.mailbox.device_ptr(), self.params.device_ptr(), self.gate.device_ptr());
@@ -1195,6 +1212,52 @@ impl RoundBufs {
             s.launch(&k.stamp, &one, &mut args![st, log, 2u32, depth])?;
         }
         s.end_capture()
+    }
+}
+
+/// The slot of round `t` among `slots`. With one slot every round writes the same block.
+pub fn round_slot(t: u32, slots: usize) -> usize {
+    t as usize % slots
+}
+
+/// Round `t`'s word to the host, if its slot holds it. None before the round has ended, and for good once a later round has written the same slot.
+fn published(slots: &[NextRound], t: u32) -> Option<NextRound> {
+    let p: *const NextRound = &slots[round_slot(t, slots.len())];
+    // SAFETY: tag is written last behind a system fence; the copy follows the tag read.
+    let tag = unsafe { std::ptr::read_volatile(&(*p).tag) };
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    (tag == t).then(|| unsafe { std::ptr::read_volatile(p) })
+}
+
+#[cfg(test)]
+mod published_tests {
+    use super::{NextRound, published, round_slot};
+
+    /// What the device does at the end of round `t`.
+    fn end(slots: &mut [NextRound], t: u32) {
+        let s = &mut slots[round_slot(t, slots.len())];
+        (s.applied, s.tag) = (100 + t, t);
+    }
+
+    fn empty(n: usize) -> Vec<NextRound> {
+        // SAFETY: plain integers; the device's memory starts as zeros too.
+        (0..n).map(|_| unsafe { std::mem::zeroed() }).collect()
+    }
+
+    /// Two rounds end before the host looks. Rounds that do not wait for the host need slots: take 81 of Muse stopped here.
+    #[test]
+    fn two_rounds_that_end_before_the_host_looks() {
+        let (mut one, mut many) = (empty(1), empty(8));
+        for t in 1..=40 {
+            for slots in [&mut one[..], &mut many[..]] {
+                assert!(published(slots, 2 * t - 1).is_none() && published(slots, 2 * t).is_none(), "round {t}: read before its end");
+                end(slots, 2 * t - 1);
+                end(slots, 2 * t);
+            }
+            // With one block the first of the two is gone, however often the host asks.
+            assert!((0..1000).all(|_| published(&one, 2 * t - 1).is_none()));
+            assert_eq!([2 * t - 1, 2 * t].map(|t| published(&many, t).map(|n| (n.tag, n.applied))), [2 * t - 1, 2 * t].map(|t| Some((t, 100 + t))));
+        }
     }
 }
 

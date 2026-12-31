@@ -1,0 +1,34 @@
+# Built-in recipe: Muse Glimmer 1.5 30B from Meta's NVFP4 checkpoint, with the drafter that Meta publishes for it.
+
+[recipe]
+name = "muse-nvfp4"
+description = "Muse Glimmer 1.5 30B, NVFP4 checkpoint, with its drafter"
+
+[model]
+family = "muse"
+repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+revision = "10be8b0abc62ea899ac715f7d9ad29517b203604"
+drafter_repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+drafter_revision = "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+
+[build]
+kernels_gencode = "sm_121a"
+
+[prepare]
+checkpoint = "muse"
+out = "/data/dgxer-weights-muse"
+
+[serve]
+host = "127.0.0.1"
+port = 8100
+model = "muse-glimmer-1.5-30b"
+max_model_len = 262144
+lanes = 8
+snapshots = 32
+kv_tokens = 1000000
+api_key_file = "~/.config/dgxer/api-key"
+
+[requires]
+gpu_arch = "sm_121a"
+mem_available_gib = 53
+prepare_disk_gib = 21

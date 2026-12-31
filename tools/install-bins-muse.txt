@@ -1,0 +1,6 @@
+# As install-bins.txt, for the model muse: its weights have a packer of their own. A file of its own, because the
+# installers of releases before v1.13 read install-bins.txt and know its four words only.
+bin dgx-server dgx-serve dgx-serve
+bin dgx-serving dgx-serve-cuda dgx-serve-cuda
+bin dgx-muse muse_pack dgx-weights
+bin dgx-cli dgxer dgxer

@@ -74,13 +74,24 @@ use serde_json::{Map, Value, json};
 use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, KvPool, Overloaded, RequestHandle, RequestId, SamplingParams, TokenLogprobs};
 use crate::grammar::{GrammarCompiler, GrammarMatcher, GrammarSpec};
 use crate::intake::{ClientLeft, watch_client};
+#[cfg(not(dgx_muse))]
 use crate::parser::{Delta, ParseOptions, Parsed, Qwen3Grammar, StreamParser};
+#[cfg(dgx_muse)]
+use crate::parser::{Delta, ParseOptions, Parsed};
+// The names stay, so that the code below is the same for every model.
+#[cfg(dgx_muse)]
+use crate::parser_muse::{MuseGrammar as Qwen3Grammar, StreamParser};
 use crate::pictures::HostBudget;
 use crate::pixels::DecodePool;
 use crate::stop::{Piece, StopFilter};
 use crate::template::{ChatTemplate, messages_for_template, messages_for_template_qwen4, tools_for_template};
 use crate::tokenizer::{Detokenizer, Tokenizer};
-use crate::vision::{MediaSpan, VisionConfig, VisionTemplate};
+
+#[cfg(dgx_muse)]
+mod muse_prompt;
+#[cfg(dgx_muse)]
+pub use muse_prompt::{current_date, muse_effort, pin_current_date};
+use crate::vision::{MediaSpan, PICTURE_END, PICTURE_START, PICTURE_TOKEN, VisionConfig, VisionTemplate};
 
 pub struct ServerConfig {
     pub model_name: String,
@@ -259,7 +270,7 @@ impl AppState {
 }
 
 /// The padded vocabulary of the engine (`dgx_engine::VOCAB`): [`AppState::real_vocab`] when no tokenizer limit is known.
-pub const DEFAULT_REAL_VOCAB: usize = 248320;
+pub const DEFAULT_REAL_VOCAB: usize = dgx_shapes::PADDED_VOCAB;
 
 /// A 400 for the first prompt id at or above `real_vocab` (those rows of the lm_head and embedding are padding).
 pub(crate) fn check_prompt_ids(ids: impl IntoIterator<Item = u64>, real_vocab: usize) -> Result<(), ApiError> {
@@ -874,11 +885,11 @@ fn qwen4_request_prompt(
     Ok(Qwen4Prompt { segments: e.segments, thinking: e.effort != "off", pictures: e.pictures })
 }
 
-/// Qwen4 with image input off: a message that holds pictures, or the video or audio of a tool result
-/// ([`chat_audio_and_video`] has refused those anywhere else), and no file, gets the content Qwen3.8's chat route
+/// Qwen4 with image input off: a message that holds pictures or files, or the video or audio of a tool result
+/// ([`chat_audio_and_video`] has refused those anywhere else), gets the content Qwen3.8's chat route
 /// gives it ([`text_only_message`]): one string, each such part its [`omitted`] note, the parts joined with blank
 /// lines. The parts are read from `body` and the content is replaced in `py`, so the rest of the request keeps
-/// Python's JSON semantics. A message with a file or a part Qwen3.8 refuses is left for the encoder.
+/// Python's JSON semantics. A message with a part Qwen3.8 refuses is left for the encoder.
 fn note_pictures(py: &mut crate::pyjson::Py, body: &Value) {
     use crate::pyjson::Py;
     let Py::Dict(top) = py else { return };
@@ -887,8 +898,7 @@ fn note_pictures(py: &mut crate::pyjson::Py, body: &Value) {
     for (i, (m, p)) in messages.iter_mut().zip(parsed).enumerate() {
         let Some(Value::Array(parts)) = p.get("content") else { continue };
         let Ok(kinds) = part_kinds(i, parts) else { continue };
-        let mut media = kinds.iter().flatten().peekable();
-        if media.peek().is_none() || media.any(|k| *k == "file") {
+        if kinds.iter().all(Option::is_none) {
             continue;
         }
         let Ok(noted) = text_only_message(i, p, false) else { continue };
@@ -1046,6 +1056,7 @@ fn left_out_tools(tools: &[Value], idx: &[usize]) -> String {
 
 /// [`render_chat`] for a body received as `raw`. Tokenizing may stop once the prompt has `limit` ids: the caller must
 /// refuse a prompt of `limit` ids or more, or pass `usize::MAX`.
+#[cfg_attr(dgx_muse, allow(unreachable_code))]
 pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, limit: usize) -> Result<ChatPrep, ApiError> {
     st.prep_pause();
     let messages = body.get("messages").and_then(Value::as_array).ok_or_else(|| ApiError::bad_param("messages is required", "messages"))?;
@@ -1099,6 +1110,24 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, l
     }
     let include_reasoning = body.get("include_reasoning").and_then(Value::as_bool).unwrap_or(true);
     let left_out = chat_audio_and_video(messages, st.vision.is_some())?;
+    // Muse's prompt is built by its own encoder, and nothing below runs. Its `chat_format` stays Qwen3.8's, so that
+    // format's checks above (cut calls, the form of tools and arguments) hold for it too.
+    #[cfg(dgx_muse)]
+    {
+        let muse_prompt::Prompt { ids: prompt, media, places: media_places } = muse_prompt::prompt(st, body, raw, limit)?;
+        left_out.log();
+        return Ok(ChatPrep {
+            prompt,
+            // Muse always reasons.
+            thinking: true,
+            tools: std::mem::take(&mut tools),
+            tool_choice: tool_choice.clone(),
+            include_reasoning,
+            media,
+            media_places,
+            think_budget: None,
+        });
+    }
     // Qwen4: the encoder's segments, each tokenized under its own flag; no chat template,
     // Qwen4's own effort table ([`QWEN4_EFFORT_MAP`], in qwen4_prompt). With image input off, pictures and the video
     // and audio of tool results become their notes ([`note_pictures`]); with it on, the pictures of user and tool
@@ -1476,12 +1505,12 @@ pub(crate) fn qwen4_pictures(messages: &[Value], cfg: &VisionConfig) -> Result<V
     Ok(media.into_iter().zip(places).collect())
 }
 
-/// Each picture in the finished Qwen4 prompt: `<|vision_start|>` just before its `offset`, its `tokens`
-/// `<|image_pad|>` ids from there and `<|vision_end|>` after them. Anything else is a 500 and a log line; such a
+/// Each picture in a finished prompt that was built from segments: [`PICTURE_START`] just before its `offset`, its
+/// `tokens` [`PICTURE_TOKEN`] ids from there and [`PICTURE_END`] after them. Anything else is a 500 and a log line; such a
 /// prompt is never submitted.
 pub(crate) fn check_placed_pictures(tok: &Tokenizer, prompt: &[u32], media: &[MediaSpan]) -> Result<(), ApiError> {
     let id = |s: &str| tok.token_to_id(s);
-    let (start, pad, end) = (id("<|vision_start|>"), id("<|image_pad|>"), id("<|vision_end|>"));
+    let (start, pad, end) = (id(PICTURE_START), id(PICTURE_TOKEN), id(PICTURE_END));
     for (k, m) in media.iter().enumerate() {
         let at = |i: usize| prompt.get(i).copied();
         let placed = m.offset > 0
@@ -1814,7 +1843,12 @@ pub(crate) struct Stops {
     pub(crate) strings: Vec<String>,
     pub(crate) after_thinking: bool,
     /// The request offers no tools: a `<tool_call>` is text ([`ParseOptions::no_tools`]) and does not end the thinking.
+    #[cfg_attr(dgx_muse, allow(dead_code))]
     pub(crate) no_tools: bool,
+    /// Muse, a chat request: its stop strings, logprobs and one-call limit go by where each token stands in the answer
+    /// ([`crate::muse_server::Zones`]). None: raw text.
+    #[cfg(dgx_muse)]
+    pub(crate) muse: Option<crate::muse_server::Chat>,
 }
 
 /// Drives one engine request: applies stop strings, feeds released pieces to
@@ -1940,7 +1974,13 @@ async fn drive_inner(
     mut on_piece: impl FnMut(Piece, Option<(u32, &TokenLogprobs)>) -> bool,
 ) -> Outcome {
     let mut det = Detokenizer::new();
+    #[cfg(not(dgx_muse))]
     let mut thinking = stops.after_thinking;
+    #[cfg(dgx_muse)]
+    let mut zones = stops.muse.map(crate::muse_server::Zones::new);
+    // Muse: whether thinking came before the answer is known only from the output ([`StopFilter::thought`]).
+    #[cfg(dgx_muse)]
+    let stops = Stops { after_thinking: false, ..stops };
     let mut filter = StopFilter::new(stops.strings, stops.after_thinking);
     let mut out = Outcome { completion_tokens: 0, token_ids: Vec::new(), logprobs: Vec::new(), finish: FinishReason::Length, stop_reason: None, error: None, unavailable: false, bad_grammar: false, cached_tokens: 0 };
     // For each token not yet released, in order, its id and logprobs (None for a token without): a released
@@ -1949,6 +1989,8 @@ async fn drive_inner(
     let mut unreleased: VecDeque<Option<(u32, TokenLogprobs)>> = VecDeque::new();
     // NaN or +inf logprobs of this request (bugs; see [`report_nonfinite_logprobs`]).
     let (request_id, mut bad_lp) = (handle.id, 0usize);
+    #[cfg(dgx_muse)]
+    let shown = handle.shown();
     loop {
         let Some(ev) = handle.next().await else {
             // The engine dropped the request without a last event: its worker is gone. The output is not complete.
@@ -1972,7 +2014,11 @@ async fn drive_inner(
                 let text = det.push(&st.tok, id);
                 let piece = Piece { id: Some(id), text };
                 // `</think>` is still thinking; a `<tool_call>` without it is already the answer.
-                thinking &= stops.no_tools || !st.qwen3.is_call_open(id);
+                #[cfg(not(dgx_muse))]
+                {
+                    thinking &= stops.no_tools || !st.qwen3.is_call_open(id);
+                }
+                #[cfg(not(dgx_muse))]
                 let released = if thinking {
                     vec![piece]
                 } else if out.completion_tokens < min_tokens as usize {
@@ -1981,12 +2027,37 @@ async fn drive_inner(
                     let marker = st.qwen3.is_marker(id, stops.no_tools);
                     filter.push(piece, marker)
                 };
-                thinking &= !st.qwen3.is_think_close(id);
+                #[cfg(dgx_muse)]
+                let (released, call_done) = {
+                    let special = st.tok.special_ids().contains(&id);
+                    let early = out.completion_tokens < min_tokens as usize;
+                    match zones.as_mut() {
+                        Some(z) => {
+                            let step = z.push(&st.qwen3, &mut filter, piece, id, special, early);
+                            if step.hide_held {
+                                unreleased.iter_mut().for_each(|e| *e = None);
+                            }
+                            if step.hide && let Some(e) = unreleased.back_mut() {
+                                *e = None;
+                            }
+                            (step.released, step.call_done)
+                        }
+                        // Raw text: stop strings from the first token.
+                        None if early => (filter.pass(piece), false),
+                        None => (filter.push(piece, special), false),
+                    }
+                };
+                #[cfg(not(dgx_muse))]
+                {
+                    thinking &= !st.qwen3.is_think_close(id);
+                }
                 let mut alive = true;
                 for p in released {
                     let lp = unreleased.pop_front().flatten();
                     alive &= on_piece(p, lp.as_ref().map(|(i, l)| (*i, l)));
                 }
+                #[cfg(dgx_muse)]
+                shown.handled(out.completion_tokens as u32);
                 if !alive {
                     out.finish = FinishReason::Cancelled;
                     handle.cancel();
@@ -1995,8 +2066,18 @@ async fn drive_inner(
                 if let Some(s) = &filter.matched {
                     out.finish = FinishReason::Stop;
                     out.stop_reason = Some(json!(s));
-                    handle.cancel();
+                    handle.finish();
                     break;
+                }
+                // The one call of a one-call request: as a stop token at its end, which Muse does not have.
+                #[cfg(dgx_muse)]
+                {
+                    if call_done {
+                        out.finish = FinishReason::Stop;
+                        out.stop_reason = st.tok.special_ids().contains(&id).then(|| json!(id));
+                        handle.cancel();
+                        break;
+                    }
                 }
             }
             EngineEvent::Finished(r) => {
@@ -2030,10 +2111,23 @@ async fn drive_inner(
         // any text; it has no token of its own, so it takes no logprobs entry.
         let tail = det.flush(&st.tok);
         let tail = Piece { id: None, text: tail };
+        #[cfg(not(dgx_muse))]
         let mut pieces = match tail.text.is_empty() {
             true => Vec::new(),
             false if thinking => vec![tail],
             false => filter.push(tail, false),
+        };
+        #[cfg(dgx_muse)]
+        let mut pieces = match zones.as_mut() {
+            Some(z) => {
+                let step = z.tail(&st.qwen3, &mut filter, tail);
+                if step.hide_held {
+                    unreleased.iter_mut().for_each(|e| *e = None);
+                }
+                step.released
+            }
+            None if tail.text.is_empty() => Vec::new(),
+            None => filter.push(tail, false),
         };
         if let Some(s) = &filter.matched {
             out.finish = FinishReason::Stop;
@@ -2046,6 +2140,13 @@ async fn drive_inner(
             // detokenizer's tail and text cut by a stop string have none.
             let lp = if p.id.is_some() { unreleased.pop_front().flatten() } else { None };
             on_piece(p, lp.as_ref().map(|(i, l)| (*i, l)));
+        }
+    }
+    // Muse, a chat reply: the reply's parser may still hold the text that the stop string cut as its first header.
+    #[cfg(dgx_muse)]
+    {
+        if zones.is_some() && filter.matched.is_some() {
+            on_piece(Piece { id: Some(crate::parser_muse::STOP_MATCHED), text: String::new() }, None);
         }
     }
     out.cached_tokens = handle.cached_tokens();
@@ -2162,14 +2263,26 @@ pub(crate) fn submit_chat(
     turn: &mut Option<PrepTurn>,
     left: ClientLeft,
 ) -> Result<ChatRun, ApiError> {
+    #[cfg_attr(dgx_muse, allow(unused_mut))]
     let mut params = sampling(st, body, prep.prompt.len(), clamp_max_tokens)?;
     // parallel_tool_calls false under tool_choice auto: the first call's
     // `</tool_call>` ends the generation (required compiles a one-call grammar
     // in grammar_spec; a named tool is one call already).
     if matches!(prep.tool_choice, ToolChoice::Auto) && one_tool_call(body, &prep) {
+        // Muse has no token that ends a call: its driver ends the generation ([`Stops::muse`]).
+        #[cfg(not(dgx_muse))]
         params.stop_token_ids.push(st.grammars.tool_call_end);
     }
-    let stops = Stops { strings: stop_strings(body)?, after_thinking: prep.thinking, no_tools: prep.tools.is_empty() };
+    let stops = Stops {
+        strings: stop_strings(body)?,
+        after_thinking: prep.thinking,
+        no_tools: prep.tools.is_empty(),
+        #[cfg(dgx_muse)]
+        muse: Some(crate::muse_server::Chat {
+            hide_before_answer: !prep.include_reasoning,
+            one_call: matches!(prep.tool_choice, ToolChoice::Auto) && one_tool_call(body, &prep),
+        }),
+    };
     // A constrained request with thinking on thinks first, then answers: the
     // grammar applies from `</think>`. Thinking is capped by think_cap.
     let spec = grammar_spec(body, Some(&prep))?;
@@ -2292,7 +2405,11 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         // streamed and a non-streamed response carry the same entries.
         let mut kept_lp: Vec<(u32, TokenLogprobs)> = Vec::new();
         let out = drive_stream(&st, handle, stops, min_tokens, |p, lp| {
+            #[cfg(not(dgx_muse))]
             let hidden = !prep.include_reasoning && sp.in_reasoning();
+            // Muse: the driver gives no entry for a token before the answer, and every one after it counts.
+            #[cfg(dgx_muse)]
+            let hidden = false;
             if let (Some(_), Some((tid, l)), false) = (want_lp, lp, hidden) {
                 kept_lp.push((tid, l.clone()));
             }
@@ -2358,6 +2475,10 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         let mut sp = StreamParser::new(opt);
         let mut calls_sent = 0usize;
         let tx2 = tx.clone();
+        #[cfg(dgx_muse)]
+        let shown = handle.shown();
+        #[cfg(dgx_muse)]
+        shown.streams();
         let include_reasoning = prep.include_reasoning;
         // With logprobs: those of the tokens since the last chunk; each chunk
         // carries the ones behind its delta, the final chunk the rest.
@@ -2380,7 +2501,12 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
             }
             let lp = want_lp.map(|k| ("logprobs", chat_logprobs(&st2, &pending_lp[..], k, as_ids)));
             pending_lp.clear();
-            tx2.send_data(chunk(Value::Object(delta), None, lp))
+            let sent = tx2.send_data(chunk(Value::Object(delta), None, lp));
+            #[cfg(dgx_muse)]
+            if sent {
+                shown.text();
+            }
+            sent
         };
         let mut alive = true;
         // Streaming keeps no per-token logprobs in the outcome: each chunk carries the ones behind its delta
@@ -2394,7 +2520,11 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
             // no logprobs entry: the entry names the token and its top alternatives, which are hidden reasoning
             // text. (The non-streaming response sends no logprobs at all for such a request.) This covers the
             // `</think>` token, sampled at a reasoning position, and tokens whose text the parser holds back.
+            #[cfg(not(dgx_muse))]
             let hidden = !include_reasoning && sp.in_reasoning();
+            // Muse: as in the non-streaming reply.
+            #[cfg(dgx_muse)]
+            let hidden = false;
             if let (Some(_), Some((tid, l)), false) = (want_lp, lp, hidden) {
                 pending_lp.push((tid, l.clone()));
             }
@@ -2528,7 +2658,13 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
         return Err(ApiError::bad_param("prompt must not be empty", "prompt"));
     }
     let params = sampling(&st, &body, prompt.len(), false)?;
-    let stops = Stops { strings: stop_strings(&body)?, after_thinking: false, no_tools: true };
+    let stops = Stops {
+        strings: stop_strings(&body)?,
+        after_thinking: false,
+        no_tools: true,
+        #[cfg(dgx_muse)]
+        muse: None,
+    };
     let grammar = match grammar_spec(&body, None)? {
         Some(spec) => Some(st.grammars.compile(&spec).map_err(ApiError::grammar)?),
         None => None,
@@ -2581,6 +2717,10 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
         // With logprobs: those of the tokens no chunk has carried yet (an EOS
         // or an empty piece sends none; they go with the next chunk).
         let mut pending_lp: Vec<(u32, TokenLogprobs)> = Vec::new();
+        #[cfg(dgx_muse)]
+        let shown = handle.shown();
+        #[cfg(dgx_muse)]
+        shown.streams();
         let generation = drive_stream(&st2, handle, stops, min_tokens, |p, lp| {
             if !alive || tx.is_closed() {
                 alive = false;
@@ -2597,6 +2737,10 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
             let c = json!({"id": id, "object": "text_completion", "created": created, "model": model,
                            "choices": [{"index": 0, "text": p.text, "logprobs": lps, "finish_reason": null}]});
             alive = tx.send_data(c.to_string());
+            #[cfg(dgx_muse)]
+            if alive {
+                shown.text();
+            }
             alive
         });
         let Some(out) = until_closed(&tx, generation).await else { return };

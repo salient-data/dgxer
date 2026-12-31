@@ -57,6 +57,7 @@ fn turn(fields: Value) -> Value {
 
 const PLAN: &str = "I should read a.toml first.";
 
+#[cfg(not(dgx_muse))]
 #[test]
 fn resent_reasoning_field_renders_in_the_think_block() {
     let Some(t) = template() else { return eprintln!("no checkpoint; skipped") };
@@ -67,6 +68,7 @@ fn resent_reasoning_field_renders_in_the_think_block() {
     assert_eq!(via_reasoning, via_content, "reasoning and reasoning_content must render alike");
 }
 
+#[cfg(not(dgx_muse))]
 #[test]
 fn no_reasoning_renders_an_empty_think_block() {
     let Some(t) = template() else { return eprintln!("no checkpoint; skipped") };

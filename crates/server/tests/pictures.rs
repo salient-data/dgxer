@@ -117,7 +117,8 @@ fn the_start_check_counts_the_budgets_the_server_has() {
         return;
     };
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
-    for max_image_pixels in [VisionConfig::default().max_image_pixels, 1 << 30] {
+    // Muse Glimmer takes no limit above its default.
+    for max_image_pixels in [VisionConfig::default().max_image_pixels, if cfg!(dgx_muse) { 1_000_000 } else { 1 << 30 }] {
         let engine = dgx_server::mock_engine(&tok, MockMode::Script(Arc::new(|_: &[u32]| Vec::new())), Duration::ZERO).unwrap();
         let vision = VisionConfig { enabled: true, max_image_pixels, ..VisionConfig::default() };
         let st = dgx_server::app_state_with_vision(&d, engine, "m", 262_144, vision).unwrap();
@@ -196,9 +197,14 @@ fn new_pixels(p: &PictureInput) -> &[u8] {
     }
 }
 
+/// The ids around a picture in the prompt, and the one of each of its tokens.
+const START: &str = if cfg!(dgx_muse) { "<|image_start|>" } else { "<|vision_start|>" };
+const PAD: &str = if cfg!(dgx_muse) { "<|patch|>" } else { "<|image_pad|>" };
+const END: &str = if cfg!(dgx_muse) { "<|image_end|>" } else { "<|vision_end|>" };
+
 /// The picture's tokens are the image pads at its place in the prompt, between the start and the end marker.
 fn stands_in(f: &Fixture, prompt: &[u32], p: &PictureInput) {
-    let (start, pad, end) = (f.id("<|vision_start|>"), f.id("<|image_pad|>"), f.id("<|vision_end|>"));
+    let (start, pad, end) = (f.id(START), f.id(PAD), f.id(END));
     let run = &prompt[p.start..p.start + p.tokens()];
     assert!(run.iter().all(|&t| t == pad), "not all image pads at {}", p.start);
     assert_eq!((prompt[p.start - 1], prompt[p.start + p.tokens()]), (start, end));
@@ -218,7 +224,8 @@ async fn two_pictures_reach_the_engine_at_their_places() {
     let seen = f.seen();
     assert_eq!(seen.len(), 1);
     let [a, b] = &seen[0].pictures[..] else { panic!("{} pictures", seen[0].pictures.len()) };
-    assert_eq!((a.id.h, a.id.w, b.id.h, b.id.w), (15, 20, 10, 10));
+    let sizes = if cfg!(dgx_muse) { (17, 23, 12, 12) } else { (15, 20, 10, 10) };
+    assert_eq!((a.id.h, a.id.w, b.id.h, b.id.w), sizes);
     assert!(a.start + a.tokens() < b.start);
     for (p, png) in [(a, &first), (b, &second)] {
         stands_in(&f, &seen[0].prompt, p);

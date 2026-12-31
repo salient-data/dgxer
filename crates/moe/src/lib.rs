@@ -63,7 +63,7 @@ const ROUTE_SROW: u32 = (HIDDEN + 32) as u32;
 /// Dynamic shared memory of `moe_route` (MOE_ROUTE_SMEM in moe.cu): (11 + 4) * 2592 * 2 = 77760 for
 /// Qwen3.8, (6 + 4) * 2080 * 2 = 41600 for Qwen4.
 const ROUTE_SMEM: u32 = (ROUTE_NB + 4) * ROUTE_SROW * 2;
-const _: () = assert!(ROUTE_SMEM == if dgx_shapes::IS_QWEN4 { 41600 } else { 77760 }, "moe_route shared memory mirror");
+const _: () = assert!(dgx_shapes::IS_MUSE || ROUTE_SMEM == if dgx_shapes::IS_QWEN4 { 41600 } else { 77760 }, "moe_route shared memory mirror");
 
 /// `moe_route`'s dynamic shared memory for `rows` rows: the router rows plus
 /// min(4, rows) staged activation rows.

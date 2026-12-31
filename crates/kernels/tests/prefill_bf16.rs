@@ -25,7 +25,7 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, dense::bf16w, names, prefill as pf};
+use dgx_kernels::{dense, dense::bf16w, names, prefill as pf};
 
 mod bf16_gate;
 use bf16_gate::*;
@@ -51,7 +51,7 @@ struct Env {
 fn env() -> Env {
     let serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     let stream = Stream::new(&ctx).unwrap();
     Env { ctx, module, stream, _serial: serial }
 }

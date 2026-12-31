@@ -1,5 +1,7 @@
 //! PLE hashing and row reads against `tests/data/ple_ref.bin`, the expected
 //! values of a NumPy reference (see crates/TEST-FIXTURES.md).
+// A table that Muse Glimmer does not have.
+#![cfg(not(dgx_muse))]
 
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_ple::table::DirectBuf;

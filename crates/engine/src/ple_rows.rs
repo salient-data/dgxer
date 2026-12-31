@@ -3,7 +3,7 @@
 //! Per step the host hashes the 16 n-gram row ids of each token and submits
 //! them as one round; the reader thread reads misses with io_uring O_DIRECT
 //! while the GPU runs the embedding and layer 0. The forward joins the round
-//! before `ple_gather` (`cuStreamWaitValue32(ready >= 16 R)`) and releases it
+//! before `ple_gather` (`cuStreamWaitValue32(complete == 1)`) and releases it
 //! after (`ple_round_done`), so a graph replay never gathers an unread row.
 use std::sync::Arc;
 
@@ -128,9 +128,9 @@ impl PleRows {
         self.reader.table().device_ptr()
     }
 
-    /// Device address of the round's ready counter (the forward waits on it).
-    pub fn ready_ptr(&self) -> CUdeviceptr {
-        self.reader.table().ready_device_ptr()
+    /// Queues the wait for the current round on `stream`: it passes once the reader has published every row.
+    pub fn wait_round(&self, stream: &dgx_gpu::Stream) -> dgx_gpu::Result<()> {
+        stream.wait_value32(self.reader.table().complete_device_ptr(), 1, dgx_gpu::WaitCond::Eq)
     }
 
     /// The reader, for the speculative round driver.

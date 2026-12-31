@@ -25,7 +25,7 @@
 #   KV_TOKENS   ENGINE=cuda only: the KV page pool shared by the lanes, in tokens
 #               (default 1000000, about 12.2 GiB plus 2 GiB for the MTP layer)
 #   LANES, SNAPSHOTS  ENGINE=cuda only: concurrent sequences (default 8) and
-#               prefix-cache snapshots (default 16, about 59 MB each)
+#               prefix-cache snapshots (default 16; about 59 MB each with Qwen3.8, 33 MB with Qwen4)
 #   MODEL_HOST  HF repo dir of the checkpoint       (default models--nvidia--Qwen3.8-Flash-Next-FP4-Local in the Hub cache:
 #               $HF_HUB_CACHE, else $HF_HOME/hub, else $XDG_CACHE_HOME/huggingface/hub, else ~/.cache/huggingface/hub;
 #               ENGINE=cuda requires it set explicitly, normally by sourcing the weights.env that
@@ -83,6 +83,8 @@ PACKED="${PACKED:+$(realpath -ms "$PACKED")}"
 case "$MODEL_REV" in
   00b1f612ea8c24739c2fc38d010d92ce54349e22|8e5a3e908c39c939720386f56dccabdcc4da79d1|fffdb878884da620f04712f9f7c787ef8c5cd546)
     MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}"; FAMILY=qwen4 ;;
+  10be8b0abc62ea899ac715f7d9ad29517b203604)
+    echo "ERROR: this script does not serve Muse Glimmer: start it with dgxer start --recipe muse-nvfp4" >&2; exit 3 ;;
   *) MODEL_NAME="${MODEL_NAME:-qwen3.8-flash-next}"; FAMILY=qwen38 ;;
 esac
 ARGS=(--host "$BIND_HOST" --port "$PORT" --checkpoint "/hfrepo/snapshots/$MODEL_REV"
@@ -155,6 +157,11 @@ if [[ -n "${DRY_RUN:-}" ]]; then printf '%q ' "${DOCKER[@]}"; echo; exit 0; fi
 if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
   echo "ERROR: $NAME is already running; stop it first (docker rm -f $NAME)" >&2; exit 2
 fi
+# A stopped container of that name goes only if it is dgxer's own; by its id, so that no other one goes.
+old="$(docker ps -a --no-trunc --filter "name=^/$NAME\$" --format '{{.ID}} {{.Label "dgxer.run"}}')" || { echo "ERROR: docker ps failed" >&2; exit 2; }
+if [[ -n "$old" && -z "${old#* }" ]]; then
+  echo "ERROR: a stopped container named $NAME exists and is not dgxer's (it has no label dgxer.run); remove or rename it, or set NAME" >&2; exit 2
+fi
 if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
   echo "ERROR: port $PORT is in use" >&2; exit 2
 fi
@@ -171,7 +178,7 @@ if [[ "$ENGINE" == cuda ]]; then
   fi
 fi
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+[[ -z "$old" ]] || docker rm "${old%% *}" >/dev/null
 "${DOCKER[@]}" >/dev/null
 sleep 1
 docker ps --format '{{.Names}} {{.Status}}' | grep "^$NAME " || { docker logs "$NAME" 2>&1 | tail -20; exit 1; }

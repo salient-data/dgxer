@@ -8,22 +8,23 @@ links or includes the third-party components below, each under its own license.
 A dgxer release is a source tag and, for some releases, a container image with its sources image.
 
 - **The source tag** contains Salient Data's source code, scripts, documentation and metadata. It contains no compiled
-  binary, no CUDA Toolkit file and no model material (weights, tokenizer files or outputs derived from a checkpoint).
+  binary, no CUDA Toolkit file, no model weights, no tokenizer files and no outputs derived from a checkpoint. Two source files
+  hold parts of prompt templates (see [Prompt templates](#prompt-templates)).
   `install.sh` and `dgxer build` compile the binaries on your machine, with the CUDA Toolkit you install yourself under
   NVIDIA's license.
 - **The container image** `ghcr.io/salient-data/dgxer:<release>` adds dgxer's binaries, its preparation scripts, and
   Python with NumPy to an unchanged NVIDIA CUDA base image. `tools/build-image.sh` builds the same kind of image on your
-  machine. It contains no model material. What is in it, and under which terms, is under [The container
+  machine. It contains no model weights and no tokenizer files. What is in it, and under which terms, is under [The container
   image](#the-container-image).
 - **The sources image** `ghcr.io/salient-data/dgxer:<release>-sources` holds the source code of what is in the container
   image. It has files only; nothing in it runs.
 
-The executables a build produces, per model (`tools/install-bins.txt`):
+The executables a build produces, per model (`tools/install-bins.txt`, and `tools/install-bins-muse.txt` for Muse Glimmer):
 
 | Executable | What it is | CUDA content |
 |---|---|---|
 | `dgx-serve-cuda` | the GPU inference server | one embedded sm_121a fatbin: device code compiled by the CUDA Toolkit's compiler from dgxer's kernels in `kernels/` and the CUDA Toolkit headers they include (see [CUDA](#cuda)); it loads the fatbin through the CUDA driver API at run time |
-| `dgx-weights` | the weight packer (`tools/prepare-weights.sh` runs it) | the same embedded fatbin as `dgx-serve-cuda`: packing runs GPU kernels |
+| `dgx-weights` | the weight packer (`tools/prepare-weights.sh` runs it) | the same embedded fatbin as `dgx-serve-cuda`. Packing a Qwen model runs GPU kernels; the packer of Muse Glimmer does not use the GPU |
 | `dgx-serve` | the mock server: the HTTP API with a deterministic stand-in for the model, for tests; it never uses the GPU | none |
 | `dgxer` | the command-line front end (install, start, prepare, update) | none |
 
@@ -184,9 +185,24 @@ docker cp dgxer-src:/ dgxer-sources && docker rm dgxer-src
 The system's shared libraries are ordinary files in the image, so you can replace one with a compatible version of your
 own, in a container or in an image you build from this one.
 
+## Prompt templates
+
+A model expects its instructions in the words that it was trained with. The encoders of two models therefore hold the
+fixed sentences of the model's own template, word for word. dgxer's own code puts them together with the request. The
+source tag has them in the files below. Muse Glimmer's executables have the first file compiled in, and those of both
+Qwen models the second.
+
+| dgxer's file | Taken from | License | What |
+|---|---|---|---|
+| `crates/server/src/encoder_muse.rs` | `chat_template.jinja` of `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, revision `10be8b0abc62ea899ac715f7d9ad29517b203604` | Apache-2.0 (the model card and the `LICENSE` file; neither names a copyright holder, and the template has no header) | 15 sentences, their headings, the form of a tool call and two example calls, unchanged |
+| `crates/server/src/encoder_qwen4.rs` | `encoding_qwen4.py` of `nvidia/Qwen4-35B-A3B-NVFP4`, revision `00b1f612ea8c24739c2fc38d010d92ce54349e22` | Apache-2.0, "Copyright 2026 Alibaba Cloud" (from the `LICENSE` file beside it; the file itself has no header) | 4 sentences, one heading and the form of a tool call, unchanged |
+
+The control tokens and field names of each model's format are in the source too. For Qwen3.8, dgxer holds no sentence of
+the template: the server reads `chat_template.jinja` from the checkpoint that you downloaded.
+
 ## Model checkpoints (not shipped)
 
-dgxer contains no model material. You download a checkpoint from the Hugging Face Hub yourself, under the
+dgxer contains no model weights and no tokenizer files. You download a checkpoint from the Hugging Face Hub yourself, under the
 checkpoint's own terms, and `tools/prepare-weights.sh` derives the prepared files from it on your machine. Those files
 stay under the checkpoint's terms; do not redistribute them except as those terms allow. dgxer supports these
 checkpoints:
@@ -197,6 +213,8 @@ checkpoints:
 | `nvidia/Qwen4-35B-A3B-FP4-Local` | `fffdb878884da620f04712f9f7c787ef8c5cd546` | Apache-2.0 |
 | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | `3c1a551a78413644741ed0057952b51e4d9df940`, and the earlier `b9ce18a6887e18c089fdea8509a33e63429a3300` | NVIDIA Open Model Agreement |
 | `nvidia/Qwen3.8-Flash-Next-NVFP4`, Built on NVIDIA Cosmos | `fc694b54fb0174e0913e6adf86691ef85a4ead47` | NVIDIA Open Model License |
+| `meta-models/Muse-Glimmer-1.5-30B-NVFP4` | `10be8b0abc62ea899ac715f7d9ad29517b203604` | Apache-2.0 |
+| `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (its drafter) | `29586efd3008f8df8f0c6fd573ec283e3cd85e43` | Apache-2.0 |
 
 The model cards of both Qwen3.8 checkpoints also reference the Qwen Community License 1.0 of the base model
 (`Qwen/Qwen3.8-Flash-Next`). Read the base model's terms as well as NVIDIA's before you use either checkpoint.

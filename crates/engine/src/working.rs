@@ -75,7 +75,7 @@ mod tests {
         "iq: zeros(ctx, cap * 4 * 128 * ix_elem)?,",
         "scores: zeros(ctx, cap.min(SCORE_ROWS) * score_stride)?,",
         "mask: zeros(ctx, cap * mask_words)?,",
-        "mask_check: if pf_topk_choice()? == PfTopk::Check { Some(zeros(ctx, cap.min(SCORE_ROWS) * mask_words)?) } else { None },",
+        "mask_check: if pf_topk_setting()? == Some(PfTopk::Check) { Some(zeros(ctx, cap.min(SCORE_ROWS) * mask_words)?) } else { None },",
         "sh_h: zeros(ctx, cap * SHARED_INTER)?,",
         "shared_y: zeros(ctx, cap * HID)?,",
         "y_moe: zeros(ctx, cap * HID)?,",

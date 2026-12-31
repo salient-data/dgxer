@@ -3,6 +3,8 @@
 //! entry, the jobs, and the refusal of an MXFP8 checkpoint. Each test skips when
 //! its checkpoint is not on this machine; `DGX_TEST_FP4LOCAL` names the decoded
 //! FP4-Local snapshot directory.
+// The plan of Qwen3.8's checkpoint.
+#![cfg(not(dgx_muse))]
 
 use std::path::Path;
 

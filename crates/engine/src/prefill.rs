@@ -55,9 +55,9 @@ mod mtp;
 /// f32 (256 KB a row at 262,144 tokens), so a long pass scores in blocks.
 const SCORE_ROWS: usize = 4096;
 
-/// The prefill top-512 selector. `DGX_PF_TOPK` unset or `rc`: the default kernel
-/// `qsa_pf_topk`; `sb`: the one-pass alternative `qsa_pf_topk_sb`, which writes the same masks;
-/// `check` (diagnostic): the default kernel's masks are used, and on every score block the alternative
+/// The prefill top-512 selector. `DGX_PF_TOPK` unset or empty: the default of the loaded kernels
+/// ([`dgx_kernels::KernelModule::pf_topk_sb`]); `rc`: `qsa_pf_topk`; `sb`: the one-pass `qsa_pf_topk_sb`, which
+/// writes the same masks; `check` (diagnostic): `qsa_pf_topk`'s masks are used, and on every score block the other
 /// also runs into a scratch buffer and every row is compared on the host (it synchronizes the
 /// stream per block, so never time a run with it; totals: [`pf_topk_check_totals`]).
 /// Any other value is an error, so a typo cannot silently select either.
@@ -77,27 +77,54 @@ pub fn pf_topk_check_totals() -> (u64, u64) {
     (CHECK_ROWS.load(Relaxed), CHECK_BAD.load(Relaxed))
 }
 
-pub fn pf_topk_choice() -> Result<PfTopk> {
-    static CHOICE: std::sync::OnceLock<std::result::Result<PfTopk, String>> = std::sync::OnceLock::new();
-    let c = CHOICE.get_or_init(|| {
-        let c = match std::env::var("DGX_PF_TOPK").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("rc") => Ok(PfTopk::Rc),
-            Ok("sb") => Ok(PfTopk::Sb),
-            Ok("check") => Ok(PfTopk::Check),
-            Ok(v) => Err(format!("DGX_PF_TOPK={v:?}: expected unset, \"rc\", \"sb\" or \"check\"")),
-            Err(e) => Err(format!("DGX_PF_TOPK: {e}")),
-        };
-        if let Ok(k) = &c {
-            let name = match k {
-                PfTopk::Sb => "qsa_pf_topk_sb (DGX_PF_TOPK=sb)",
-                PfTopk::Check => "qsa_pf_topk (rc), qsa_pf_topk_sb compared on every row (DGX_PF_TOPK=check, diagnostic)",
-                PfTopk::Rc => "qsa_pf_topk (rc)",
-            };
-            eprintln!("dgxer: prefill top-512 selector {name}");
-        }
-        c
+/// The selector that a value of `DGX_PF_TOPK` names; None (unset or empty): the default of the loaded kernels.
+pub fn pf_topk_from(v: Option<&str>) -> std::result::Result<Option<PfTopk>, String> {
+    match v {
+        None | Some("") => Ok(None),
+        Some("rc") => Ok(Some(PfTopk::Rc)),
+        Some("sb") => Ok(Some(PfTopk::Sb)),
+        Some("check") => Ok(Some(PfTopk::Check)),
+        Some(v) => Err(format!("DGX_PF_TOPK={v:?}: expected unset, \"rc\", \"sb\" or \"check\"")),
+    }
+}
+
+/// `DGX_PF_TOPK`, read once.
+pub fn pf_topk_setting() -> Result<Option<PfTopk>> {
+    static SETTING: std::sync::OnceLock<std::result::Result<Option<PfTopk>, String>> = std::sync::OnceLock::new();
+    let s = SETTING.get_or_init(|| match std::env::var("DGX_PF_TOPK") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("DGX_PF_TOPK: {e}")),
+        Ok(v) => pf_topk_from(Some(&v)),
     });
-    c.clone().map_err(Error::Other)
+    s.clone().map_err(Error::Other)
+}
+
+/// The selector for an engine on `kernels`, and what the log says of it.
+fn pf_topk_choice(setting: Option<PfTopk>, kernels: &dgx_kernels::KernelModule) -> (PfTopk, &'static str) {
+    match setting {
+        None if kernels.pf_topk_sb => (PfTopk::Sb, "qsa_pf_topk_sb (sb)"),
+        None | Some(PfTopk::Rc) => (PfTopk::Rc, "qsa_pf_topk (rc)"),
+        Some(PfTopk::Sb) => (PfTopk::Sb, "qsa_pf_topk_sb (DGX_PF_TOPK=sb)"),
+        Some(PfTopk::Check) => (PfTopk::Check, "qsa_pf_topk (rc), qsa_pf_topk_sb compared on every row (DGX_PF_TOPK=check, diagnostic)"),
+    }
+}
+
+#[cfg(test)]
+mod pf_topk_tests {
+    use super::*;
+
+    #[test]
+    fn the_kernels_decide_unless_the_setting_does() {
+        for m in dgx_kernels::MODULES {
+            let unset = if m.pf_topk_sb { PfTopk::Sb } else { PfTopk::Rc };
+            for (v, want) in [(None, unset), (Some(""), unset), (Some("rc"), PfTopk::Rc), (Some("sb"), PfTopk::Sb), (Some("check"), PfTopk::Check)] {
+                assert_eq!(pf_topk_choice(pf_topk_from(v).unwrap(), m).0, want, "{v:?}, {}", m.describe());
+            }
+        }
+        for v in ["SB", " sb", "1", "fast"] {
+            assert!(pf_topk_from(Some(v)).is_err_and(|e| e.contains(&format!("{v:?}"))), "{v}");
+        }
+    }
 }
 
 /// Diagnostic dump of indexer score rows and their selection masks, for sizing and
@@ -355,7 +382,7 @@ struct PfKernels {
     snap_rows: Function,
     pf_score: Function,
     pf_topk: Function,
-    /// Dynamic shared bytes of `pf_topk`: 0 for the default selector, the alternative's otherwise.
+    /// Dynamic shared bytes of `pf_topk`: 0 for `qsa_pf_topk`, the one-pass selector's otherwise.
     pf_topk_smem: u32,
     /// DGX_PF_TOPK=check: the alternative, run into `Prefill::mask_check` beside the default kernel.
     pf_topk_sb_check: Option<Function>,
@@ -471,12 +498,15 @@ impl Engine {
         };
         let pf_attend = f(attend)?;
         pf_attend.set_max_dynamic_shared_mem(attend_smem)?;
+        let (topk, topk_name) = pf_topk_choice(pf_topk_setting()?, self.kernels);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("dgxer: prefill top-512 selector {topk_name}"));
         let topk_sb = || -> Result<Function> {
             let k = f(names::QSA_PF_TOPK_SB)?;
             k.set_max_dynamic_shared_mem(self.kernels.pf_topk_sb_smem)?;
             Ok(k)
         };
-        let (pf_topk, pf_topk_smem, pf_topk_sb_check) = match pf_topk_choice()? {
+        let (pf_topk, pf_topk_smem, pf_topk_sb_check) = match topk {
             PfTopk::Rc => (f(names::QSA_PF_TOPK)?, 0, None),
             PfTopk::Check => (f(names::QSA_PF_TOPK)?, 0, Some(topk_sb()?)),
             PfTopk::Sb => (topk_sb()?, self.kernels.pf_topk_sb_smem, None),
@@ -610,7 +640,7 @@ impl Engine {
             scores: zeros(ctx, cap.min(SCORE_ROWS) * score_stride)?,
             score_stride,
             mask: zeros(ctx, cap * mask_words)?,
-            mask_check: if pf_topk_choice()? == PfTopk::Check { Some(zeros(ctx, cap.min(SCORE_ROWS) * mask_words)?) } else { None },
+            mask_check: if pf_topk_setting()? == Some(PfTopk::Check) { Some(zeros(ctx, cap.min(SCORE_ROWS) * mask_words)?) } else { None },
             mask_words,
             moe: moepf::Prefill::new(ctx, cap.min(moepf::MAX_PREFILL_ROWS))?,
             sh_h: zeros(ctx, cap * SHARED_INTER)?,
@@ -1610,7 +1640,7 @@ impl Engine {
         let (row_seq, srs, slot, commit) = (ps, ps + (n * 4) as u64, ps + ((n + k) * 4) as u64, ps + ((n + 2 * k) * 4) as u64);
         unsafe {
             if !self.spec {
-                self.stream.wait_value32(self.ple.ready_ptr(), nr, dgx_gpu::WaitCond::Geq)?;
+                self.ple.wait_round(&self.stream)?;
             }
             let nv = self.ple.nvfp4();
             // One uint4 per thread over 16 heads x 96-byte (NVFP4), 160-byte (FP8), 128-byte (FP8, Qwen4) or 256-byte (BF16, Qwen4) rows.

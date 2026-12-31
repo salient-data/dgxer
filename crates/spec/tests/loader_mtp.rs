@@ -8,7 +8,6 @@
 mod common;
 
 use dgx_gpu::{Context, Module, Stream};
-use dgx_kernels::FATBIN;
 use dgx_loader::{cold, plan};
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 use dgx_spec::draft::DraftHead;
@@ -24,7 +23,7 @@ fn loaded_mtp_experts_and_draft_head_equal_the_standalone_packers() {
     let index = CheckpointIndex::open(&dir).unwrap();
     let cfg = ModelConfig::from_file(&dir.join("config.json")).unwrap();
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let stream = Stream::new(&ctx).unwrap();
 
     // The MTP head with experts FIRST.. only (the slot is the expert's index in the range).

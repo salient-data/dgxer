@@ -489,6 +489,32 @@ fn two_round_versions_in_flight_publish_in_order() {
     rig.check_round(v2, &r2);
 }
 
+/// `complete` is the reader's last write for a round. The reader thread is held before it: the wait has not passed yet,
+/// and nothing is written after the GPU has finished the round.
+#[test]
+fn a_finished_round_leaves_no_flag_for_the_next() {
+    let mut rig = Rig::new(Opts::one_set());
+    let until = |what: &str, f: &dyn Fn(&RoundTable) -> bool| {
+        let t0 = Instant::now();
+        while !f(&rig.table) {
+            assert!(t0.elapsed() < WAIT, "{what} did not happen within {WAIT:?}");
+            std::hint::spin_loop();
+        }
+    };
+    rig.gpu.hold.store(true, Ordering::Release);
+    for v in 1..=3 {
+        rig.table.hold_complete.store(true, Ordering::Release);
+        rig.reader.submit_round(vec![0, 1, 2, 3]).unwrap();
+        until("the last row", &|t| t.version() == v && t.ready() == 4);
+        assert_eq!(rig.table.is_complete(), 0, "round {v}: complete before the reader's last write");
+        rig.table.hold_complete.store(false, Ordering::Release);
+        until("the flag", &|t| t.is_complete() == 1);
+        rig.table.finish_round();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!((rig.table.consumed(), rig.table.ready(), rig.table.is_complete()), (v, 0, 0), "round {v}");
+    }
+}
+
 /// Reads take 60 ms to complete and a further 20 ms to count: the round must not reach the GPU before its rows are
 /// in the cache.
 #[test]

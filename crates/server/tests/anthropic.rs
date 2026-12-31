@@ -44,13 +44,25 @@ fn qwen4() -> bool {
     common::qwen4(&ckpt().expect("a fixture was made"))
 }
 
+/// The message of a user holding `content`, as the model's prompt format writes it.
+fn user_block(content: &str) -> String {
+    if cfg!(dgx_muse) { format!("<|start|>user<|message|>{content}<|eot|>") } else { format!("<|im_start|>user\n{content}<|im_end|>") }
+}
+
 /// The end of a prompt that leaves the think block closed, and of one that leaves it open.
 fn thinking_off_tail() -> &'static str {
     if qwen4() { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }
 }
 
 fn thinking_on_tail() -> &'static str {
-    if qwen4() { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think>\n" }
+    if cfg!(dgx_muse) {
+        // Muse's generation prompt is the same for every request: it always reasons.
+        "<|start|>assistant"
+    } else if qwen4() {
+        "<|im_start|>assistant\n<think>"
+    } else {
+        "<|im_start|>assistant\n<think>\n"
+    }
 }
 
 /// A server whose mock emits `reply` (encoded with the tokenizer, so
@@ -132,6 +144,27 @@ fn tools() -> Value {
 
 const READ_CALL: &str = "I'll read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call>";
 
+/// The call of [`READ_CALL`] as Muse writes it, as the answer's only message.
+const MUSE_CALL: &str = concat!(
+    " to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n",
+    "<atem:parameter name=\"path\">src/main.py</atem:parameter>\n<atem:parameter name=\"max_lines\">20</atem:parameter>\n",
+    "</atem:invoke>\n</atem:function_calls>",
+);
+
+/// [`READ_CALL`], a line of text and the call, as the loaded model writes it.
+fn read_turn() -> String {
+    if cfg!(dgx_muse) {
+        format!(" to=commentary<|message|>I'll read it.<|eom|><|start|>assistant{MUSE_CALL}")
+    } else {
+        READ_CALL.to_string()
+    }
+}
+
+/// The call alone.
+fn bare_call() -> String {
+    if cfg!(dgx_muse) { MUSE_CALL.to_string() } else { READ_CALL.trim_start_matches("I'll read it.\n\n").to_string() }
+}
+
 #[tokio::test]
 async fn text_reply_has_the_messages_shape() {
     let Some(f) = fixture("ready") else { return eprintln!("no checkpoint; skipped") };
@@ -154,6 +187,12 @@ async fn text_reply_has_the_messages_shape() {
     assert_eq!(r["usage"]["output_tokens"], 2, "ready + <|im_end|>");
     assert!(r["usage"]["input_tokens"].as_u64().unwrap() > 5);
     let p = f.last_prompt();
+    if cfg!(dgx_muse) {
+        // Muse reasons without being asked, at its highest strength, and has one system message of its own.
+        assert!(p.contains(".\n\nYou are terse.\n\nReasoning strength: 512."), "{p}");
+        assert!(p.contains(&user_block("Reply with: ready")) && p.ends_with("<|start|>assistant"), "{p}");
+        return;
+    }
     assert!(p.contains("<|im_start|>system\nYou are terse.<|im_end|>"), "{p}");
     assert!(p.contains("<|im_start|>user\nReply with: ready<|im_end|>"), "{p}");
     // Thinking off (the server default) unless asked for.
@@ -198,7 +237,7 @@ async fn the_end_of_the_context_has_its_own_stop_reason() {
 
 #[tokio::test]
 async fn tool_use_then_tool_result_round_trip() {
-    let Some(f) = fixture(READ_CALL) else { return };
+    let Some(f) = fixture(&read_turn()) else { return };
     let ask = json!({"role": "user", "content": "first 20 lines of src/main.py"});
     let body = json!({"model": "claude-opus-4-1", "max_tokens": 200, "tools": tools(), "tool_choice": {"type": "auto"}, "messages": [ask]});
     let (s, r) = post(&f.app, "/v1/messages", body).await;
@@ -235,7 +274,12 @@ async fn tool_use_then_tool_result_round_trip() {
     let p = f.last_prompt();
     let want_assistant = "<|im_start|>assistant\n<think>\nThe user wants the file.\n</think>\n\nI'll read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call><|im_end|>";
     // Qwen4 writes no line breaks around the think block or before the call, and gives each tool result a turn.
-    let (want_assistant, first_result, last_result) = if qwen4() {
+    let (want_assistant, first_result, last_result) = if cfg!(dgx_muse) {
+        // A result whose call is not in the request is named by its id.
+        ("<|start|>assistant to=self<|message|>The user wants the file.<|eom|><|start|>assistant to=commentary<|message|>I'll read it.<|eom|><|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/main.py</atem:parameter>\n<atem:parameter name=\"max_lines\">20</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+         "<|start|>tool read_file<|message|><tool_output name=\"read_file\">\nprint('hi')\n\n[image omitted",
+         "<|start|>tool toolu_other<|message|><tool_output name=\"toolu_other\">\nError: no such file\n</tool_output><|eot|><|start|>user<|message|>Now summarize.<|eot|>")
+    } else if qwen4() {
         ("<|im_start|>assistant\n<think>The user wants the file.</think>I'll read it.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call><|im_end|>",
          "<|im_start|>tool\nprint('hi')\n\n[image omitted",
          "<|im_start|>tool\nError: no such file\n<|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>")
@@ -255,8 +299,7 @@ async fn tool_use_then_tool_result_round_trip() {
     let (_, r) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(r["stop_reason"], "end_turn");
     assert!(r["content"].as_array().unwrap().iter().all(|b| b["type"] == "text"), "{r}");
-    let bare = READ_CALL.trim_start_matches("I'll read it.\n\n");
-    let f = fixture(bare).unwrap();
+    let f = fixture(&bare_call()).unwrap();
     for choice in [json!({"type": "tool", "name": "read_file"}), json!({"type": "any"})] {
         let body = json!({"model": "m", "max_tokens": 200, "tools": tools(), "tool_choice": choice, "messages": [{"role": "user", "content": "x"}]});
         let (_, r) = post(&f.app, "/v1/messages", body).await;
@@ -268,7 +311,11 @@ async fn tool_use_then_tool_result_round_trip() {
 
 #[tokio::test]
 async fn stream_emits_the_event_sequence() {
-    let reply = format!("Let me look.\n</think>\n\n{READ_CALL}");
+    let reply = if cfg!(dgx_muse) {
+        format!(" to=self<|message|>Let me look.\n<|eom|><|start|>assistant{}", read_turn())
+    } else {
+        format!("Let me look.\n</think>\n\n{READ_CALL}")
+    };
     let Some(f) = fixture(&reply) else { return };
     let body = json!({"model": "claude-opus-4-1", "max_tokens": 300, "stream": true, "tools": tools(),
                       "thinking": {"type": "enabled", "budget_tokens": 200},
@@ -346,8 +393,50 @@ async fn stream_emits_the_event_sequence() {
     assert_eq!(md["delta"]["stop_reason"], "tool_use");
     assert!(md["usage"]["output_tokens"].as_u64().unwrap() > 10);
     assert!(f.last_prompt().ends_with(thinking_on_tail()), "thinking enabled");
+    // Muse's tail says nothing of thinking: its strength line does.
+    assert!(!cfg!(dgx_muse) || f.last_prompt().contains("Reasoning strength: 512."), "{}", f.last_prompt());
 }
 
+/// Muse states a strength for each effort, has no way not to reason, and reasons at its highest strength when the
+/// request says nothing.
+#[cfg(dgx_muse)]
+#[tokio::test]
+async fn muse_effort_levels_are_accepted_on_both_apis() {
+    let Some(f) = fixture("ok") else { return };
+    let line = |strength: u32| format!("Reasoning strength: {strength}.");
+    for (effort, strength) in [("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512), ("max", 512), ("minimal", 8)] {
+        let body = json!({"model": "claude-opus-4-5", "max_tokens": 8, "thinking": {"type": "adaptive"}, "output_config": {"effort": effort},
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let (s, r) = post(&f.app, "/v1/messages", body).await;
+        assert_eq!(s, StatusCode::OK, "messages effort {effort}: {r}");
+        let p = f.last_prompt();
+        assert!(p.contains(&line(strength)) && p.ends_with("<|start|>assistant"), "{effort}: {p}");
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": effort, "max_tokens": 4});
+        let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::OK, "chat effort {effort}: {r}");
+        assert_eq!(f.last_prompt(), p, "{effort}: both APIs render the same prompt");
+    }
+    // A top-level effort is read too; effort none is the lowest strength.
+    let body = json!({"model": "m", "max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 4}, "effort": "none",
+                      "messages": [{"role": "user", "content": "hi"}]});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(f.last_prompt().contains(&line(8)), "{}", f.last_prompt());
+    // An effort without a thinking field counts; thinking disabled is the lowest strength whatever the effort.
+    for (thinking, strength) in [(Value::Null, 256), (json!({"type": "disabled"}), 8)] {
+        let body = json!({"model": "m", "max_tokens": 8, "thinking": thinking, "output_config": {"effort": "high"},
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let (s, r) = post(&f.app, "/v1/messages", body).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert!(f.last_prompt().contains(&line(strength)), "{thinking}: {}", f.last_prompt());
+    }
+    let body = json!({"model": "m", "max_tokens": 8, "output_config": {"effort": "extreme"}, "messages": [{"role": "user", "content": "hi"}]});
+    let (s, r) = post(&f.app, "/v1/messages", body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(r["error"]["type"], "invalid_request_error");
+}
+
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn effort_levels_are_accepted_on_both_apis() {
     let Some(f) = fixture("ok") else { return };
@@ -446,8 +535,9 @@ async fn system_role_messages_are_accepted() {
     let p = f.last_prompt();
     assert!(p.contains("Top rules.\n\nLead note."), "{p}");
     // Qwen4's effort line is a system turn of its own, before the request's.
-    assert_eq!(p.matches("<|im_start|>system").count(), if qwen4() { 2 } else { 1 }, "{p}");
-    assert!(p.contains("<|im_start|>user\nMid note.<|im_end|>"), "{p}");
+    let system = if cfg!(dgx_muse) { "<|start|>system" } else { "<|im_start|>system" };
+    assert_eq!(p.matches(system).count(), if qwen4() { 2 } else { 1 }, "{p}");
+    assert!(p.contains(&user_block("Mid note.")), "{p}");
     let (first, mid) = (p.find("first").unwrap(), p.find("Mid note.").unwrap());
     assert!(first < mid && mid < p.find("second").unwrap(), "{p}");
 }
@@ -492,23 +582,25 @@ async fn images_and_documents_become_notes() {
     let (s, r) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains("<|im_start|>user\nWhat is this?\n\n[image omitted: this server's model reads text only]<|im_end|>"), "{p}");
-    assert!(p.contains("<|im_start|>user\n[document omitted: this server's model reads text only]\n\nAnd this?<|im_end|>"), "{p}");
+    assert!(p.contains(&user_block("What is this?\n\n[image omitted: this server's model reads text only]")), "{p}");
+    assert!(p.contains(&user_block("[document omitted: this server's model reads text only]\n\nAnd this?")), "{p}");
 }
 
 #[tokio::test]
 async fn context_overflow_uses_the_wording_claude_code_knows() {
-    let Some(f) = fixture_len("ok", 64) else { return };
-    let long = "word ".repeat(200);
+    // Muse's own system message is longer than 64 tokens, and the short prompt below must still fit.
+    let (limit, words) = if cfg!(dgx_muse) { (512, 1000) } else { (64, 200) };
+    let Some(f) = fixture_len("ok", limit) else { return };
+    let long = "word ".repeat(words);
     let (s, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": long}]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(r["error"]["type"], "invalid_request_error");
     let msg = r["error"]["message"].as_str().unwrap();
-    assert!(msg.starts_with("prompt is too long: ") && msg.ends_with(" tokens > 63 maximum"), "{msg}");
+    assert!(msg.starts_with("prompt is too long: ") && msg.ends_with(&format!(" tokens > {} maximum", limit - 1)), "{msg}");
     // The OpenAI route reports the same error in its own wording.
     let (s, r) = post(&f.app, "/v1/chat/completions", json!({"messages": [{"role": "user", "content": long}]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert!(r["error"]["message"].as_str().unwrap().contains("maximum context length is 64 tokens"), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains(&format!("maximum context length is {limit} tokens")), "{r}");
     // A short prompt with a large max_tokens is served, cut to the room left.
     let (s, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
@@ -639,6 +731,55 @@ async fn tool_choice_of_a_server_tool_falls_back_to_auto() {
     }
 }
 
+/// Muse reasons whatever the request says. The reply shows that thinking only to a request that asked for it; `usage`
+/// counts it either way.
+#[cfg(dgx_muse)]
+#[tokio::test]
+async fn muse_thinking_that_was_not_asked_for_is_not_in_the_reply() {
+    let reply = " to=self<|message|>PRIVATE<|eom|><|start|>assistant to=user<|message|>Hi";
+    let Some(f) = fixture(reply) else { return };
+    let output = f.tok.encode(reply).len() + 1;
+    for (thinking, shown) in [(Value::Null, false), (json!({"type": "disabled"}), false), (json!({"type": "enabled"}), true), (json!({"type": "adaptive"}), true)] {
+        let mut body = json!({"model": "m", "max_tokens": 100, "messages": [{"role": "user", "content": "x"}]});
+        if !thinking.is_null() {
+            body["thinking"] = thinking.clone();
+        }
+        let (s, r) = post(&f.app, "/v1/messages", body.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{thinking}: {r}");
+        let kinds: Vec<&str> = r["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, if shown { vec!["thinking", "text"] } else { vec!["text"] }, "{thinking}: {r}");
+        assert_eq!(r.to_string().contains("PRIVATE"), shown, "{thinking}: {r}");
+        assert_eq!(r["usage"]["output_tokens"], output, "{thinking}: {r}");
+        body["stream"] = json!(true);
+        let (s, raw) = post_raw(&f.app, "/v1/messages", body.to_string()).await;
+        assert_eq!(s, StatusCode::OK, "{thinking}: {raw}");
+        assert_eq!(raw.contains("thinking_delta"), shown, "{thinking}: {raw}");
+        // The stream splits the word.
+        let thought: String = sse_events(&raw).iter().filter_map(|(_, v)| v["delta"]["thinking"].as_str().map(str::to_string)).collect();
+        assert_eq!(thought, if shown { "PRIVATE" } else { "" }, "{thinking}: {raw}");
+        assert!(shown || !raw.contains("IVATE"), "{thinking}: {raw}");
+        let text: String = sse_events(&raw).iter().filter_map(|(_, v)| v["delta"]["text"].as_str().map(str::to_string)).collect();
+        assert_eq!(text, "Hi", "{thinking}: {raw}");
+    }
+}
+
+/// Muse has no way not to reason: effort none is its lowest strength, also beside `enable_thinking: true`, so the
+/// conflict that Qwen3.8's template refuses is none here.
+#[cfg(dgx_muse)]
+#[tokio::test]
+async fn muse_openai_effort_none_reaches_the_template() {
+    let Some(f) = fixture("ok") else { return };
+    for kwargs in [json!({}), json!({"enable_thinking": true})] {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none", "max_tokens": 4,
+                          "chat_template_kwargs": kwargs});
+        let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::OK, "{kwargs}: {r}");
+        let p = f.last_prompt();
+        assert!(p.contains("Reasoning strength: 8.") && p.ends_with("<|start|>assistant"), "{kwargs}: {p}");
+    }
+}
+
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn openai_effort_none_reaches_the_template() {
     let Some(f) = fixture("ok") else { return };
@@ -723,9 +864,39 @@ async fn disconnect_before_the_first_token_cancels() {
     }
 }
 
+/// A forced tool call thinks before its call: a message to `self`, then the header and the call that the grammar forces.
+/// Call markup in the thinking is only thinking. With thinking disabled Muse reasons all the same, and the reply leaves
+/// it out.
+#[cfg(dgx_muse)]
+#[tokio::test]
+async fn muse_forced_tool_call_thinks_first() {
+    let turn = |thought: &str| format!(" to=self<|message|>{thought}<|eom|><|start|>assistant{}", bare_call());
+    let ask = |thinking: Value| {
+        json!({"model": "m", "max_tokens": 1000, "tools": tools(), "tool_choice": {"type": "tool", "name": "read_file"},
+               "thinking": thinking, "messages": [{"role": "user", "content": "first 20 lines of src/main.py"}]})
+    };
+    let input = json!({"path": "src/main.py", "max_lines": 20});
+    for thought in ["Let me look.", "Let me look.\n<atem:function_calls>\n<atem:invoke name=\"read_file\">"] {
+        let Some(f) = fixture(&turn(thought)) else { return };
+        let (s, r) = post(&f.app, "/v1/messages", ask(json!({"type": "enabled"}))).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        let c = r["content"].as_array().unwrap();
+        assert_eq!(c.len(), 2, "{r}");
+        assert_eq!((&c[0]["type"], &c[0]["thinking"]), (&json!("thinking"), &json!(thought)), "{r}");
+        assert_eq!((&c[1]["type"], &c[1]["name"], &c[1]["input"]), (&json!("tool_use"), &json!("read_file"), &input), "{r}");
+    }
+    let Some(f) = fixture(&turn("Let me look.")) else { return };
+    let (s, r) = post(&f.app, "/v1/messages", ask(json!({"type": "disabled"}))).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let c = r["content"].as_array().unwrap();
+    assert_eq!(c.len(), 1, "{r}");
+    assert_eq!((&c[0]["type"], &c[0]["input"]), (&json!("tool_use"), &input), "{r}");
+}
+
 /// A forced tool call with thinking on thinks before its call: the
 /// tool grammar applies from `</think>` and accepts the blank line after it.
 /// With thinking off the grammar applies from the first token, as before.
+#[cfg(not(dgx_muse))]
 #[tokio::test]
 async fn forced_tool_call_thinks_first() {
     let bare = READ_CALL.trim_start_matches("I'll read it.\n\n");
@@ -763,14 +934,20 @@ async fn forced_tool_call_thinks_first() {
 
 /// thinking.budget_tokens on an unforced request is
 /// enforced only where it can bind before max_tokens: max_tokens − budget >
-/// 256 makes the request a masked lane that allows only `</think>` once the
-/// budget is spent; at 256 or less there is no mask (the real engine keeps
-/// drafting) and max_tokens bounds thinking.
+/// 256 makes the request a masked lane that allows only `</think>` (Muse:
+/// `<|eom|>`) once the budget is spent; at 256 or less there is no mask (the
+/// real engine keeps drafting) and max_tokens bounds thinking.
 #[tokio::test]
 async fn budget_tokens_is_enforced_only_where_it_can_bind() {
-    let reply = "one two three four five six seven eight\n</think>\n\nDone.";
+    let reply = if cfg!(dgx_muse) {
+        " to=self<|message|>one two three four five six seven eight<|eom|><|start|>assistant to=user<|message|>Done."
+    } else {
+        "one two three four five six seven eight\n</think>\n\nDone."
+    };
     let Some(f) = fixture(reply) else { return };
     let ids = f.tok.encode(reply);
+    // Muse: the budget counts the tokens after the header of the message to `self`.
+    let from = if cfg!(dgx_muse) { f.tok.encode(" to=self<|message|>").len() } else { 0 };
     let think = |max: u32| {
         let app = f.app.clone();
         async move {
@@ -783,7 +960,7 @@ async fn budget_tokens_is_enforced_only_where_it_can_bind() {
         }
     };
     // 261 − 4 = 257 > 256: enforced; thinking ends after 4 tokens.
-    assert_eq!(think(261).await, f.tok.decode(&ids[..4]).trim());
+    assert_eq!(think(261).await, f.tok.decode(&ids[from..from + 4]).trim());
     // 260 − 4 = 256: not masked; thinking runs to its own `</think>`.
     assert_eq!(think(260).await, "one two three four five six seven eight");
 }

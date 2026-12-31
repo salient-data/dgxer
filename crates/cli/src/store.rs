@@ -19,6 +19,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("qwen4-bf16", include_str!("../../../recipes/qwen4-bf16.toml")),
     ("qwen4-fp4local", include_str!("../../../recipes/qwen4-fp4local.toml")),
     ("qwen38-nvfp4", include_str!("../../../recipes/qwen38-nvfp4.toml")),
+    ("muse-nvfp4", include_str!("../../../recipes/muse-nvfp4.toml")),
 ];
 
 /// The built-in recipes with a name from before v1.11: (old name, new name). Both work everywhere.

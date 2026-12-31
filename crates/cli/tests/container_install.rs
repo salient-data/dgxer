@@ -3,8 +3,12 @@
 //! and `curl` are fakes on PATH that log their arguments, and the prefix is a scratch directory that holds a copy of the
 //! dgxer binary.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+
+use common::command;
 
 const D10: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const D11: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -33,7 +37,7 @@ fn sh(p: &Path, body: &str) {
 fn program(p: &Path, text: &str) {
     let t = p.with_extension("text");
     std::fs::write(&t, text).unwrap();
-    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    let o = command("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
     assert!(o.success(), "{}", p.display());
 }
 
@@ -108,12 +112,12 @@ echo "fake docker: unexpected: $*" >&2; exit 9"#
         std::fs::write(v.join("src/HOST_FILES"), "").unwrap();
         sh(&v.join("src/tools/prepare-weights.sh"), &format!("echo \"prepare-weights $PWD $*\" >> {}", self.d.join("log").display()));
         sh(&v.join("src/install.sh"), &format!("echo \"installed-installer $*\" >> {}", self.d.join("log").display()));
-        assert!(Command::new("cp").arg("-r").arg(repo().join("recipes")).arg(v.join("src/recipes")).status().unwrap().success());
+        assert!(command("cp").arg("-r").arg(repo().join("recipes")).arg(v.join("src/recipes")).status().unwrap().success());
         if dir == "v1.10-container" {
             old_names(&v.join("src/recipes"));
         }
         // Copied by another process: a write handle that a parallel test's child inherits would make the file busy.
-        assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_dgxer")).arg(v.join("qwen4/bin/dgxer")).status().unwrap().success());
+        assert!(command("cp").arg(env!("CARGO_BIN_EXE_dgxer")).arg(v.join("qwen4/bin/dgxer")).status().unwrap().success());
     }
 
     fn dgxer(&self, args: &[&str]) -> (bool, String, String) {
@@ -122,7 +126,7 @@ echo "fake docker: unexpected: $*" >&2; exit 9"#
     }
 
     fn cmd(&self, bin: &Path, args: &[&str]) -> Output {
-        Command::new(bin)
+        command(bin)
             .args(args)
             .current_dir(&self.d)
             .env("PATH", format!("{}:/usr/bin:/bin", self.d.join("bin").display()))
@@ -204,7 +208,7 @@ fn old_names(dir: &Path) {
 /// The recipe's build fingerprint, which the image's label must carry, from `dgxer recipe lock`.
 fn build_fp(d: &Path) -> String {
     let out = d.join("lock.toml");
-    let o = Command::new(env!("CARGO_BIN_EXE_dgxer")).args(["recipe", "lock", "qwen4", "--out"]).arg(&out).env("XDG_CONFIG_HOME", d.join("config")).output().unwrap();
+    let o = command(env!("CARGO_BIN_EXE_dgxer")).args(["recipe", "lock", "qwen4", "--out"]).arg(&out).env("XDG_CONFIG_HOME", d.join("config")).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let t: toml::Table = std::fs::read_to_string(&out).unwrap().parse().unwrap();
     t["fingerprints"]["build"].as_str().unwrap().to_string()
@@ -233,7 +237,7 @@ fn the_container_and_the_installs_image_are_the_default() {
 fn prepare_runs_the_script_that_came_out_of_the_image() {
     let f = Fake::new("prepare");
     // Also from inside another source tree: its script may belong to another release.
-    let o = Command::new(f.prefix.join("bin/dgxer"))
+    let o = command(f.prefix.join("bin/dgxer"))
         .args(["prepare", "--redo", "pack"])
         .current_dir(repo())
         .env("PATH", format!("{}:/usr/bin:/bin", f.d.join("bin").display()))
@@ -417,7 +421,7 @@ fn a_container_start_compares_the_shells_variables_with_the_recipe() {
         let _ = std::fs::remove_file(f.d.join("log"));
         let mut args = vec!["start", "--recipe", recipe, "--detach", "--wait", "1", "--set", &out];
         args.extend(set.iter().flat_map(|s| ["--set", s]));
-        let mut c = Command::new(f.prefix.join("bin/dgxer"));
+        let mut c = command(f.prefix.join("bin/dgxer"));
         c.args(&args).current_dir(&f.d).env("PATH", format!("{}:/usr/bin:/bin", f.d.join("bin").display())).env("HOME", &f.d);
         c.env("XDG_STATE_HOME", f.d.join("state")).env("XDG_CONFIG_HOME", f.d.join("config")).envs(vars.iter().copied());
         let o = c.output().unwrap();

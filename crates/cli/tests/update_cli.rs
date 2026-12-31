@@ -7,8 +7,12 @@
 //! installer, which logs its arguments and, for --version v1.5, installs v1.5 the way install.sh would: a new
 //! versions/v1.5 with changed recipes, then `current` switched to it.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+
+use common::command;
 
 const TAG_COMMIT: &str = "1111111111111111111111111111111111111111";
 const MAIN_COMMIT: &str = "2222222222222222222222222222222222222222";
@@ -35,7 +39,7 @@ fn before_v1_11(new: &str) -> String {
 fn sh(p: &Path, text: &str) {
     let t = p.with_extension("text");
     std::fs::write(&t, text).unwrap();
-    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    let o = command("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
     assert!(o.success(), "{}", p.display());
 }
 
@@ -92,10 +96,11 @@ impl Fake {
             &format!(
                 "#!/bin/sh\necho \"git $*\" >> {log}\n\
                  case \"$1\" in ls-remote) cat {tags}; exit 0 ;; init) mkdir -p \"$4\"; exit 0 ;; esac\n\
-                 case \"$3\" in fetch) exit 0 ;; rev-parse) [ \"$4\" = FETCH_HEAD ] && echo {MAIN_COMMIT} || echo {TAG_COMMIT}; exit 0 ;; show) cat {inst}; exit 0 ;; esac\n\
+                 case \"$3\" in fetch) [ -f {hook} ] && . {hook}; exit 0 ;; rev-parse) [ \"$4\" = FETCH_HEAD ] && echo {MAIN_COMMIT} || echo {TAG_COMMIT}; exit 0 ;; show) cat {inst}; exit 0 ;; esac\n\
                  echo \"fake git: $*\" >&2; exit 1\n",
                 log = log.display(),
                 tags = d.join("tags").display(),
+                hook = d.join("on-fetch").display(),
                 inst = d.join("published-install.sh").display()
             ),
         );
@@ -109,7 +114,7 @@ impl Fake {
     /// [`dgxer`](Self::dgxer) with the variable `name` set to `value`, or without it.
     fn dgxer_env(&self, args: &[&str], name: &str, value: Option<&str>) -> Output {
         let path = format!("{}:{}", self.d.join("fakebin").display(), std::env::var("PATH").unwrap());
-        let mut c = Command::new(env!("CARGO_BIN_EXE_dgxer"));
+        let mut c = command(env!("CARGO_BIN_EXE_dgxer"));
         match value {
             Some(v) => c.env(name, v),
             None => c.env_remove(name),
@@ -151,7 +156,7 @@ fn fake_server(f: &Fake, recipe: &str, args: Option<&[&str]>) -> std::process::C
 
 /// The same, with variables in its environment. Its record is one of a release before v1.12.2: it does not name them.
 fn fake_server_env(f: &Fake, recipe: &str, args: Option<&[&str]>, vars: &[(&str, &str)]) -> std::process::Child {
-    let child = Command::new("sleep").arg("60").env_remove("DGX_API_KEY").env_remove("DGX_API_KEY_FILE").envs(vars.iter().copied()).spawn().unwrap();
+    let child = command("sleep").arg("60").env_remove("DGX_API_KEY").env_remove("DGX_API_KEY_FILE").envs(vars.iter().copied()).spawn().unwrap();
     let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
     let mut rec = serde_json::json!({
         "recipe": recipe, "pid": child.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1,
@@ -247,7 +252,7 @@ fn check_reads_the_tags_once_and_changes_nothing() {
 fn restart_stops_the_servers_and_starts_them_again_with_their_arguments() {
     let f = Fake::new("restart");
     let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4", "--set", "port=8101"]));
-    let mut b = fake_server(&f, "b", None);
+    let mut b = fake_server(&f, "b", Some(&["start", "--recipe", "b"]));
     let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{out}\n{err}");
@@ -257,8 +262,28 @@ fn restart_stops_the_servers_and_starts_them_again_with_their_arguments() {
     let calls = f.calls();
     let inst = calls.find("published-installer").unwrap();
     let start = calls.find("bin-dgxer start --recipe qwen4 --set port=8101 --detach\n").expect(&calls);
-    assert!(inst < start, "{calls}");
-    assert!(out.contains("b: started before v1.5, so its arguments were not recorded: start it again with dgxer start"), "{out}");
+    assert!(inst < start && calls.contains("bin-dgxer start --recipe b --detach\n"), "{calls}");
+}
+
+/// One server whose arguments are not recorded: neither it nor the others stop, and nothing is installed.
+#[test]
+fn restart_stops_nothing_when_a_server_could_not_be_started_again() {
+    for how in [&["--version", "v1.5"][..], &["--rollback"]] {
+        let f = Fake::new(if how.len() == 1 { "noargs-back" } else { "noargs" });
+        let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4"]));
+        let mut b = fake_server(&f, "b", None);
+        let prefix = f.p();
+        let o = f.dgxer(&[&["update", "--prefix", &prefix, "--restart"], how].concat());
+        let (out, err) = text(&o);
+        let run = (a.try_wait().unwrap().is_none(), b.try_wait().unwrap().is_none());
+        for c in [&mut a, &mut b] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(!o.status.success() && run == (true, true), "{how:?}: {run:?} {out}\n{err}");
+        assert!(err.contains("--restart cannot start the b server again: it was started before v1.5") && err.contains("dgxer stop --recipe b"), "{err}");
+        assert!(!f.calls().contains("installer") && !out.contains("stopped"), "{out}\n{}", f.calls());
+    }
 }
 
 /// A server whose key came from the environment comes back with it or not at all: without the variable, nothing stops.
@@ -316,9 +341,11 @@ fn restart_does_not_repeat_a_name_that_is_none() {
     let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4", "--set", "# x\napi_key=\"zebra-4711\""]));
     let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);
     let (out, err) = text(&o);
+    let runs = a.try_wait().unwrap().is_none();
+    let _ = a.kill();
     let _ = a.wait();
-    assert!(o.status.success(), "{out}\n{err}");
-    assert!(out.contains("start it again with dgxer start") && !f.calls().contains("bin-dgxer start"), "{out}\n{}", f.calls());
+    assert!(!o.status.success() && runs, "{out}\n{err}");
+    assert!(err.contains("--restart cannot start the a server again: its start arguments set a secret") && !f.calls().contains("bin-dgxer start"), "{err}\n{}", f.calls());
     assert!(!out.contains("zebra") && !err.contains("zebra"), "{out}{err}");
 }
 
@@ -349,7 +376,7 @@ fn a_run_record_keeps_argv_only_never_the_api_key() {
     // stays while it runs. (A --detach start would drop it: the script's pid runs sleep, not the recorded binary.)
     let argv = ["start", "--set", &format!("prepare.out={}", w.display()), "--serve-bin", &bin.display().to_string(), "--set", &format!("api_key_file={}", key.display())]
         .map(|s| s.to_string());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dgxer"))
+    let mut child = command(env!("CARGO_BIN_EXE_dgxer"))
         .args(&argv)
         .current_dir(&f.d)
         .env("HOME", f.d.join("home"))
@@ -387,10 +414,10 @@ fn a_server_that_does_not_stop_stops_the_update_and_the_others_start_again() {
     let f = Fake::new("stopfail");
     let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4"]));
     // b ignores SIGTERM.
-    let mut b = Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 1; done"]).spawn().unwrap();
+    let mut b = command("sh").args(["-c", "trap '' TERM; while :; do sleep 1; done"]).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
     let exe = std::fs::read_link(format!("/proc/{}/exe", b.id())).unwrap();
-    let rec = serde_json::json!({"recipe": "b", "pid": b.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1, "log": null, "config": "/c.toml", "started": 0});
+    let rec = serde_json::json!({"recipe": "b", "pid": b.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1, "log": null, "config": "/c.toml", "started": 0, "args": ["start", "--recipe", "b"]});
     std::fs::write(f.d.join("state/dgxer/run/b.json"), rec.to_string()).unwrap();
     let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart", "--timeout", "1"]);
     let (out, err) = text(&o);
@@ -403,6 +430,22 @@ fn a_server_that_does_not_stop_stops_the_update_and_the_others_start_again() {
     let calls = f.calls();
     assert!(!calls.contains("published-installer"), "{calls}");
     assert!(calls.contains("bin-dgxer start --recipe qwen4 --detach\n"), "{calls}");
+}
+
+/// A server that ends by itself after the update has looked at it: the update did not stop it, so it does not start it.
+#[test]
+fn restart_starts_only_what_the_update_stopped() {
+    let f = Fake::new("ended");
+    let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4"]));
+    let mut b = fake_server(&f, "b", Some(&["start", "--recipe", "qwen38"]));
+    std::fs::write(f.d.join("on-fetch"), format!("kill -9 {}\n", b.id())).unwrap();
+    let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);
+    let (out, err) = text(&o);
+    let _ = (a.kill(), a.wait(), b.kill(), b.wait());
+    assert!(o.status.success(), "{out}\n{err}");
+    assert!(out.contains("stopped a for the update") && out.contains("b no longer ran: it does not start again"), "{out}");
+    let calls = f.calls();
+    assert!(calls.contains("bin-dgxer start --recipe qwen4 --detach\n") && !calls.contains("start --recipe qwen38"), "{calls}");
 }
 
 /// A server that v1.5 started and recorded, and that takes 1.5 s to exit: its main thread ends at SIGTERM, which makes
@@ -422,7 +465,7 @@ fn restart_waits_until_a_v1_5_server_that_is_slow_to_exit_has_gone() {
         f.d.join("calls.log").display()
     );
     let py = std::fs::canonicalize("/usr/bin/python3").unwrap();
-    let mut s = Command::new(&py).args(["-I", "-c", &script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut s = command(&py).args(["-I", "-c", &script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(s.stdout.take().unwrap()), &mut line).unwrap();
     assert_eq!(line, "ready\n");
@@ -440,6 +483,9 @@ fn restart_waits_until_a_v1_5_server_that_is_slow_to_exit_has_gone() {
     assert!(out.contains("\"state\": \"running\""), "{out}");
     let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);
     let (out, err) = text(&o);
+    if !o.status.success() {
+        let _ = s.kill();
+    }
     let _ = s.wait();
     assert!(o.status.success(), "{out}\n{err}");
     assert!(!path.exists());
@@ -461,7 +507,7 @@ fn container_servers_refuse_restart_and_an_unanswered_one_refuses_update() {
             down = down.display()
         ),
     );
-    let rec = serde_json::json!({"recipe": "c", "pid": 0, "exe": "dgxer:v1.4", "host": "127.0.0.1", "port": 1, "log": null, "config": "/c.toml", "started": 0, "container": "cid", "image_id": "sha256:img"});
+    let rec = serde_json::json!({"recipe": "c", "pid": 0, "exe": "dgxer:v1.4", "host": "127.0.0.1", "port": 1, "log": null, "config": "/c.toml", "started": 0, "container": "cid", "image_id": "sha256:img", "args": ["start", "--recipe", "c"]});
     std::fs::create_dir_all(f.d.join("state/dgxer/run")).unwrap();
     std::fs::write(f.d.join("state/dgxer/run/c.json"), rec.to_string()).unwrap();
     let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);

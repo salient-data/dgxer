@@ -269,6 +269,24 @@ pub fn buffer_bytes(max_rows: usize) -> u64 {
     4 * words + bytes + 2 * halves
 }
 
+/// Whether the prefill router may start before the kernel ahead of it has ended: always behind the row scales, which
+/// [`Prefill::route`] launched itself (`scales`). Else it is the first kernel there, and the caller decides (`caller`).
+fn router_starts_early(scales: bool, caller: bool) -> bool {
+    scales || caller
+}
+
+#[cfg(test)]
+mod router_tests {
+    /// Without row scales (the W4A16 path, or DGX_MOE_STATIC_SCALE) the caller's word holds.
+    #[test]
+    fn the_router_starts_early_only_behind_the_row_scales_or_when_the_caller_says_so() {
+        assert_eq!([(true, false), (true, true), (false, true), (false, false)].map(|(s, c)| super::router_starts_early(s, c)), [true, true, true, false]);
+        let source = include_str!("prefill.rs");
+        let route = source.rsplit("pub unsafe fn route(").next().unwrap().split("\n    }\n").next().unwrap();
+        assert!(route.contains("grid.with_pdl(router_starts_early(ri != 0, pdl))"), "{route}");
+    }
+}
+
 #[cfg(test)]
 mod buffer_tests {
     /// The allocations of `Prefill::alloc`. A runtime comparison needs a GPU; this one reads the source.
@@ -405,16 +423,30 @@ impl Prefill {
             .with_pdl(pdl);
         let topk = LaunchConfig::linear((rows.div_ceil(8) as u32).min(48 * 32), 256).with_pdl(true);
         unsafe {
-            let ri = self.launch_row_scale(stream, k, x, rows, in_gu, pdl)?;
+            // On the W4A16 path nothing reads the row scales: the router quantises no rows there.
+            let ri = if self.w4a16 { 0 } else { self.launch_row_scale(stream, k, x, rows, in_gu, pdl)? };
+            let router = grid.with_pdl(router_starts_early(ri != 0, pdl));
             // With the residual level the rows are quantised by moe_pf_quant_x2 instead.
             let (rq, rs) = if self.residual || self.w4a16 { (0 as CUdeviceptr, 0 as CUdeviceptr) } else { (xq, xs) };
-            stream.launch(&k.router, &grid.with_pdl(true), &mut args![x, rows_i, wr, lg, in_gu, ri, rq, rs])?;
+            stream.launch(&k.router, &router, &mut args![x, rows_i, wr, lg, in_gu, ri, rq, rs])?;
             if self.residual && !self.w4a16 {
                 self.launch_quant_x2(stream, k, x, rows, in_gu, ri)?;
             }
             stream.launch(&k.topk, &topk, &mut args![lg, rows_i, id, w, sw])?;
         }
         Ok(())
+    }
+
+    /// The row scales, for tests: the W4A16 path leaves them unwritten.
+    #[doc(hidden)]
+    pub fn row_scales(&self) -> &DeviceBuffer<f32> {
+        &self.row_in
+    }
+
+    /// As [`row_scales`](Self::row_scales), to mark them before a launch.
+    #[doc(hidden)]
+    pub fn row_scales_mut(&mut self) -> &mut DeviceBuffer<f32> {
+        &mut self.row_in
     }
 
     /// What moe_pf_finalize reads after [`run_routed_into`](Self::run_routed_into)

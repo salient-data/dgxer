@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Function, HostBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, PLE_PF_KV_SMEM, names};
+use dgx_kernels::{PLE_PF_KV_SMEM, names};
 use dgx_ple::table::{bf16_to_f32, f32_to_bf16_rne, fp8_e4m3fn_to_f32};
 
 const H: usize = dgx_shapes::HIDDEN;
@@ -103,7 +103,7 @@ struct Env {
 
 fn setup() -> Env {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let w: Vec<u16> = (0..N * H).map(|_| f32_to_bf16_rne(0.5 * rng.unit())).collect();
     let tiled = dgx_ple::kv_weights::tile(&w[..C * H], &w[C * H..]);

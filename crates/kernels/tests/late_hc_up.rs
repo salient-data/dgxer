@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, dense, dense::bf16w, names, prefill as pf};
+use dgx_kernels::{dense, dense::bf16w, names, prefill as pf};
 
 const HS: usize = dgx_shapes::HIDDEN;
 const HC: usize = dgx_shapes::HC;
@@ -92,7 +92,7 @@ impl Env {
     fn new() -> Self {
         let gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = Context::new(0).unwrap();
-        let module = Module::load(&ctx, FATBIN).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
         let (late, early) = (module.function(names::LATE_COPY_U32).unwrap(), module.function(names::EARLY_COPY_U32).unwrap());
         Self { stream: Stream::new(&ctx).unwrap(), late, early, module, ctx, _gpu: gpu }
     }

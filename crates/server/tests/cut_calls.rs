@@ -1,5 +1,5 @@
 //! Tool calls that end early, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without a stream. A call
-//! is whole once its `</function>` was read. The arguments of any other call are open JSON, or the call is not in the reply.
+//! is whole once its close ([`CLOSE`]) was read. The arguments of any other call are open JSON, or the call is not in the reply.
 //! The tests need the checkpoint's tokenizer.json and chat template; without them each one says "skipped" and returns.
 
 mod common;
@@ -19,7 +19,19 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 const CONTEXT: usize = 262_144;
-const CALL: &str = "I'll read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call>";
+/// An answer with a line of text and one call, as the model writes it.
+const CALL: &str = if cfg!(dgx_muse) {
+    " to=user<|message|>I'll read it.<|eom|><|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/main.py</atem:parameter>\n<atem:parameter name=\"max_lines\">20</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+} else {
+    "I'll read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call>"
+};
+/// The end of [`CALL`]'s first line that names the call.
+const NAME_READ: &str = if cfg!(dgx_muse) { "read_file\">" } else { "read_file>" };
+/// What closes a parameter, a call and a block of calls.
+const PARAMETER_CLOSE: &str = if cfg!(dgx_muse) { "</atem:parameter>" } else { "</parameter>" };
+const CLOSE: &str = if cfg!(dgx_muse) { "</atem:invoke>" } else { "</function>" };
+const BLOCK_CLOSE: &str = if cfg!(dgx_muse) { "</atem:function_calls>" } else { "</tool_call>" };
+const END_TOKEN: &str = if cfg!(dgx_muse) { "<|eot|>" } else { "<|im_end|>" };
 
 /// Sends the tokens and then the end that were set last, whatever the request's limits are.
 struct Ends(Mutex<(Vec<u32>, EngineEvent)>);
@@ -176,15 +188,15 @@ fn check(path: &str, stream: bool, body: &str, calls: &[bool], runs: bool, what:
 async fn a_call_is_whole_only_after_its_function_close_whatever_ends_the_output() {
     let Some((d, tok)) = ckpt() else { return };
     let ids = tok.encode(CALL);
-    let name_read = tok.encode(&CALL[..CALL.find("read_file>").unwrap() + "read_file>".len()]).len();
+    let name_read = tok.encode(&CALL[..CALL.find(NAME_READ).unwrap() + NAME_READ.len()]).len();
     let (mut cut, mut whole_calls) = (0, 0);
     let engine = Ends::new();
     let a = app(&d, engine.clone(), CONTEXT);
     for n in name_read + 1..=ids.len() {
-        let whole = tok.decode(&ids[..n]).contains("</function>");
+        let whole = tok.decode(&ids[..n]).contains(CLOSE);
         (cut, whole_calls) = (cut + usize::from(!whole), whole_calls + usize::from(whole));
         let mut with_end = ids[..n].to_vec();
-        with_end.extend(tok.encode("<|im_end|>"));
+        with_end.extend(tok.encode(END_TOKEN));
         for path in ROUTES {
             for stream in [false, true] {
                 engine.set(&ids[..n], EngineEvent::Finished(FinishReason::Length));
@@ -214,7 +226,7 @@ async fn a_stop_string_or_a_full_context_inside_a_call_leaves_it_open() {
     let Some((d, tok)) = ckpt() else { return };
     let text = format!("{CALL}\nDONE");
     let free = writes(&d, &tok, &text, CONTEXT);
-    for (stop, whole) in [("main.py", false), ("20", false), ("</function>", false), ("</tool_call>", true), ("DONE", true)] {
+    for (stop, whole) in [("main.py", false), ("20", false), (CLOSE, false), (BLOCK_CLOSE, true), ("DONE", true)] {
         for path in ["/v1/chat/completions", "/v1/messages"] {
             for stream in [false, true] {
                 let (s, b) = post(&free, path, &ask(path, stream, Some(stop))).await;
@@ -228,7 +240,7 @@ async fn a_stop_string_or_a_full_context_inside_a_call_leaves_it_open() {
         let (_, b) = post(&free, path, &ask(path, false, None)).await;
         let u = serde_json::from_str::<Value>(&b).unwrap()["usage"].clone();
         let prompt = u.get("prompt_tokens").unwrap_or(&u["input_tokens"]).as_u64().unwrap() as usize;
-        for (room, whole) in [(to("src/main"), false), (to("</parameter>\n"), false), (to("</function>\n"), true)] {
+        for (room, whole) in [(to("src/main"), false), (to(&format!("{PARAMETER_CLOSE}\n")), false), (to(&format!("{CLOSE}\n")), true)] {
             let full = writes(&d, &tok, &text, prompt + room);
             for stream in [false, true] {
                 let (s, b) = post(&full, path, &ask(path, stream, None)).await;
@@ -259,10 +271,17 @@ async fn an_early_end_with_room_left_is_not_a_full_context() {
 #[tokio::test]
 async fn a_cut_call_does_not_change_the_whole_one_beside_it() {
     let Some((d, tok)) = ckpt() else { return };
-    let open = "<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n";
-    let whole = format!("{open}</function>\n</tool_call>\n");
-    let unclosed_first = format!("{open}<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>");
-    for (reply, calls) in [(format!("{whole}{open}"), [true, false]), (unclosed_first, [false, true]), (format!("{whole}{whole}"), [true, true])] {
+    // `head` opens the message that holds the calls.
+    let (head, open, whole, unclosed_first) = if cfg!(dgx_muse) {
+        let open = "<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">a.txt</atem:parameter>\n";
+        let second = "<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>";
+        (" to=read_file<|message|>", open, format!("{open}</atem:invoke>\n"), format!("{open}{second}"))
+    } else {
+        let open = "<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n";
+        let second = "<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>";
+        ("", open, format!("{open}</function>\n</tool_call>\n"), format!("{open}{second}"))
+    };
+    for (reply, calls) in [(format!("{head}{whole}{open}"), [true, false]), (format!("{head}{unclosed_first}"), [false, true]), (format!("{head}{whole}{whole}"), [true, true])] {
         let at_end = writes(&d, &tok, &reply, CONTEXT);
         let engine = Ends::new();
         engine.set(&tok.encode(&reply), EngineEvent::Finished(FinishReason::Length));
@@ -299,7 +318,9 @@ async fn a_cut_call_in_the_history_reaches_the_model_as_unfinished() {
                 assert_eq!(s, StatusCode::OK, "{path}, {sent:?}, result {result}: {b}");
                 let prompt = tok.decode(&seen.lock().unwrap());
                 assert_eq!(prompt.matches("unfinished_arguments").count(), usize::from(!whole), "{path}, {sent:?}: {prompt}");
-                assert_eq!(prompt.contains("<parameter=path>"), whole, "{path}, {sent:?}: {prompt}");
+                // How the model's prompt format names the parameter `path` of a call.
+                let named = if cfg!(dgx_muse) { "<atem:parameter name=\"path\">" } else { "<parameter=path>" };
+                assert_eq!(prompt.contains(named), whole, "{path}, {sent:?}: {prompt}");
                 assert!(whole || prompt.contains(sent), "{path}, {sent:?}: {prompt}");
                 assert_eq!(prompt.contains("not run"), result, "{path}, {sent:?}: {prompt}");
             }

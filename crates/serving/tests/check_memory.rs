@@ -6,9 +6,17 @@ use std::process::Command;
 
 /// The stderr of the binary's `--check-memory` run on `checkpoint`, which must fail. The packed file does not exist.
 fn refusal(checkpoint: &Path) -> String {
+    refusal_with(checkpoint, &[])
+}
+
+/// [`refusal`] with further arguments.
+fn refusal_with(checkpoint: &Path, more: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_dgx-serve-cuda"))
-        .args(["--check-memory", "--vision", "--packed", "/nowhere/x.dgxw", "--checkpoint"])
+        // Muse Glimmer takes no pictures yet, and counts its memory without them too.
+        .args(if dgx_shapes::IS_MUSE { &["--check-memory"][..] } else { &["--check-memory", "--vision"] })
+        .args(["--packed", "/nowhere/x.dgxw", "--checkpoint"])
         .arg(checkpoint)
+        .args(more)
         .env("CUDA_VISIBLE_DEVICES", "")
         .output()
         .unwrap();
@@ -48,4 +56,25 @@ fn check_memory_refuses_another_models_checkpoint_as_a_start_does() {
         assert!(!as_it_is.contains("checkpoint shapes") && as_it_is.contains("x.dgxw"), "{as_it_is}");
     }
     println!("{changed}");
+}
+
+/// More lanes than copy drafts take are refused before anything is loaded: here before
+/// the checkpoint is read for its vocabulary.
+#[test]
+fn too_many_lanes_for_copy_drafts_are_refused_before_the_weights() {
+    if dgx_shapes::IS_MUSE {
+        println!("Muse Glimmer has no copy drafts");
+        return;
+    }
+    let Some(checkpoint) = dgx_model::default_checkpoint_dir() else {
+        println!("skipped: set DGX_CHECKPOINT to this build's checkpoint");
+        return;
+    };
+    let says = "copy drafts take at most 32 lanes; 33 lanes need DGX_COPY=0";
+    let refused = refusal_with(&checkpoint, &["--lanes", "33"]);
+    assert!(refused.contains(says) && !refused.contains("real vocab"), "{refused}");
+    for allowed in [&["--lanes", "32"][..], &["--lanes", "33", "--no-copy"]] {
+        let other = refusal_with(&checkpoint, allowed);
+        assert!(!other.contains("copy drafts take at most") && other.contains("real vocab"), "{allowed:?}: {other}");
+    }
 }

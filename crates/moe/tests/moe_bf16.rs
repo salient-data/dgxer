@@ -186,7 +186,7 @@ struct Gpu {
 
 fn gpu() -> Gpu {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let (k, k16) = (MoeKernels::load(&module).unwrap(), MoeKernels16::load(&module).unwrap());
     let stream = Stream::new(&ctx).unwrap();
     Gpu { ctx, stream, k, k16 }

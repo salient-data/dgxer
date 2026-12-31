@@ -3,7 +3,8 @@
 //! A recipe is a TOML file with these tables:
 //!
 //! - `[recipe]`: `name`, `extends` (one parent recipe), `description`, `experimental`;
-//! - `[model]`: `family` (`qwen4` or `qwen38`, the build's model), `repo` and `revision` (the checkpoint);
+//! - `[model]`: `family` (`qwen4`, `qwen38` or `muse`, the build's model), `repo` and `revision` (the checkpoint),
+//!   `drafter_repo` and `drafter_revision` (Muse only: the checkpoint of the model that drafts for it);
 //! - `[build]`: `kernels_gencode`;
 //! - `[prepare]`: `checkpoint` (the `prepare-weights.sh --checkpoint` value), `dense` (`fp8` or `bf16`), `out` (the
 //!   prepared-weights directory; for a built-in recipe's `/data` folder see `plan::out_choice`);
@@ -36,11 +37,13 @@ const KEYS: &[(&str, &str, Allowed)] = &[
     ("recipe", "extends", Allowed::Str),
     ("recipe", "description", Allowed::Str),
     ("recipe", "experimental", Allowed::Bool),
-    ("model", "family", Allowed::OneOf(&["qwen4", "qwen38"])),
+    ("model", "family", Allowed::OneOf(crate::update::MODELS)),
     ("model", "repo", Allowed::Str),
     ("model", "revision", Allowed::Hex40),
+    ("model", "drafter_repo", Allowed::Str),
+    ("model", "drafter_revision", Allowed::Hex40),
     ("build", "kernels_gencode", Allowed::Str),
-    ("prepare", "checkpoint", Allowed::OneOf(&["fp4local", "nvfp4", "qwen4", "qwen4-fp4local"])),
+    ("prepare", "checkpoint", Allowed::OneOf(&["fp4local", "nvfp4", "qwen4", "qwen4-fp4local", "muse"])),
     ("prepare", "dense", Allowed::OneOf(&["fp8", "bf16"])),
     ("prepare", "out", Allowed::Str),
     ("requires", "gpu_arch", Allowed::Str),
@@ -64,6 +67,8 @@ pub const REVISION_GROUPS: &[&[(&str, &str)]] = &[
         ("nvidia/Qwen4-35B-NVFP4", "8e5a3e908c39c939720386f56dccabdcc4da79d1"),
     ],
     &[("nvidia/Qwen4-35B-A3B-FP4-Local", "fffdb878884da620f04712f9f7c787ef8c5cd546")],
+    &[("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "10be8b0abc62ea899ac715f7d9ad29517b203604")],
+    &[("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd3008f8df8f0c6fd573ec283e3cd85e43")],
 ];
 
 /// The [`REVISION_GROUPS`] entry that holds `revision`.
@@ -105,7 +110,11 @@ impl RecipeFile {
     /// Parses and checks the layout of one recipe file. `expected_name`, when given, must equal `recipe.name`
     /// (a user recipe's file is named after it).
     pub fn parse(text: &str, from: &str, expected_name: Option<&str>) -> Result<RecipeFile> {
-        let table: Table = text.parse().map_err(|e| anyhow!("{from}: {e}"))?;
+        // One line of text: the number of the line and the parser's message.
+        let table: Table = text.parse().map_err(|e: toml::de::Error| {
+            let line = e.span().map(|s| format!("line {}: ", text.as_bytes()[..s.start.min(text.len())].iter().filter(|&&b| b == b'\n').count() + 1));
+            anyhow!("{from}: {}{}", line.unwrap_or_default(), e.message().trim())
+        })?;
         check_layout(&table).map_err(|e| anyhow!("{from}: {e}"))?;
         let name = table
             .get("recipe")
@@ -251,6 +260,12 @@ impl Resolved {
         !revision.is_empty() && self.accepted_revisions().iter().any(|(_, r)| r == revision)
     }
 
+    /// The checkpoint of the drafting model, as (repository, revision). [`check_cross`](Self::check_cross) sees to it that
+    /// a recipe has both or none.
+    pub fn drafter(&self) -> Option<(String, String)> {
+        Some((self.str("model", "drafter_repo")?.to_string(), self.str("model", "drafter_revision")?.to_string()))
+    }
+
     pub fn experimental(&self) -> bool {
         self.get("recipe", "experimental").and_then(Value::as_bool).unwrap_or(false)
     }
@@ -263,10 +278,10 @@ impl Resolved {
     /// Applies one `--set` assignment: `section.key=value`, or `key=value` for a `[serve]` key. The value is read
     /// as a TOML value when it parses as one (`8`, `true`, `"text"`), else as a string; `unset` removes the key.
     pub fn set(&mut self, assignment: &str) -> Result<()> {
-        let (lhs, rhs) = assignment.split_once('=').ok_or_else(|| anyhow!("--set {assignment}: expected key=value"))?;
+        let (lhs, rhs) = assignment.split_once('=').ok_or_else(|| anyhow!("--set: expected key=value"))?;
         let (section, key) = setting_of(lhs);
-        // A name that is none can be a secret's with a slip in it, so its value is not shown either.
-        let shown = if is_secret("serve", key) || !valid_setting(key) { format!("{}=...", lhs.trim()) } else { assignment.to_string() };
+        // An error names the setting, not the value.
+        let shown = format!("{}=...", lhs.trim());
         if !SECTIONS.contains(&section) || section == "recipe" {
             bail!("--set {shown}: {section} is not a table --set can change");
         }
@@ -306,6 +321,25 @@ impl Resolved {
         )
     }
 
+    /// A recipe with a drafter does not turn its files off: the server reads an empty name as "no drafter" and would start
+    /// without one.
+    pub fn check_drafter_files(&self) -> Result<()> {
+        if self.drafter().is_none() {
+            return Ok(());
+        }
+        for k in ["drafter_checkpoint", "drafter_packed"] {
+            let Some((v, from)) = self.tables.get("serve").and_then(|t| t.get(k)) else { continue };
+            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                bail!(
+                    "recipe {}: serve.{k} is empty ({from}), so the server would start without its drafter. Leave the setting out: \
+                     dgxer then names the prepared drafter's files",
+                    self.shown
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Checks between tables that need no serve binary.
     pub fn check_cross(&self) -> Result<()> {
         let n = &self.shown;
@@ -318,11 +352,22 @@ impl Resolved {
         let checkpoint = self.str("prepare", "checkpoint").unwrap_or("");
         let fits = match family {
             "qwen4" => checkpoint == "qwen4" || checkpoint == "qwen4-fp4local",
-            _ => checkpoint == "fp4local" || checkpoint == "nvfp4",
+            "qwen38" => checkpoint == "fp4local" || checkpoint == "nvfp4",
+            _ => checkpoint == family,
         };
         if !fits {
             bail!("recipe {n}: prepare.checkpoint {checkpoint} does not fit model.family {family}");
         }
+        let has = |k: &str| self.get("model", k).is_some();
+        match (has("drafter_repo"), has("drafter_revision")) {
+            (false, false) if family != "muse" => {}
+            (false, false) => bail!("recipe {n}: muse needs its drafter: model.drafter_repo and model.drafter_revision"),
+            _ if family != "muse" => bail!("recipe {n}: model.drafter_repo and model.drafter_revision are for muse only"),
+            (true, true) => {}
+            (true, false) => bail!("recipe {n}: model.drafter_repo needs model.drafter_revision"),
+            (false, true) => bail!("recipe {n}: model.drafter_revision needs model.drafter_repo"),
+        }
+        self.check_drafter_files()?;
         let dense = self.str("prepare", "dense").unwrap_or("fp8");
         let serve_dense = self.str("serve", "qwen4_dense_precision").unwrap_or("fp8");
         if family == "qwen4" {
@@ -419,6 +464,19 @@ mod tests {
         RecipeFile::parse(text, "test", None).unwrap()
     }
 
+    #[test]
+    fn a_syntax_error_names_the_line() {
+        for line in ["model = zebra", "model = \"zebra", "model = \"x\" zebra", "model zebra", "model = \"\\zebra\"", "model = [zebra", "model = 9f3e07zebra", "model = 0x9g07zebra", "model = 1e5zebra", "model = 1979-05-27zebra"] {
+            let e = RecipeFile::parse(&format!("[recipe]\nname = \"a\"\n[serve]\n{line}\n"), "a.toml", None).unwrap_err().to_string();
+            assert!(e.starts_with("a.toml: line 4: ") && !e.contains("zebra") && !e.contains("9f3e") && !e.contains('\n'), "{line}: {e}");
+        }
+        let mut r = crate::store::Store::load(None).unwrap().resolve("qwen4").unwrap();
+        for set in ["model=[\"zebra\"]", "serve.model={ a = \"zebra\" }", "modle=[\"zebra\"]"] {
+            let e = r.set(set).unwrap_err().to_string();
+            assert!(!e.contains("zebra"), "{e}");
+        }
+    }
+
     const BASE: &str = r#"
 [recipe]
 name = "base"
@@ -501,6 +559,44 @@ copy = true
     }
 
     #[test]
+    fn a_drafter_is_named_in_full_and_only_for_muse() {
+        const REV: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        let muse = BASE.replace("\"qwen4\"", "\"muse\"").replace("dense = \"fp8\"\n", "");
+        let r = |set: &[&str]| {
+            let mut r = merge(&[&file(&muse)]).unwrap();
+            set.iter().for_each(|s| r.set(s).unwrap());
+            r
+        };
+        let (repo, rev) = ("model.drafter_repo=org/drafter", format!("model.drafter_revision=\"{REV}\""));
+        let rev = rev.as_str();
+        let whole = r(&[repo, rev]);
+        whole.check_cross().unwrap();
+        assert_eq!(whole.drafter(), Some(("org/drafter".to_string(), REV.to_string())));
+        assert_eq!(r(&[]).drafter(), None);
+        let err = |r: Resolved| r.check_cross().unwrap_err().to_string();
+        assert!(err(r(&[])).contains("muse needs its drafter"));
+        assert!(err(r(&[repo])).ends_with("model.drafter_repo needs model.drafter_revision"));
+        assert!(err(r(&[rev])).ends_with("model.drafter_revision needs model.drafter_repo"));
+        assert!(merge(&[&file(&muse)]).unwrap().set("model.drafter_revision=main").is_err(), "a branch is no revision");
+        for (family, checkpoint) in [("qwen4", "qwen4"), ("qwen38", "fp4local")] {
+            let own = [format!("model.family={family}"), format!("prepare.checkpoint={checkpoint}")];
+            let own = [own[0].as_str(), own[1].as_str()];
+            r(&own).check_cross().unwrap();
+            for d in [&[repo][..], &[rev], &[repo, rev]] {
+                assert!(err(r(&[&own, d].concat())).ends_with("are for muse only"), "{family} {d:?}");
+            }
+        }
+        for checkpoint in ["qwen4", "fp4local"] {
+            assert!(err(r(&[&format!("prepare.checkpoint={checkpoint}")])).contains("does not fit model.family muse"));
+        }
+        // Another drafter asks for a new preparation, and for nothing else.
+        let other = r(&[repo, &rev.replace("89ab", "ffff")]);
+        for (stage, same) in [("build", true), ("prepare", false), ("start", true)] {
+            assert_eq!(crate::lock::fingerprint(&whole, stage, &[]) == crate::lock::fingerprint(&other, stage, &[]), same, "{stage}");
+        }
+    }
+
+    #[test]
     fn a_recipe_accepts_its_revision_group() {
         let mut r = merge(&[&file(BASE)]).unwrap();
         // A revision of no group: only itself.
@@ -523,12 +619,16 @@ copy = true
     fn the_prepare_script_accepts_the_same_revisions() {
         let sh = include_str!("../../../tools/prepare-weights.sh");
         let body = sh.split("checkpoint_revs() {").nth(1).unwrap().split("\n}").next().unwrap();
-        let listed: Vec<(&str, &str)> = body
+        let mut listed: Vec<(&str, &str)> = body
             .split("echo \"")
             .skip(1)
             .map(|l| l.split('"').next().unwrap().split_once(' ').unwrap())
             .map(|(rev, repo)| (repo, rev))
             .collect();
+        // Muse's drafter is no checkpoint of its own there: the script names it beside Muse.
+        let line = sh.lines().map(str::trim).find(|l| l.starts_with("DREV=") && !l.starts_with("DREV=\"")).unwrap();
+        let word = |k: &str| line.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap();
+        listed.push((word("DREPO="), word("DREV=")));
         assert_eq!(listed, REVISION_GROUPS.concat());
     }
 }

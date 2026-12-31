@@ -17,7 +17,6 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use dgx_gpu::{Context, Module, Stream};
-use dgx_kernels::FATBIN;
 use dgx_loader::{Region, cold, dgxw, plan};
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 
@@ -88,7 +87,7 @@ fn u16s(b: &[u8]) -> Vec<u16> {
 fn cold_load_matches_kernel_packers_and_dgxw_round_trips() {
     let (dir, index, cfg) = checkpoint();
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     let opts = plan::Options { layers: vec![0, 1, 3], experts: 0..16, embed: false, lm_head: true, final_mixer: true, mtp: true };
     let plan = plan::build(&cfg.text_config, &index, &opts).unwrap();
@@ -188,6 +187,36 @@ fn cold_load_matches_kernel_packers_and_dgxw_round_trips() {
     let router: Vec<u8> = moe.router.to_vec().unwrap().iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(get("L0.moe.router"), router, "router");
     let _ = Region::Dense;
+}
+
+/// A copy of a real packed file (`DGX_TEST_DGXW`) that stopped early is refused at every place, with both lengths in the
+/// message, before any weight is read. The copies hold the real header and are sparse, so they take almost no disk.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn a_cut_copy_of_a_real_file_is_refused() {
+    let pack = PathBuf::from(std::env::var_os("DGX_TEST_DGXW").expect("DGX_TEST_DGXW is not set"));
+    let rev = revision(&default_checkpoint_dir().expect("checkpoint"));
+    let ctx = Context::new(0).unwrap();
+    let stream = Stream::new(&ctx).unwrap();
+    let manifest = dgxw::read_manifest(&pack, &rev).unwrap();
+    let whole = dgxw::file_bytes(&manifest);
+    assert_eq!(std::fs::metadata(&pack).unwrap().len(), whole, "the file itself is whole");
+    let first = dgxw::region_offsets(&manifest)[0];
+    let mut header = vec![0; first as usize];
+    File::open(&pack).unwrap().read_exact_at(&mut header, 0).unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cut_copy.dgxw");
+    let cuts = dgxw::region_offsets(&manifest).into_iter().filter(|&at| at < whole).chain([first + 4096, whole / 2, whole - 4096, whole - 1]);
+    for len in cuts {
+        let copy = File::create(&path).unwrap();
+        copy.write_all_at(&header, 0).unwrap();
+        copy.set_len(len).unwrap();
+        assert!(dgxw::read_manifest(&path, &rev).is_ok(), "the header is whole");
+        let Err(e) = dgxw::read(&ctx, &stream, &path, &rev, false) else { panic!("{len} of {whole} bytes were taken") };
+        let e = e.to_string();
+        assert!(e.contains(&len.to_string()) && e.contains(&whole.to_string()) && e.contains("incomplete"), "{len} of {whole}: {e}");
+        println!("cut at {len} of {whole}: refused");
+    }
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]

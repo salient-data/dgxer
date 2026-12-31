@@ -141,10 +141,25 @@ pub enum ConfigError {
     Shape(String),
 }
 
+/// Refuses the config of a model of another kind by its `model_type`, before the missing fields of the wrong kind would
+/// be reported one by one. A file without a readable `model_type` passes: its parser reports what is wrong with it.
+pub(crate) fn check_family(text: &str) -> Result<(), ConfigError> {
+    #[derive(Deserialize)]
+    struct Top {
+        model_type: String,
+    }
+    let Ok(Top { model_type }) = serde_json::from_str(text) else { return Ok(()) };
+    if (model_type == "muse_glimmer") != dgx_shapes::IS_MUSE {
+        return Err(ConfigError::Shape(format!("the checkpoint is of model type {model_type}, and this program is built for {}", dgx_shapes::MODEL)));
+    }
+    Ok(())
+}
+
 impl ModelConfig {
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
         let p = path.display().to_string();
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(p.clone(), e))?;
+        check_family(&text)?;
         serde_json::from_str(&text).map_err(|e| ConfigError::Json(p, e))
     }
 }

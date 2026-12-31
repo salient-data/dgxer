@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Event, HostBuffer, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_kernels::names;
 
 fn setup() -> (Arc<Context>, Arc<Module>) {
     let ctx = Context::new(0).expect("CUDA context");
-    let module = Module::load(&ctx, FATBIN).expect("load fatbin");
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).expect("load fatbin");
     (ctx, module)
 }
 

@@ -43,7 +43,8 @@ fn real_vocab_for(limit: u32) -> anyhow::Result<usize> {
 fn a_real_vocab_equal_to_the_logits_width_is_accepted() {
     // No padding: ids 0..248,319 are all real.
     assert_eq!(real_vocab_for(DEFAULT_REAL_VOCAB as u32).unwrap(), DEFAULT_REAL_VOCAB);
-    assert_eq!(real_vocab_for(248_077).unwrap(), 248_077);
+    let below = if cfg!(dgx_muse) { 202_000 } else { 248_077 };
+    assert_eq!(real_vocab_for(below).unwrap(), below as usize);
 }
 
 #[test]
@@ -82,6 +83,7 @@ fn reserved_ids_at_the_end_are_not_sampled() {
 }
 
 /// Qwen4's tokenizer reserves 248,077 to 248,319; Qwen3.8's ends at 248,077 without any.
+#[cfg(not(dgx_muse))]
 #[test]
 fn both_models_sample_below_248077() {
     let qwen4 = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/dgxer/qwen4-tok/tokenizer.json"));
@@ -103,7 +105,10 @@ fn the_checkpoint_tokenizer_gives_one_value_to_the_server_state() {
     let rv = dgx_server::real_vocab(&tok, &p).unwrap();
     assert_eq!(rv, tok.id_limit() as usize);
     // Qwen3.8's lm_head is padded past the tokenizer. Qwen4's tokenizer names every id of it, the last ones reserved.
-    if common::qwen4(&d) {
+    if cfg!(dgx_muse) {
+        // Muse's output layer has no padding, and none of its ids is a `<|reserved_token_N|>`: all are sampled.
+        assert_eq!((rv, dgx_server::sampled_vocab(&tok)), (202_048, 202_048));
+    } else if common::qwen4(&d) {
         assert_eq!(rv, DEFAULT_REAL_VOCAB, "{rv}: Qwen4's reserved tokens fill the lm_head");
     } else {
         assert!(rv < DEFAULT_REAL_VOCAB, "{rv}: the checkpoint's lm_head is padded");

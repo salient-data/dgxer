@@ -8,6 +8,8 @@
 //! u64 row, slot_bytes raw bytes, head x u16 BF16.
 //!
 //! Without the checkpoint the tests skip. Without the fixture they skip unless `DGX_REQUIRE_FIXTURES=1`.
+// A table that Muse Glimmer does not have.
+#![cfg(not(dgx_muse))]
 
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_ple::table::DirectBuf;

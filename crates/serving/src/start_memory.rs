@@ -221,6 +221,7 @@ mod tests {
     /// The settings of the run that measured: 8 lanes, 16 snapshots, a pool of 1M tokens. An idle Qwen3.8 server with
     /// the NVFP4 pack took 102.24 GiB; the check's sum without the pictures and the reserve is within 2 GiB of it.
     #[test]
+    #[cfg(not(dgx_muse))] // the measured servers ran Qwen models
     fn the_sum_is_near_what_a_server_took() {
         let layers: Vec<LayerType> =
             (0..dgx_shapes::LAYERS).map(|l| if l % 4 == 3 { LayerType::FullAttention } else { LayerType::LinearAttention }).collect();

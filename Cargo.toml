@@ -14,6 +14,7 @@ members = [
     "crates/moe",
     "crates/loader",
     "crates/engine",
+    "crates/muse",
     "crates/serving",
     "crates/cli",
 ]
@@ -47,6 +48,7 @@ dgx-ple = { path = "crates/ple" }
 dgx-moe = { path = "crates/moe" }
 dgx-loader = { path = "crates/loader" }
 dgx-engine = { path = "crates/engine" }
+dgx-muse = { path = "crates/muse" }
 dgx-parity = { path = "crates/parity" }
 
 [profile.release]

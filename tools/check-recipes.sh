@@ -5,13 +5,13 @@
 #   tools/check-recipes.sh
 #
 # It runs the dgx-cli tests, including the serve parity test, which needs one serve binary per model family.
-# DGXER_SERVE_BIN_QWEN4 and DGXER_SERVE_BIN_QWEN38 name them; when one is unset the script builds it
+# DGXER_SERVE_BIN_QWEN4, DGXER_SERVE_BIN_QWEN38 and DGXER_SERVE_BIN_MUSE name them; when one is unset the script builds it
 # (DGX_MODEL=<family>, target dir target-<family>, JOBS parallel jobs, default 8). Exit 0 when every test passes.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 JOBS="${JOBS:-8}"
-for family in qwen4 qwen38; do
+for family in qwen4 qwen38 muse; do
   var="DGXER_SERVE_BIN_${family^^}"
   if [[ -z "${!var:-}" ]]; then
     echo "check-recipes: building the $family serve binary (target-$family)"

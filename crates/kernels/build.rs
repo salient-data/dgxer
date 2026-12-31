@@ -16,8 +16,11 @@
 //!   [`DEFINES`] are accepted. Unset, the nvcc command is the same as without it.
 //!   Every other kernel constant is fixed at build time; SETTINGS.md (repository root)
 //!   lists them with the reason.
-//! - `DGX_MODEL` (required, no default): `qwen38` or `qwen4`, the column of `kernels/shapes.def`
-//!   the kernels compile with, passed to nvcc as `-DDGX_MODEL=<n>`. One build serves one model.
+//! - `DGX_MODEL` (required, no default): `qwen38`, `qwen4` or `muse`, passed to nvcc as `-DDGX_MODEL=<n>`; it picks
+//!   the shapes the kernels compile with. One build serves one model.
+//!
+//! A Qwen build compiles every `.cu` file of `kernels/` and none of its subfolders. A Muse build compiles the files of
+//! `kernels/muse/` and those of `kernels/` that know no layer of a model ([`SHARED`]).
 
 use std::env;
 use std::fs;
@@ -28,6 +31,9 @@ const DEFAULT_GENCODE: &str = "arch=compute_121a,code=sm_121a";
 const REQUIRED_SASS: &str = "sm_121a";
 /// Models whose kernels are also compiled for a context shorter than their MAX_CTX, and that context in tokens.
 const SHORT_CTX: [(&str, usize); 1] = [("qwen4", 262_144)];
+
+/// The files of `kernels/` that a Muse build compiles too: sampling, the round graph, copy drafts, tests of the graph.
+const SHARED: [&str; 8] = ["copy.cu", "graphcond.cu", "media.cu", "nonfinite.cu", "round.cu", "sample.cu", "smoke.cu", "stream_read.cu"];
 
 /// The kernel build options `DGX_KERNELS_DEFINES` may set: (name, the file whose `#ifndef` reads it, its value
 /// there when unset).
@@ -68,6 +74,11 @@ fn main() {
     }
 
     let (model_name, model) = model_define();
+    // For tests of kernels that only a Muse build has.
+    println!("cargo:rustc-check-cfg=cfg(dgx_muse)");
+    if model_name == "muse" {
+        println!("cargo:rustc-cfg=dgx_muse");
+    }
     println!("cargo:rerun-if-env-changed=DGX_MODEL");
     println!("cargo:rerun-if-changed={}", kernel_dir.join("shapes.def").display());
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -80,6 +91,11 @@ fn main() {
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "cu" || x == "cuh"))
         .collect();
+    if model_name == "muse" {
+        sources.retain(|p| p.extension().unwrap() == "cuh" || SHARED.contains(&p.file_name().unwrap().to_str().unwrap()));
+        let own = fs::read_dir(kernel_dir.join("muse")).unwrap().map(|e| e.unwrap().path());
+        sources.extend(own.filter(|p| p.extension().is_some_and(|x| x == "cu" || x == "cuh")));
+    }
     sources.sort();
     for s in &sources {
         println!("cargo:rerun-if-changed={}", s.display());
@@ -99,7 +115,7 @@ fn main() {
     let body: String = sources
         .iter()
         .filter(|p| p.extension().unwrap() == "cu")
-        .map(|p| format!("#include \"kernels/{}\"\n", p.file_name().unwrap().to_str().unwrap()))
+        .map(|p| format!("#include \"kernels/{}\"\n", p.strip_prefix(&kernel_dir).unwrap().to_str().unwrap()))
         .collect();
 
     // No line tables: -lineinfo puts nvcc's working directory, an absolute path, in
@@ -171,9 +187,10 @@ fn model_define() -> (String, String) {
     let n = match v.as_str() {
         "qwen38" => 1,
         "qwen4" => 2,
+        "muse" => 3,
         _ => {
             let got = if v.is_empty() { "DGX_MODEL is not set".to_string() } else { format!("DGX_MODEL={v:?} is not a model dgxer builds") };
-            eprintln!("{got}: build with DGX_MODEL=qwen38 or DGX_MODEL=qwen4");
+            eprintln!("{got}: build with DGX_MODEL=qwen38, DGX_MODEL=qwen4 or DGX_MODEL=muse");
             std::process::exit(1);
         }
     };

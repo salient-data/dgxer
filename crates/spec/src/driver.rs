@@ -334,8 +334,8 @@ impl RoundDriver {
             submitted_rounds: 0,
             adapt: true,
             last_rows: Vec::new(),
-            reached: vec![0; 16],
-            accepted: vec![0; 16],
+            reached: vec![0; round::MAX_DRAFT],
+            accepted: vec![0; round::MAX_DRAFT],
             drafted: 0,
             tally: SpecTally::default(),
             copy_rounds: 0,
@@ -491,6 +491,15 @@ impl RoundDriver {
         out
     }
 
+    /// Counts one lane's round into [`reached`](Self::reached) and [`accepted`](Self::accepted): `drafts` tokens were
+    /// verified (at most [`round::MAX_DRAFT`]), and the first `accepted` of them accepted.
+    fn count_places(&mut self, drafts: usize, accepted: usize) {
+        for j in 0..drafts.min(accepted + 1) {
+            self.reached[j] += 1;
+            self.accepted[j] += (j < accepted) as u64;
+        }
+    }
+
     /// Records lane 0's drafts for a round into `draft_log`, only while it holds fewer than `draft_log_cap` rounds.
     pub fn log_draft(&mut self, len: u32, drafts: &[i32]) {
         if self.draft_log.len() < self.draft_log_cap {
@@ -550,10 +559,7 @@ impl RoundDriver {
                         if h.len() > lane_window() {
                             h.pop_front();
                         }
-                        for j in 0..d.min(a + 1) {
-                            self.reached[j] += 1;
-                            self.accepted[j] += (j < a) as u64;
-                        }
+                        self.count_places(d, a);
                     }
                     self.history[s].extend_from_slice(&toks);
                     // The last emitted token is the next round's row 0: read
@@ -601,6 +607,11 @@ impl RoundDriver {
                 }
             }
             // 3. The next round's rows, the cost model, the caps.
+            // This waits for the tag of round t itself, and every round writes the one block of `RoundBufs::next`. In the Qwen builds, round t + 1
+            // waits on the device for its table rows, and the host submits them after it has read round t. A round with 0 rows waits too: the wait
+            // stands outside the branch by the number of rows, and the host submits an empty list. The one block depends on that wait. A model whose
+            // rounds do not wait for the host needs a slot for each round (`RoundBufs::rounds`): without it a round that ends before the host has
+            // read the one before leaves this loop waiting for good.
             let Some(nr) = b.next_round(t) else { break };
             self.error |= nr.error;
             // Lanes the round after t runs: starts it applied join with their tokens.
@@ -723,6 +734,19 @@ mod tests {
             sizes: std::array::from_fn(|h| 997 + 2 * h as i64),
             eos: 7,
         }
+    }
+
+    // `fixed_depth` goes up to the widest draft of a round, so every place of one has its counters.
+    #[test]
+    fn every_place_of_the_widest_draft_is_counted() {
+        let widest = round::MAX_DRAFT;
+        let mut d = RoundDriver::new(hasher(), vec![Vec::new()], widest as u32);
+        d.count_places(widest, widest);
+        d.count_places(widest, 3);
+        d.count_places(0, 0);
+        assert_eq!((d.reached.iter().sum::<u64>(), d.accepted.iter().sum::<u64>()), (widest as u64 + 4, widest as u64 + 3));
+        assert_eq!((d.reached[widest - 1], d.accepted[widest - 1]), (1, 1));
+        assert_eq!((d.reached[3], d.accepted[3]), (2, 1));
     }
 
     // Service mode (the default) keeps no draft ids, however many rounds run.

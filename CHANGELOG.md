@@ -4,6 +4,43 @@ What changed for the people who run dgxer, newest first. The full notes of a rel
 [release page](https://github.com/salient-data/dgxer/releases). Prepared weights stay valid across releases unless an entry
 says otherwise.
 
+## v1.13
+
+dgxer now runs a third model, Muse Glimmer 1.5 30B. Restart running servers after the update: `dgxer update --restart`.
+
+- **New model: Muse Glimmer 1.5 30B, recipe `muse-nvfp4`.** It is Meta's NVFP4 checkpoint with the drafter that Meta
+  publishes for it. `dgxer setup` offers it. An install from source needs `--model muse` in addition. Meta's usage policy
+  applies.
+- Muse has the same APIs, tool calls, answers under a JSON schema and prefix cache as the Qwen models, and up to 8 answers
+  at once. It always thinks before it answers; `reasoning_effort` sets how much. Image input is off by default, as with
+  the other models.
+- **Long sessions stay in the prefix cache better when many short requests come in.**
+- A turn that ends at a stop string keeps its prompt in the prefix cache, so the next turn does not read it again.
+- Long prompts are read a little faster with Qwen4.
+- **Changed, on Qwen4 with image input on: a picture is read faster beside running answers, and those answers run slower
+  meanwhile.** `vision_steps_per_round = 1` in the recipe restores the old balance.
+- **Changed: a draft depth or a number of lanes that the server cannot hold is refused before the model loads.** The
+  message names the setting.
+- Fixed: when two or more long requests ran at the same time, the next turn of one session could read its whole prompt
+  again. The answers were right, but came later.
+- Fixed: in rare cases a prompt could be read with wrong values for some of its tokens.
+- Fixed: the counters of accepted drafts hold every place of a wide draft.
+- **Fixed, on Qwen4: tools whose JSON keys are in another order are accepted.**
+- **Fixed, on Qwen4: a conversation with an attached file goes on, also when image input is off.** The same holds for a
+  text part that names no type.
+- **Fixed, on Qwen4: a very large whole number in a tool call no longer makes every later turn fail.** On `/v1/messages`
+  such a number is still rounded.
+- `dgxer update --restart` starts again only the servers that it stopped. Before a rollback to a release without Muse, stop
+  Muse: that release cannot start it.
+- After an update, `dgxer prepare` no longer asks for free disk space for weights that are already prepared.
+- `dgxer setup` and `dgxer connect` use the address of the server that runs, and a key that stands in the recipe. They
+  never print the key.
+- `dgxer setup`, run from a source build that is not installed, no longer prints a PATH line with an empty folder. If your
+  `~/.profile` holds `export PATH=":$PATH"`, remove that line.
+- An error about a setting names the file, the line and the setting.
+- `tools/serve-engine.sh` removes a stopped container of its name only if dgxer made it.
+- `THIRD_PARTY_NOTICES.md` now lists the parts of the Qwen4 and Muse prompt templates that dgxer's source contains.
+
 ## v1.12.2
 
 A release with fixes. Please update if you use image input or have an API key in a recipe, and restart running servers:

@@ -5,8 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Module, Stream, WaitCond, args};
-use dgx_kernels::{FATBIN, names};
+use dgx_gpu::{Context, DeviceBuffer, Event, Function, LaunchConfig, Module, Stream, WaitCond, args};
+use dgx_kernels::names;
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 use dgx_ple::table::DirectBuf;
 use dgx_ple::{CONTEXT_LEN, NUM_HEADS, NgramHasher, PleReader, PleTable, ROW_BYTES, ReaderConfig, RowFormat};
@@ -25,7 +25,7 @@ struct Env {
 
 fn env() -> Env {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let dir = default_checkpoint_dir().expect("checkpoint");
     let idx = CheckpointIndex::open(&dir).unwrap();
     let table = Arc::new(PleTable::open(&idx).unwrap());
@@ -62,7 +62,7 @@ impl Env {
     fn enqueue_round(&self, s: &Stream, r: &PleReader, tokens: u32, e8: u64) {
         let n = tokens * NUM_HEADS as u32;
         let t = r.table();
-        s.wait_value32(t.ready_device_ptr(), n, WaitCond::Geq).unwrap();
+        s.wait_value32(t.complete_device_ptr(), 1, WaitCond::Eq).unwrap();
         let (cache, slots, tab) = (r.cache_device_ptr(), t.slots_device_ptr(), t.device_ptr());
         unsafe {
             s.launch(&self.gather, &self.gather_cfg(tokens), &mut args![cache, slots, e8]).unwrap();
@@ -255,6 +255,53 @@ fn graph_replay_waits_for_delayed_reads() {
     exec.launch(&s).unwrap();
     s.synchronize().unwrap();
     e.check_rows(&rows, &e8.to_vec().unwrap(), "after the control");
+    r.stop().unwrap();
+}
+
+/// Reading: how long after the wait's end a round's reset can start, at the least. A round of the engine runs more
+/// kernels between them than the gather alone.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn time_from_the_waits_end_to_the_reset() {
+    const ROUNDS: usize = 400;
+    let e = env();
+    let cfg = ReaderConfig { cache_bytes: 16 << 20, reader_cpu: None, ..Default::default() };
+    let mut r = PleReader::start(&e.ctx, e.table.clone(), cfg).unwrap();
+    let e8 = DeviceBuffer::<u8>::alloc(&e.ctx, 32 * TOKEN_BYTES).unwrap();
+    let s = Stream::new(&e.ctx).unwrap();
+    let (a, b, c) = (Event::new(&e.ctx).unwrap(), Event::new(&e.ctx).unwrap(), Event::new(&e.ctx).unwrap());
+    for tokens in [1u32, 32] {
+        let (mut empty, mut us) = (Vec::new(), Vec::new());
+        for round in 0..ROUNDS as i64 + 20 {
+            // Few distinct tokens: the rows are in the cache, so the GPU's side sets the time.
+            let ids: Vec<i64> = (0..i64::from(tokens) + 2).map(|i| 1000 + (i * 7 + round) % 40).collect();
+            let mut rows = Vec::new();
+            e.hasher.chunk_row_ids(&ids[2..], [ids[0], ids[1]], &mut rows);
+            r.submit_round(rows.concat()).unwrap();
+            let t = r.table();
+            let (cache, slots, tab, n) = (r.cache_device_ptr(), t.slots_device_ptr(), t.device_ptr(), tokens * NUM_HEADS as u32);
+            s.wait_value32(t.complete_device_ptr(), 1, WaitCond::Eq).unwrap();
+            // Two events with nothing between them: what the reading itself costs.
+            a.record(&s).unwrap();
+            b.record(&s).unwrap();
+            unsafe { s.launch(&e.gather, &e.gather_cfg(tokens), &mut args![cache, slots, e8.device_ptr()]).unwrap() };
+            c.record(&s).unwrap();
+            unsafe { s.launch(&e.done, &LaunchConfig::linear(1, 32), &mut args![tab, n]).unwrap() };
+            s.synchronize().unwrap();
+            // The first launches load the kernels' code.
+            if round >= 20 {
+                empty.push(b.elapsed_ms_since(&a).unwrap() * 1e3);
+                us.push(c.elapsed_ms_since(&b).unwrap() * 1e3);
+            }
+        }
+        us.sort_by(f32::total_cmp);
+        empty.sort_by(f32::total_cmp);
+        println!(
+            "wait to reset, {tokens} tokens: at least {:.1} us, median {:.1}, 99th percentile {:.1}, of {ROUNDS}; two events alone: median {:.1}",
+            us[0], us[ROUNDS / 2], us[ROUNDS * 99 / 100], empty[ROUNDS / 2]
+        );
+    }
+    assert_eq!(r.table().error(), 0);
     r.stop().unwrap();
 }
 

@@ -15,6 +15,9 @@ use serde_json::Value as Json;
 use crate::engine::EngineEvent;
 use crate::tokenizer::{MODEL_VOCAB, Tokenizer};
 
+#[cfg(dgx_muse)]
+mod muse;
+
 /// Compiles grammars for one tokenizer; shared by all requests.
 pub struct GrammarCompiler {
     factory: Arc<ParserFactory>,
@@ -23,6 +26,8 @@ pub struct GrammarCompiler {
     /// `</think>`'s id, if the tokenizer has it as one token: a constrained
     /// answer can then follow thinking ([`compile_after_thinking`](Self::compile_after_thinking)).
     pub think_end: Option<u32>,
+    #[cfg(dgx_muse)]
+    muse: muse::Marks,
 }
 
 /// What a request constrains its output to.
@@ -51,15 +56,29 @@ impl GrammarCompiler {
         let env = crate::vocab_env::tokenizer_env(tok)?;
         let mut factory = ParserFactory::new_simple(&env)?;
         factory.quiet();
+        #[cfg(not(dgx_muse))]
         let id = |s: &str| tok.token_to_id(s).with_context(|| format!("tokenizer has no {s}"));
         Ok(Self {
             factory: Arc::new(factory),
+            #[cfg(not(dgx_muse))]
             tool_call_start: id("<tool_call>")?,
+            #[cfg(not(dgx_muse))]
             tool_call_end: id("</tool_call>")?,
+            #[cfg(not(dgx_muse))]
             think_end: tok.token_to_id("</think>"),
+            // Muse has no token for a call's ends or for the end of thinking: its phases are its own ([`muse`]).
+            #[cfg(dgx_muse)]
+            tool_call_start: u32::MAX,
+            #[cfg(dgx_muse)]
+            tool_call_end: u32::MAX,
+            #[cfg(dgx_muse)]
+            think_end: None,
+            #[cfg(dgx_muse)]
+            muse: muse::Marks::new(tok)?,
         })
     }
 
+    #[cfg(not(dgx_muse))]
     pub fn compile(&self, spec: &GrammarSpec) -> anyhow::Result<GrammarMatcher> {
         self.compile_inner(spec, false)
     }
@@ -78,6 +97,7 @@ impl GrammarCompiler {
     ///   end the thinking there, and the grammar has no such token.
     ///
     /// Without a `</think>` token this is [`compile`](Self::compile).
+    #[cfg(not(dgx_muse))]
     pub fn compile_after_thinking(&self, spec: &GrammarSpec, budget: u32, mut no_end: Vec<u32>) -> anyhow::Result<GrammarMatcher> {
         let Some(end) = self.think_end else {
             return self.compile(spec);
@@ -95,6 +115,7 @@ impl GrammarCompiler {
     /// No grammar, only a thinking cap: after `budget` tokens of thinking only
     /// `</think>` is allowed, then every token is. None without a `</think>`
     /// token.
+    #[cfg(not(dgx_muse))]
     pub fn think_cap_only(&self, budget: u32) -> Option<GrammarMatcher> {
         let end = self.think_end?;
         Some(GrammarMatcher { m: None, ban: Vec::new(), ban_left: 0, think: Some(Thinking { end, call: end, left: budget, no_end: Vec::new() }) })
@@ -145,7 +166,14 @@ impl GrammarCompiler {
         if let Some(e) = m.get_error() {
             bail!("grammar: {e}");
         }
-        Ok(GrammarMatcher { m: Some(m), ban: Vec::new(), ban_left: 0, think: None })
+        Ok(GrammarMatcher {
+            m: Some(m),
+            ban: Vec::new(),
+            ban_left: 0,
+            think: None,
+            #[cfg(dgx_muse)]
+            turn: Default::default(),
+        })
     }
 
     /// Lark for Qwen3-Coder XML tool calls, as the chat template describes
@@ -1137,13 +1165,22 @@ pub struct GrammarMatcher {
     /// Some while the thinking phase before the answer lasts; the grammar
     /// applies once it ends.
     think: Option<Thinking>,
+    #[cfg(dgx_muse)]
+    turn: muse::Turn,
 }
 
 impl GrammarMatcher {
     /// No grammar: every token is allowed; with [`ban_until`](Self::ban_until), a
     /// mask for `min_tokens` alone.
     pub fn unconstrained() -> Self {
-        Self { m: None, ban: Vec::new(), ban_left: 0, think: None }
+        Self {
+            m: None,
+            ban: Vec::new(),
+            ban_left: 0,
+            think: None,
+            #[cfg(dgx_muse)]
+            turn: Default::default(),
+        }
     }
 
     /// Whether the matcher is still in the thinking phase before its answer.
@@ -1164,6 +1201,12 @@ impl GrammarMatcher {
 
     /// Tokens allowed next (EOS when the grammar accepts), minus the banned ones.
     pub fn mask(&mut self) -> anyhow::Result<SimpleVob> {
+        #[cfg(dgx_muse)]
+        {
+            if let Some(v) = self.forced_mask() {
+                return Ok(v);
+            }
+        }
         if let Some(t) = &self.think {
             if t.left == 0 {
                 let mut v = SimpleVob::alloc(MODEL_VOCAB as usize);
@@ -1194,9 +1237,19 @@ impl GrammarMatcher {
 
     pub fn consume(&mut self, token: u32) -> anyhow::Result<()> {
         self.ban_left = self.ban_left.saturating_sub(1);
+        #[cfg(dgx_muse)]
+        {
+            if self.consume_turn(token)? {
+                return Ok(());
+            }
+        }
         if let Some(t) = self.think.as_mut() {
             if token == t.end {
                 self.think = None;
+                #[cfg(dgx_muse)]
+                {
+                    self.thinking_ended();
+                }
                 return Ok(());
             }
             if token != t.call {
@@ -1213,6 +1266,12 @@ impl GrammarMatcher {
     }
 
     pub fn is_accepting(&mut self) -> bool {
+        #[cfg(dgx_muse)]
+        {
+            if self.turn.forcing() {
+                return false;
+            }
+        }
         self.think.is_none() && self.m.as_mut().is_none_or(|m| m.is_accepting().unwrap_or(false))
     }
 

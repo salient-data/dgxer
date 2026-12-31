@@ -1049,13 +1049,13 @@ fn drop_one_newline_each_end(v: &str) -> &str {
 
 // Value kinds a schema allows, as bits. `OTHER` stands for any kind name
 // outside the seven; it is never examined but makes the set non-empty.
-const NULL: u8 = 1;
+pub(crate) const NULL: u8 = 1;
 const INTEGER: u8 = 1 << 1;
 const NUMBER: u8 = 1 << 2;
 const BOOLEAN: u8 = 1 << 3;
 const OBJECT: u8 = 1 << 4;
 const ARRAY: u8 = 1 << 5;
-const STRING: u8 = 1 << 6;
+pub(crate) const STRING: u8 = 1 << 6;
 const OTHER: u8 = 1 << 7;
 
 /// Gives argument values the kinds that tool `name`'s parameter schema
@@ -1087,7 +1087,7 @@ fn coerce_members(members: &mut [(String, Py)], properties: &Map<String, Value>,
 /// `function.parameters` of the first function entry named `name`, the root
 /// of its references, and the `properties` there, when they are a non-empty
 /// object.
-fn tool_properties<'a>(tools: &'a [Value], name: &str) -> Option<(&'a Value, &'a Map<String, Value>)> {
+pub(crate) fn tool_properties<'a>(tools: &'a [Value], name: &str) -> Option<(&'a Value, &'a Map<String, Value>)> {
     let entry = tools.iter().find(|t| {
         let is_function = match t.get("type") {
             Some(Value::String(kind)) => kind == "function",
@@ -1187,7 +1187,7 @@ fn same_scalar(a: &Py, b: &Py) -> bool {
 /// `anyOf`/`oneOf`/`allOf` combinators and the schemas that local references
 /// (`$ref`) name in `root`. Never empty: a schema that names no kind allows
 /// strings.
-fn allowed_kinds(schema: &Value, root: &Value) -> u8 {
+pub(crate) fn allowed_kinds(schema: &Value, root: &Value) -> u8 {
     kinds_within(schema, root, &mut { MAX_REFERENCES })
 }
 

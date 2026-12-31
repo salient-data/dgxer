@@ -1,6 +1,6 @@
 # The dgxer release image dgxer:<release>, one image for every model dgxer builds, and its sources image.
 #
-#   /opt/dgxer/<model>/{dgx-serve-cuda, dgx-weights, dgx-serve}   per model (qwen4, qwen38): the GPU server, the packer
+#   /opt/dgxer/<model>/{dgx-serve-cuda, dgx-weights, dgx-serve}   per model (qwen4, qwen38, muse): the GPU server, the packer
 #                                                                 `dgxer prepare` runs, and the plain API server
 #   /opt/dgxer/bin/dgxer                                          the CLI with its built-in recipes
 #   /opt/dgxer/tools/                                             the weight-preparation scripts

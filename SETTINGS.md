@@ -51,7 +51,7 @@ loading anything. It refuses a checkpoint of another model as a start does. With
 memory are available. `memory_part_* = ` lines give that number by part, and
 `memory_pool_pages`, `memory_context_pages` and `memory_page_tokens` the pool's size. When less is available now, it also prints what the refusal would say, one `memory_refusal = ` line
 each: the sum, then the ways to get room, with the largest `kv_tokens` that fits at the other settings. With `vision` off
-it prints nothing. `dgxer doctor` uses it.
+a Qwen server prints nothing; a Muse server prints all of this with `vision` on and off. `dgxer doctor` uses it.
 
 At startup the server prints one line before any other:
 
@@ -66,7 +66,8 @@ line follows kv reservation: it names the renewal chunk and the 60 s backfill wi
 waiting for pages logs one `[kv] deferral:` line, and `/health` and `dgxer status` show `waiting for KV pages: req N,
 S s`. Since v1.1 the prefill
 mode line of a Qwen4 server reads `prefill interleaved, 65536 row-layers per round` at defaults (see `prefill_first`);
-Qwen3.8's still reads `prefill first (...)`.
+Qwen3.8's still reads `prefill first (...)`. A Muse server's reads `prefill interleaved, 8192 row-layers per round`, and
+behind it stands `prefill quantum 500 ms per decode round (whole layers)`: the time decides there, not the row-layers.
 
 ### Qwen4 reasoning effort names
 
@@ -89,9 +90,25 @@ none -> off, minimal -> low, medium -> high, max -> xhigh`. Qwen3.8 keeps its ow
 `medium`, `high`, `xhigh`, `max`, mapped onto its chat template's levels); any other value is HTTP 400 there too,
 as in v1.
 
+### Muse Glimmer reasoning effort names
+
+Muse Glimmer's encoder has four effort levels: `low`, `medium`, `high` and `xhigh`. The model cannot answer without
+thinking, so its lowest level stands for "no thinking". No setting changes this table:
+
+| Requested | Level |
+|---|---|
+| `low`, `medium`, `high`, `xhigh` | the same |
+| `none`, `minimal` | `low` |
+| `max` | `xhigh` |
+| nothing | `xhigh`, the model's own default |
+
+`enable_thinking: false` gives `low`, whatever effort stands beside it. Any other value gets HTTP 400.
+
 ### Thinking before a constrained answer, and thinking budgets
 
-These rules have no setting. They apply to both models.
+These rules have no setting. They apply to all three models. The tags are those of the Qwen models. Muse Glimmer ends its thinking
+with `<|eom|>` where they write `</think>`, and it always thinks: `enable_thinking: false` is its lowest effort level. So on Muse the
+model thinks before a constrained answer or a forced call then too, unless `max_tokens` is 512 or less.
 
 - **Forced tool calls.** A request that forces a tool call with thinking on can think before the call:
   `tool_choice` names a function or is `required` (on `/v1/messages`, `tool` or `any`). The tool grammar
@@ -207,7 +224,7 @@ In a container, `tools/serve-engine.sh` forwards only the variables listed in `P
 
 ## Which checkpoint
 
-Each model's server serves either of two checkpoints. Weight preparation chooses it; no server setting does.
+Each Qwen model's server serves either of two checkpoints, Muse Glimmer's serves one. Weight preparation chooses it; no server setting does.
 `tools/prepare-weights.sh --checkpoint` takes:
 
 | Value | Checkpoint | Revision |
@@ -216,6 +233,7 @@ Each model's server serves either of two checkpoints. Weight preparation chooses
 | `nvfp4` | `nvidia/Qwen3.8-Flash-Next-NVFP4` | `fc694b54fb0174e0913e6adf86691ef85a4ead47` |
 | `qwen4` | `nvidia/Qwen4-35B-A3B-NVFP4` | `00b1f612ea8c24739c2fc38d010d92ce54349e22`, or the earlier `8e5a3e908c39c939720386f56dccabdcc4da79d1` |
 | `qwen4-fp4local` | `nvidia/Qwen4-35B-A3B-FP4-Local` | `fffdb878884da620f04712f9f7c787ef8c5cd546` |
+| `muse` | `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, with its drafter `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | `10be8b0abc62ea899ac715f7d9ad29517b203604`, the drafter `29586efd3008f8df8f0c6fd573ec283e3cd85e43` |
 
 Where two revisions are listed, the script takes the one that the output directory was prepared from. For a new directory
 it takes the newest one in the Hugging Face cache. `--revision` names one.
@@ -246,11 +264,13 @@ Columns:
 | `checkpoint` | `--checkpoint` | (unset) | binary | existing (`DGX_CHECKPOINT`) | Checkpoint directory (config.json, tokenizer). Unset: the Hugging Face cache snapshot of the built-in revision. | dgx-serve-cuda.rs; crates/model/src/lib.rs |
 | `model` | `--model` | `qwen3.8-flash-next` | binary | new | Model name the API reports and accepts. | dgx-serve-cuda.rs |
 | `packed` | `--packed` | (unset) | binary | new | Packed weight file (.dgxw). Unset: `$HOME/.cache/dgxer/qwen38-flash-next.dgxw`. | dgx-serve-cuda.rs |
+| `drafter_checkpoint` | `--drafter-checkpoint` | (unset) | binary | new | Muse Glimmer only: checkpoint directory of its drafter. Set it together with `drafter_packed`; one alone is refused at start. Unset: no drafts. It needs `spec`. A Qwen server refuses it. | dgx-serve-cuda.rs (main); crates/muse/src/load.rs (check_drafter_files) |
+| `drafter_packed` | `--drafter-packed` | (unset) | binary | new | Muse Glimmer only: the drafter's packed weight file (.dgxw). Set it together with `drafter_checkpoint`. A file of another revision or an incomplete file is refused at start. A Qwen server refuses it. | dgx-serve-cuda.rs (main); crates/muse/src/load.rs (check_drafter_files) |
 | `chat_template` | `--chat-template` | (unset) | binary | new | Chat template file (Jinja). Unset: `chat_template.jinja` in the checkpoint directory. | dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files) |
 | `tokenizer` | `--tokenizer` | (unset) | binary | new | Tokenizer file (Hugging Face `tokenizer.json` format). Unset: `tokenizer.json` in the checkpoint directory. | dgx-serve-cuda.rs (main); crates/server/src/lib.rs (app_state_with_files) |
 | `qwen4_default_effort` | `--qwen4-default-effort` | `high` | binary | new | Qwen4 only: the reasoning effort (`off`, `low`, `high` or `xhigh`) when a request sets neither `reasoning_effort` nor `enable_thinking`. It is the default on every route: chat completions, Responses and Anthropic messages (there, also when `thinking` is enabled with no effort, unless the default is `off`). A request's own `enable_thinking: false` (Anthropic: `thinking` disabled) still gives off, and a request's own effort always wins. Logged at boot on Qwen4 as `qwen4 default effort <v>`. | dgx-serve-cuda.rs (main); crates/server/src/api.rs (qwen4_prompt); crates/server/src/anthropic.rs (chat_body) |
 | `qwen4_dense_precision` | `--qwen4-dense-precision` | `fp8` | binary | new | Qwen4 only: the precision of the checkpoint's BF16 weights outside the routed experts: the dense weights and the MTP experts (BF16 in nvidia/Qwen4-35B-NVFP4). `fp8`: both packed to FP8 128x128 blocks. `bf16`: both kept BF16 (the MTP head's dense weights stay FP8), served from a native BF16 dense pack written by `weights cold --dense-bf16-native`. The pack's format must match the setting: a Qwen4 build refuses an FP8 pack under `bf16`, and a BF16 pack under `fp8`, at startup with exit nonzero. Any other value is refused naming it. A Qwen3.8 build accepts and ignores the setting, as it does the other `qwen4_` settings. | crates/serving/src/config.rs (check_qwen4_dense_precision); dgx-serve-cuda.rs (main) |
-| `max_model_len` | `--max-model-len`, `--max-ctx` | `262144` | binary | new | The server's max_model_len and the engine's context per lane. At most the build's kernel ceiling (MAX_CTX in kernels/shapes.def): 262,144 for Qwen3.8; 1,048,576 for Qwen4 since v1.7, 262,144 before. A Qwen4 build holds two sets of kernels: up to 262,144 the server loads those of the shorter context, above it those of the longer one. The start log (`kernels: qwen4 up to 262144 tokens`), `/health`'s `x-dgxer-kernels` header and `dgxer status` name the loaded set. Since v1.4 a larger value stops the server at start with a message naming the limit; before, a release build accepted it. | dgx-serve-cuda.rs |
+| `max_model_len` | `--max-model-len`, `--max-ctx` | `262144` | binary | new | The server's max_model_len and the engine's context per lane. At most the build's kernel ceiling (MAX_CTX in kernels/shapes.def): 262,144 for Qwen3.8 and Muse Glimmer; 1,048,576 for Qwen4 since v1.7, 262,144 before. A Qwen4 build holds two sets of kernels: up to 262,144 the server loads those of the shorter context, above it those of the longer one. The start log (`kernels: qwen4 up to 262144 tokens`), `/health`'s `x-dgxer-kernels` header and `dgxer status` name the loaded set. Since v1.4 a larger value stops the server at start with a message naming the limit; before, a release build accepted it. | dgx-serve-cuda.rs |
 | `api_key` | `--api-key` | (unset) | binary | new | API key that every route but /health requires. Unset: no key. Redacted in all output. Prefer `api_key_file`. An empty key that is given is refused, as before. | dgx-serve-cuda.rs |
 | `api_key_file` | `--api-key-file` | (unset) | binary | new | File that holds the API key (trimmed). Wins over `api_key`. | dgx-serve-cuda.rs |
 | `allowed_hosts` | `--allowed-hosts` | (unset) | binary | new | Without an API key: further host names, separated by commas, under which clients may reach the server. IP addresses, `localhost`, the machine's own name and its `.local` name always work. Any other name gets HTTP 403. With a key the server does not check the name. See "Host names" above. | dgx-serve-cuda.rs (main); crates/server/src/auth.rs (HostNames::new) |
@@ -266,35 +286,35 @@ Columns:
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
 | `vision` | `--vision`, `--no-vision` | `false` | binary | new | Accept images (data: URIs) on the chat, Anthropic and Responses routes. With it on, the check at the server's start also counts the key-value pool (`kv_tokens`), the snapshots, the vision tower, the prompt pass buffers (`pass_rows`), the lanes' state, the n-gram row cache (`ple_cache_bytes`), 4 GiB for the GPU context and the process, and the host memory of pictures. | dgx-serve-cuda.rs |
-| `vision_max_image_pixels` | `--vision-max-image-pixels` | `16777216` | binary | new | Largest image the model sees, in pixels. A larger one is made smaller. At least `vision_min_pixels`. A larger limit also raises the host memory kept for decoding pictures: 4469 MiB at the default, 9083 MiB with no limit in effect. The vision tower's buffers grow with the limit without such an end. The check at the server's start counts both and refuses what does not fit. The setting has no maximum. The vision tower takes at most 8192 patches of 16 pixels on a picture's side: a picture whose resized form is longer gets HTTP 400, which the default limit never causes at the default `vision_max_aspect`. | dgx-serve-cuda.rs |
+| `vision_max_image_pixels` | `--vision-max-image-pixels` | `16777216`; `3211264` (Muse) | binary | new | Largest image the model sees, in pixels. A larger one is made smaller. Muse Glimmer: 4,096 image tokens of 28 x 28 pixels, which is also the most that a Muse server accepts here. The rest of this row is about the Qwen models. At least `vision_min_pixels`. A larger limit also raises the host memory kept for decoding pictures: 4469 MiB at the default, 9083 MiB with no limit in effect. The vision tower's buffers grow with the limit without such an end. The check at the server's start counts both and refuses what does not fit. The setting has no maximum. The vision tower takes at most 8192 patches of 16 pixels on a picture's side: a picture whose resized form is longer gets HTTP 400, which the default limit never causes at the default `vision_max_aspect`. | dgx-serve-cuda.rs |
 | `vision_max_decoded_bytes` | `--vision-max-decoded-bytes` | `4294967296` | binary | new | Most bytes of pixels that one request's images may take together, at 3 bytes a pixel (4 GiB). Over it, HTTP 400. The number of image tokens has no limit but the context. | dgx-serve-cuda.rs |
-| `vision_min_pixels` | `--vision-min-pixels` | `65536` | env | new | Smallest resized image in pixels (the preprocessor's min_pixels). Smaller images are scaled up. | crates/server/src/vision.rs |
-| `vision_max_aspect` | `--vision-max-aspect` | `200.0` | env | new | Largest accepted ratio of an image's long side to its short side. | crates/server/src/vision.rs |
-| `vision_steps_per_round` | `--vision-steps-per-round` | `1` | binary | new | Steps of the vision tower queued beside each decode round while a picture is read, 1 to 4. More steps read a picture sooner and slow running answers meanwhile. It has no effect while no answer runs and no prompt is read: the tower then has the GPU to itself. | dgx-serve-cuda.rs |
+| `vision_min_pixels` | `--vision-min-pixels` | `65536` | env | new | Smallest resized image in pixels (the preprocessor's min_pixels). Smaller images are scaled up. No effect on Muse Glimmer, which has no such limit. | crates/server/src/vision.rs |
+| `vision_max_aspect` | `--vision-max-aspect` | `200.0` | env | new | Largest accepted ratio of an image's long side to its short side. No effect on Muse Glimmer: it refuses an image that would take more than 4,096 tokens because it is too long and narrow. | crates/server/src/vision.rs |
+| `vision_steps_per_round` | `--vision-steps-per-round` | `2` (Qwen4), `1` (Qwen3.8, Muse) | binary | new | Steps of the vision tower queued beside each decode round while a picture is read, 1 to 4. More steps read a picture sooner and slow running answers meanwhile. It has no effect while no answer runs and no prompt is read: the tower then has the GPU to itself. | dgx-serve-cuda.rs |
 
 ### Scheduler and admission
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `lanes` | `--lanes` | `8` | binary | new | Concurrent sequences, 1 to 64 (MAX_LANES). | dgx-serve-cuda.rs |
-| `snapshots` | `--snapshots` | `16` | binary | new | Prefix-cache snapshot slots, about 59 MB each. | dgx-serve-cuda.rs |
+| `lanes` | `--lanes` | `8` | binary | new | Concurrent sequences, 1 to 64 (MAX_LANES). With copy drafts at most `copy_max_lanes` (default 32). Muse Glimmer: at most 32 with `spec` on, and at most 8 with its drafter. | dgx-serve-cuda.rs |
+| `snapshots` | `--snapshots` | `16`; `32` (Muse) | binary | new | Prefix-cache snapshot slots, about 59 MB each on Qwen3.8, 33 MB on Qwen4 and 126 MB on Muse. | dgx-serve-cuda.rs |
 | `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. | dgx-serve-cuda.rs |
-| `pass_rows` | `--pass-rows` | `16384` | binary | new | Most prompt rows in one layer-major prefill pass, at least 2048. | dgx-serve-cuda.rs |
-| `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs |
-| `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs |
+| `pass_rows` | `--pass-rows` | `16384`; `2048` (Muse) | binary | new | Most prompt rows in one layer-major prefill pass, at least 2048. Muse Glimmer: at most 4096. | dgx-serve-cuda.rs |
+| `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8, Muse) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs |
+| `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4, Muse), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Muse interleaves by time, see `prefill_quantum_ms`. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs |
 | `pack_admission` | `--pack-admission`, `--no-pack-admission` | `true` | binary | new | Prefill prompts that arrive together in one packed pass (speculative rounds only). | dgx-serve-cuda.rs |
 | `admit_window_ms` | `--admit-window-ms` | `2` | binary | new | With `pack_admission`: milliseconds to wait after an idle wake for the rest of a burst. | dgx-serve-cuda.rs |
-| `first_round_ahead` | `--first-round-ahead`, `--no-first-round-ahead` | `false` | binary | new | After a pass starts lanes, queue their first round before the next pass opens, and open no pass until that round is launched (speculative rounds only). Off by default for both models, because the late first round it fixes is rare. Leave it off unless you measure your own workload. | dgx-serve-cuda.rs |
-| `prefill_quantum_ms` | `--prefill-quantum-ms` | `0` | binary | new | With `prefill_first` off: the GPU time in milliseconds of prefill enqueued between decode rounds. The server plans each piece of prefill from a per-layer cost model and corrects the model by measured piece times. A long prompt's QSA layers are cut between indexer selection groups of 4096 rows to fit, which launches the same kernels over the same rows. Each finished prompt logs a `prefill quantum:` line with its pieces, sub-chunks and forced pieces. `0` is off: `prefill_rows_per_round` decides, as before. | dgx-serve-cuda.rs |
+| `first_round_ahead` | `--first-round-ahead`, `--no-first-round-ahead` | `false` | binary | new | After a pass starts lanes, queue their first round before the next pass opens, and open no pass until that round is launched (speculative rounds only). Off by default for every model, because the late first round it fixes is rare. Leave it off unless you measure your own workload. | dgx-serve-cuda.rs |
+| `prefill_quantum_ms` | `--prefill-quantum-ms` | `0` (Qwen4, Qwen3.8), `500` (Muse) | binary | new | With `prefill_first` off: the GPU time in milliseconds of prefill enqueued between decode rounds. The server plans each piece of prefill from a per-layer cost model and corrects the model by measured piece times. A long prompt's QSA layers are cut between indexer selection groups of 4096 rows to fit, which launches the same kernels over the same rows. On Muse a piece ends only between two layers, and the end of a pass runs directly behind its last piece. Each finished prompt logs a `prefill quantum:` line with its pieces, sub-chunks and forced pieces. `0` is off: `prefill_rows_per_round` decides, as before. | dgx-serve-cuda.rs |
 | `reserve_max_new` | `--reserve-max-new` | `16384` | env | new | Most new tokens admission reserves KV pages for at a time: min(max_tokens, this). A lane that has used its reservation renews it by min(tokens to max_tokens, this) when the pool covers that above every other reservation; a request that does not fit waits, and for 60 s later requests that fit in the free pages go first (since v1.7). So a new request cannot take pages that are reserved for a running one. Several long answers together can still need more pages than the pool has; then an answer can end with an error that says `KV pages exhausted`. Raise `kv_tokens`, or send fewer long requests at once. To rule that error out, set this to `max_ctx` or more: every answer is then reserved in full before it starts, up to its `max_tokens`. In a test of the scheduler, 24 answers of 30,000 tokens each went to a pool of 102,400 tokens: at the default 10 of 24 completed, with the full reservation 24 of 24. Fewer long answers then run at once and the others wait, so give each request a `max_tokens`; one without it reserves the rest of the context. The default is unchanged. `/metrics` shows the pool as `dgx_kv_pages`: total, free, evictable, promised and unreserved pages. Printed in the kv reservation and kv renewal lines. | crates/sched/src/sched.rs |
 | `round_tokens` | `--round-tokens` | `32` | env | new | Page margin ahead of a lane's known length, in tokens: two queued rounds of a draft. At least 32; the worker also asserts at least 2 x (draft depth + 1). | crates/sched/src/sched.rs |
 | `default_lanes` | `--default-lanes` | `6` | env | new | Lanes of `LaneTable::new` and `Scheduler::new`. A library default only: the server passes `lanes`. | crates/sched/src/lane.rs |
 | `turn_cache` | `--turn-cache`, `--no-turn-cache` | `true` | env | existing | Cache a finished turn's state as a completion, for the conversation's next request. | crates/serving/src/worker.rs |
 | `prompt_snap` | `--prompt-snap`, `--no-prompt-snap` | `false` | env | existing | Cache each prompt's end state, and turn on keep-turns eviction. | crates/serving/src/worker.rs |
-| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on both models (Qwen4 builds and, since v1.1, Qwen3.8; `lru` before). `lru`: least recently used. `recent2`: each session keeps its two newest snapshots, and sessions with a common beginning count as separate ones. Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs |
+| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on every model (on Qwen3.8 since v1.1; `lru` before). `lru`: least recently used. `recent2`: each session keeps its two newest snapshots, and sessions with a common beginning count as separate ones. When these fill every slot, a finished turn or a new prompt takes its own session's older one, or the one of another session that costs the fewest tokens to read again (long unused ones count as cheaper). Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs |
 | `decode_page_swap` | `--decode-page-swap`, `--no-decode-page-swap` | `true` | env | new | A prefill-written copy of a cached block replaces a page the decode kernels wrote (a prompt's last row, or a completion's rows), so a restore reads the KV a cold prefill writes. False keeps the first page, as before this setting. Logged at boot as `decode page swap on` or `off`. | crates/serving/src/worker.rs |
 | `health_clean_rounds` | `--health-clean-rounds` | `100` | env | new | After a worker reset (a device error with no lane to blame), `/health` answers 200 with `degraded: worker reset at <time>, <reason>` until this many rounds have finished with no device error, 1 to 1,000,000,000. A malformed value stops the server at start. | crates/serving/src/worker.rs |
-| `cache_insert_check` | `--cache-insert-check`, `--no-cache-insert-check` | `true` | env | new | Before the prefix cache takes a finished turn, one kernel scans its KV pages and snapshot for NaN or infinity, on the stream with no wait; the lane's pages stay held until the answer, and a follow-up of that conversation waits for it rather than prefill cold. A hit keeps the turn out of the cache (a log line and `dgx_nonfinite_cache_rejects_total`). False caches unchecked, as before this setting. Logged at boot as `cache insert check on` or `off`. With `prompt_snap`, the prompt-end snapshot goes through the same check (counted in `dgx_prompt_snap_skipped_total{reason}` when not cached), and the lane is freed only after that check answers. | crates/serving/src/worker.rs |
+| `cache_insert_check` | `--cache-insert-check`, `--no-cache-insert-check` | `true` | env | new | Before the prefix cache takes a finished turn, one kernel scans the KV rows and snapshots that the cache would take for NaN or infinity, on the stream with no wait; the lane's pages stay held until the answer, and a follow-up of that conversation waits for it rather than prefill cold. A hit keeps the turn out of the cache (a log line and `dgx_nonfinite_cache_rejects_total`). False caches unchecked, as before this setting. Logged at boot as `cache insert check on` or `off`. With `prompt_snap`, the prompt-end snapshot goes through the same check (counted in `dgx_prompt_snap_skipped_total{reason}` when not cached), and the lane is freed only after that check answers. | crates/serving/src/worker.rs |
 | `nonspec_max_rows` | `--nonspec-max-rows` | `8` | binary | new | Rows of a round without speculation (`spec` false). | dgx-serve-cuda.rs |
 
 ### Speculative rounds
@@ -302,8 +322,8 @@ Columns:
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
 | `spec` | `--spec`, `--no-spec` | `true` | binary | new | Speculative multi-lane rounds (MTP and copy drafts). False decodes one token per lane per step. | dgx-serve-cuda.rs |
-| `fixed_depth` | `--fixed-depth` | (unset) | binary | new | Every lane drafts this deep, with no confidence stop (test mode). Unset: adaptive depth up to 8. | dgx-serve-cuda.rs |
-| `conf_stop` | `--conf-stop` | (unset) | binary | new | Draft confidence stop. Unset: 0.7, or 0.0 with `fixed_depth`. | dgx-serve-cuda.rs |
+| `fixed_depth` | `--fixed-depth` | (unset) | binary | new | Every lane drafts this deep, with no confidence stop (test mode). Unset: adaptive depth up to 8. Muse Glimmer: 0 to 15, above 0 only with its drafter; unset: 15 with the drafter, 0 without. | dgx-serve-cuda.rs |
+| `conf_stop` | `--conf-stop` | (unset) | binary | new | Draft confidence stop. Unset: 0.7, or 0.0 with `fixed_depth`. A Muse server refuses it, and the three below, above 0: its drafter gives all drafts of a round at once. | dgx-serve-cuda.rs |
 | `batch_depth` | `--batch-depth` | (unset) | binary | new | Draft depth while two or more lanes run. Unset: the single-lane depth (8). | dgx-serve-cuda.rs |
 | `batch_conf_stop` | `--batch-conf-stop` | (unset) | binary | new | Confidence stop while two or more lanes run. Unset: `conf_stop`. | dgx-serve-cuda.rs |
 | `cum_stop` | `--cum-stop` | (unset) | binary | new | Cumulative draft stop: drafting stops once the product of the drafts' probabilities falls below it. Unset: 0, off. | dgx-serve-cuda.rs |
@@ -327,7 +347,7 @@ Columns:
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `copy` | `--copy`, `--no-copy` | `true` | env | existing | Copy drafts: n-gram continuations of the lane's own text, in speculative rounds. Up to `copy_max_lanes` lanes (default 32). | crates/engine/src/copy_index.rs |
+| `copy` | `--copy`, `--no-copy` | `true`; `false` (Muse) | env | existing | Copy drafts: n-gram continuations of the lane's own text, in speculative rounds. A Muse server has none and refuses `true`. Up to `copy_max_lanes` lanes (default 32). | crates/engine/src/copy_index.rs |
 | `copy_match` | `--copy-match` | `12` | env | existing | Match length K. | crates/engine/src/copy_index.rs |
 | `copy_width` | `--copy-width` | `15,31` | env | existing | The first width, or `W0,WMAX` for the first and the widest (at most 31). | crates/engine/src/copy_index.rs |
 | `copy_buckets_log2` | `--copy-buckets-log2` | `19` | env | existing | log2 of the index buckets per lane. 19 gives 17 MiB a lane at 262,144 tokens; 64 lanes take about 1.1 GiB. | crates/engine/src/copy_index.rs |
@@ -347,10 +367,10 @@ Columns:
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `kv_bf16` | `--kv-bf16`, `--no-kv-bf16` | `false` | binary | new | Keep the target layers' KV cache in BF16 instead of FP8. This doubles its bytes per token. | dgx-serve-cuda.rs |
+| `kv_bf16` | `--kv-bf16`, `--no-kv-bf16` | `false`; `true` (Muse) | binary | new | Keep the target layers' KV cache in BF16 instead of FP8. This doubles its bytes per token. A Muse server refuses `false`. | dgx-serve-cuda.rs |
 | `grid_stride` | `--grid-stride`, `--no-grid-stride` | `true` | env | existing | Grid-stride forward kernels. | crates/engine/src/lib.rs |
 | `hc_fuse` | `--hc-fuse`, `--no-hc-fuse` | `true` | env | existing | Fused hyper-connection kernels in prefill. | crates/engine/src/prefill.rs |
-| `pf_topk` | `--pf-topk` | `rc` | env | existing | Prefill top-512 selector: `rc`, `sb`, or `check` (a diagnostic that runs both and compares them). | crates/engine/src/prefill.rs |
+| `pf_topk` | `--pf-topk` | (unset) | env | existing | Prefill top-512 selector: unset or `""` is the default of the loaded kernels (`sb` for the Qwen models since v1.13; Muse Glimmer has no such selector); `rc`, the selector before v1.13; `sb`, the same selection in one pass; `check`, a diagnostic that runs both and compares them. Any other value fails at load. | crates/engine/src/prefill.rs |
 | `moe_w4a16` | `--moe-w4a16` | (unset) | env | existing | W4A16 MoE prefill: unset or `""` is the model's default (on for Qwen4 builds since 2026-12-14, off for Qwen3.8); `0`/`off`/`false`/`no` off (W4A4, with option B where the pack has it); `1`/`on`/`true`/`yes` on; `warp` the warp variant. Any other value fails at load, naming the variable and value. | crates/moe/src/prefill.rs |
 | `moe_w4a16_tiled_min` | `--moe-w4a16-tiled-min` | `0` | env | existing | W4A16 MoE prefill: rows from which the tiled kernel runs. | crates/moe/src/prefill.rs |
 | `moe_residual` | `--moe-residual`, `--no-moe-residual` | `false` | env | existing | MoE prefill residual path. Presence-tested. | crates/moe/src/prefill.rs |

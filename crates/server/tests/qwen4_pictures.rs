@@ -2,6 +2,8 @@
 //! need a Qwen4 checkpoint's tokenizer.json, chat_template.jinja, generation_config.json and config.json
 //! (`$DGX_CHECKPOINT`) and a Qwen4 build; on any other checkpoint each test says it was skipped.
 
+#![cfg(not(dgx_muse))]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

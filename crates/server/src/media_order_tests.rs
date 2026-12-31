@@ -14,8 +14,24 @@ use crate::encoder_qwen4::{Settings, encode};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{VisionConfig, testing};
 
-/// The side of each result's square pictures, by call: one, none, two, one. A side gives (side / 32)^2 tokens.
+/// The side of each result's square pictures, by call: one, none, two, one.
 const SIDES: [&[u32]; 4] = [&[256], &[], &[384, 512], &[640]];
+/// The image tokens of a square picture of this side.
+fn tokens(side: u32) -> usize {
+    match side {
+        _ if !cfg!(dgx_muse) => (side / 32).pow(2) as usize,
+        256 => 100,
+        384 => 196,
+        512 => 361,
+        640 => 529,
+        _ => panic!("{side}"),
+    }
+}
+
+/// The ids before a picture and of each of its tokens.
+const START: &str = if cfg!(dgx_muse) { "<|image_start|>" } else { "<|vision_start|>" };
+const PAD: &str = if cfg!(dgx_muse) { "<|patch|>" } else { "<|image_pad|>" };
+
 /// The order the results are sent in.
 const ORDERS: [[usize; 4]; 3] = [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]];
 
@@ -79,17 +95,21 @@ impl Fixture {
     fn check(&self, body: &Value, what: &str) {
         let prep = render_chat(&self.st, body, usize::MAX).unwrap_or_else(|e| panic!("{what}: {}", e.message));
         let text = self.tok.decode(&prep.prompt);
-        let open = if self.st.cfg.chat_format == ChatFormat::Qwen4 { "<|im_start|>tool\n" } else { "<tool_response>" };
+        let open = match self.st.cfg.chat_format {
+            _ if cfg!(dgx_muse) => "<|start|>tool shot<|message|>",
+            ChatFormat::Qwen4 => "<|im_start|>tool\n",
+            _ => "<tool_response>",
+        };
         let blocks: Vec<&str> = text.split(open).skip(1).collect();
         assert_eq!(blocks.len(), 4, "{what}: {text}");
         for (c, block) in blocks.iter().enumerate() {
             assert!(block.contains(&format!("result {c}")), "{what}: block {c}: {block}");
-            let pads: Vec<usize> = block.split("<|vision_start|>").skip(1).map(|p| p.matches("<|image_pad|>").count()).collect();
-            let want: Vec<usize> = SIDES[c].iter().map(|s| (s / 32).pow(2) as usize).collect();
+            let pads: Vec<usize> = block.split(START).skip(1).map(|p| p.matches(PAD).count()).collect();
+            let want: Vec<usize> = SIDES[c].iter().map(|&s| tokens(s)).collect();
             assert_eq!(pads, want, "{what}: block {c}");
         }
         let got: Vec<(u32, usize)> = prep.media.iter().map(|m| (m.width, m.tokens)).collect();
-        let want: Vec<(u32, usize)> = SIDES.concat().iter().map(|&s| (s, (s / 32).pow(2) as usize)).collect();
+        let want: Vec<(u32, usize)> = SIDES.concat().iter().map(|&s| (s, tokens(s))).collect();
         assert_eq!(got, want, "{what}: the pictures' data");
         assert_eq!(prep.media_places.len(), prep.media.len(), "{what}: places");
         for (m, &(i, j)) in prep.media.iter().zip(&prep.media_places) {
@@ -97,7 +117,7 @@ impl Fixture {
             let named = crate::vision::parse_image(url, &self.st.cfg.vision).unwrap();
             assert_eq!(named.width, m.width, "{what}: the part at {i}, {j}");
         }
-        let (start, pad) = (self.tok.token_to_id("<|vision_start|>").unwrap(), self.tok.token_to_id("<|image_pad|>").unwrap());
+        let (start, pad) = (self.tok.token_to_id(START).unwrap(), self.tok.token_to_id(PAD).unwrap());
         let places: Vec<usize> = (1..prep.prompt.len()).filter(|&i| prep.prompt[i - 1] == start && prep.prompt[i] == pad).collect();
         assert_eq!(prep.media.iter().map(|m| m.offset).collect::<Vec<_>>(), places, "{what}: offsets");
     }
@@ -147,7 +167,7 @@ fn qwen4_places_the_listed_pictures_where_they_came_from() {
     let (media, places): (Vec<_>, Vec<_>) = read.into_iter().unzip();
     assert_eq!(places, [(1, 1), (1, 4), (3, 1), (4, 1)]);
     let counts: Vec<usize> = media.iter().map(|m| m.tokens).collect();
-    assert_eq!(counts, [64, 144, 256, 400]);
+    assert_eq!(counts, [256, 384, 512, 640].map(tokens));
     let py = crate::pyjson::Py::from_json(&messages);
     let crate::pyjson::Py::List(py) = py else { panic!("not a list") };
     let e = encode(&py, None, &Settings { pictures: Some(&counts), ..Settings::default() }).unwrap();

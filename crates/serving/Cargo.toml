@@ -11,6 +11,7 @@ serde_json.workspace = true
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "net", "time"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
 dgx-engine.workspace = true
+dgx-muse.workspace = true
 dgx-gpu.workspace = true
 dgx-kernels.workspace = true
 dgx-loader.workspace = true
@@ -27,4 +28,4 @@ dgx-server = { path = "../server" }
 # Fault hooks (worker DebugHooks, Engine::debug_poison_*, MultiRound::debug_raise_round_error) for the engine
 # poison and reset tests. A separate test binary only: never in the release engine image (its BIN gate counts the
 # hooks' variable names at 0).
-debug-poison = ["dgx-engine/debug-poison"]
+debug-poison = ["dgx-engine/debug-poison", "dgx-muse/debug-poison"]

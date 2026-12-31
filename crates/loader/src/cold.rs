@@ -768,7 +768,7 @@ mod draft_rows_mx_tests {
     #[ignore]
     fn added_token_rows_expand_like_the_cpu_rule() {
         let ctx = Context::new(0).unwrap();
-        let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
         let stream = Stream::new(&ctx).unwrap();
         let p = Packers::load(&module).unwrap();
         let k = HIDDEN;
@@ -824,7 +824,7 @@ mod shared16_stage_tests {
     #[ignore]
     fn shared16_misaligned_sources_pack_like_the_host() {
         let ctx = Context::new(0).unwrap();
-        let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
         let stream = Stream::new(&ctx).unwrap();
         let f = module.function(mnames::PACK_BF16).unwrap();
         let n = INTER * HIDDEN;

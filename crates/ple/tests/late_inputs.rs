@@ -13,7 +13,7 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Module, Stream, args};
-use dgx_kernels::{FATBIN, PLE_PF_KV_SMEM, names};
+use dgx_kernels::{PLE_PF_KV_SMEM, names};
 use dgx_ple::table::f32_to_bf16_rne;
 
 const H: usize = dgx_shapes::HIDDEN;
@@ -82,7 +82,7 @@ struct Input {
 impl Env {
     fn new() -> Self {
         let ctx = Context::new(0).unwrap();
-        let module = Module::load(&ctx, FATBIN).unwrap();
+        let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
         let (late, early) = (module.function(names::LATE_COPY_U32).unwrap(), module.function(names::EARLY_COPY_U32).unwrap());
         Self { stream: Stream::new(&ctx).unwrap(), module, late, early, ctx }
     }

@@ -63,7 +63,7 @@ class CudaNotices(unittest.TestCase):
 
     def test_kernel_files_that_name_a_cuda_header_carry_the_notices(self):
         seen = 0
-        for p in sorted(glob.glob(os.path.join(ROOT, "kernels", "*"))):
+        for p in sorted(filter(os.path.isfile, glob.glob(os.path.join(ROOT, "kernels", "**"), recursive=True))):
             n = notices(p)
             for part in PARTS:
                 self.assertLessEqual(set(n[part]), self.want[part], f"{p}: {part}")

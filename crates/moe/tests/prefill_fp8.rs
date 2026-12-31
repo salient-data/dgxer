@@ -93,7 +93,7 @@ fn bf16s(b: &DeviceBuffer<u16>, n: usize) -> Vec<f32> {
 
 fn check(f: Fixture) {
     let ctx = Context::new(0).unwrap();
-    let module = Module::load(&ctx, dgx_kernels::FATBIN).unwrap();
+    let module = Module::load(&ctx, dgx_kernels::under_test().image()).unwrap();
     let pk = PrefillKernels::load(&module).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     let index = CheckpointIndex::open(&default_checkpoint_dir().unwrap()).unwrap();

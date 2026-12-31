@@ -590,14 +590,14 @@ fn run_context_poisoned(env: &Ctx, case: &CtxCase, mode: Attend, poison: bool, c
     };
     let np = if let Attend::Pieces(np) = mode { np } else { 1 };
     let (attend, attend_smem) = match (case.kv16, np) {
-        (true, _) if matches!(mode, Attend::Gs(_)) => (names::QSA_ATTEND_KV16_GS, dgx_kernels::CEILING.attend_kv16_smem),
-        (false, _) if matches!(mode, Attend::Gs(_)) => (names::QSA_ATTEND_KV8_GS, dgx_kernels::CEILING.attend_kv8_smem),
-        (true, 1) => (names::QSA_ATTEND_KV16, dgx_kernels::CEILING.attend_kv16_smem),
-        (false, 1) => (names::QSA_ATTEND_KV8, dgx_kernels::CEILING.attend_kv8_smem),
-        (true, 2) => (names::QSA_ATTEND_KV16_P2, dgx_kernels::CEILING.attend_kv16_smem),
-        (false, 2) => (names::QSA_ATTEND_KV8_P2, dgx_kernels::CEILING.attend_kv8_smem),
-        (true, _) => (names::QSA_ATTEND_KV16_P4, dgx_kernels::CEILING.attend_kv16_smem),
-        (false, _) => (names::QSA_ATTEND_KV8_P4, dgx_kernels::CEILING.attend_kv8_smem),
+        (true, _) if matches!(mode, Attend::Gs(_)) => (names::QSA_ATTEND_KV16_GS, dgx_kernels::under_test().attend_kv16_smem),
+        (false, _) if matches!(mode, Attend::Gs(_)) => (names::QSA_ATTEND_KV8_GS, dgx_kernels::under_test().attend_kv8_smem),
+        (true, 1) => (names::QSA_ATTEND_KV16, dgx_kernels::under_test().attend_kv16_smem),
+        (false, 1) => (names::QSA_ATTEND_KV8, dgx_kernels::under_test().attend_kv8_smem),
+        (true, 2) => (names::QSA_ATTEND_KV16_P2, dgx_kernels::under_test().attend_kv16_smem),
+        (false, 2) => (names::QSA_ATTEND_KV8_P2, dgx_kernels::under_test().attend_kv8_smem),
+        (true, _) => (names::QSA_ATTEND_KV16_P4, dgx_kernels::under_test().attend_kv16_smem),
+        (false, _) => (names::QSA_ATTEND_KV8_P4, dgx_kernels::under_test().attend_kv8_smem),
     };
     let dp = descs.device_ptr();
     let start = dgx_gpu::Event::new(ctx).unwrap();

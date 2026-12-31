@@ -488,6 +488,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dgx-muse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dgx-engine",
+ "dgx-gpu",
+ "dgx-kernels",
+ "dgx-loader",
+ "dgx-model",
+ "dgx-ple",
+ "dgx-sched",
+ "dgx-shapes",
+ "dgx-spec",
+]
+
+[[package]]
 name = "dgx-parity"
 version = "0.1.0"
 dependencies = [
@@ -530,6 +546,7 @@ dependencies = [
  "axum",
  "base64",
  "dgx-model",
+ "dgx-shapes",
  "gif",
  "http-body-util",
  "image-webp",
@@ -562,6 +579,7 @@ dependencies = [
  "dgx-loader",
  "dgx-model",
  "dgx-moe",
+ "dgx-muse",
  "dgx-ple",
  "dgx-sched",
  "dgx-server",

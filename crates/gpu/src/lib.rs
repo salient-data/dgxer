@@ -402,8 +402,13 @@ impl Stream {
         // SAFETY: the driver filled phGraph_out with `size` body graphs owned by the node.
         let bodies = unsafe {
             let out = params.__bindgen_anon_1.conditional.phGraph_out;
-            (0..size as usize).map(|i| BodyGraph { g: *out.add(i) }).collect()
+            (0..size as usize).map(|i| BodyGraph { g: *out.add(i) }).collect::<Vec<_>>()
         };
+        RECORDED.with_borrow_mut(|r| {
+            if let Some(r) = r {
+                r.extend(&bodies);
+            }
+        });
         cu!(cuStreamUpdateCaptureDependencies_v2(
             self.s,
             &mut node,
@@ -432,6 +437,19 @@ impl Stream {
         let mut g = ptr::null_mut();
         cu!(cuStreamEndCapture(self.s, &mut g))
     }
+}
+
+thread_local! {
+    static RECORDED: std::cell::RefCell<Option<Vec<BodyGraph>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For tests: runs `capture` and gives its graph with the bodies of all conditional nodes added meanwhile on this thread, in that
+/// order. The driver has no call that lists the bodies of a finished graph before CUDA 13.2. They live as long as the graph.
+pub fn with_bodies(capture: impl FnOnce() -> Result<Graph>) -> Result<(Graph, Vec<BodyGraph>)> {
+    RECORDED.set(Some(Vec::new()));
+    let g = capture();
+    let bodies = RECORDED.take().unwrap_or_default();
+    Ok((g?, bodies))
 }
 
 /// The type of a conditional graph node.

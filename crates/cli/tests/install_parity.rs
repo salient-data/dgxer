@@ -110,12 +110,23 @@ fn a_changed_map_is_caught() {
 fn install_bins_are_the_image_binaries() {
     // tools/install-bins.txt (what install.sh builds from this tree) names exactly the commands of
     // build_cmds(.., image = true) (what the release image ships), so the two install the same set of binaries.
-    let text = std::fs::read_to_string(format!("{ROOT}/tools/install-bins.txt")).unwrap();
-    let mut from_list: Vec<Vec<String>> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .map(|l| {
-            let w: Vec<&str> = l.split_whitespace().collect();
+    for family in dgx_cli::update::MODELS {
+        let own = format!("{ROOT}/tools/install-bins-{family}.txt");
+        let list = if std::path::Path::new(&own).is_file() { own } else { format!("{ROOT}/tools/install-bins.txt") };
+        install_bins_of(family, &std::fs::read_to_string(list).unwrap());
+    }
+}
+
+fn install_bins_of(family: &str, text: &str) {
+    let rows: Vec<Vec<&str>> = (text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))).map(|l| l.split_whitespace().collect()).collect();
+    // Installers of earlier releases read each line as four words.
+    assert!(rows.iter().all(|w| w.len() == 4), "{family}: {rows:?}");
+    let mut names: Vec<&str> = rows.iter().map(|w| w[3]).collect();
+    names.sort();
+    assert_eq!(names, ["dgx-serve", "dgx-serve-cuda", "dgx-weights", "dgxer"], "{family}");
+    let mut from_list: Vec<Vec<String>> = rows
+        .iter()
+        .map(|w| {
             let flag = match w[0] {
                 "bin" => "--bin",
                 "example" => "--example",
@@ -125,10 +136,10 @@ fn install_bins_are_the_image_binaries() {
         })
         .collect();
     let p = BuildPaths { repo: "/r".into(), target: "/r/t".into(), cargo_home: "/c".into(), rustup_home: "/u".into() };
-    let mut from_cli: Vec<Vec<String>> = build_cmds("qwen4", &p, true).unwrap().into_iter().map(|c| c.argv).collect();
+    let mut from_cli: Vec<Vec<String>> = build_cmds(family, &p, true).unwrap().into_iter().map(|c| c.argv).collect();
     from_list.sort();
     from_cli.sort();
-    assert_eq!(from_list, from_cli);
+    assert_eq!(from_list, from_cli, "{family}");
 }
 
 /// Every published release tag with the commit it points to in the public repository (salient-data/dgxer), read from
@@ -148,6 +159,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("v1.10", "592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f"),
     ("v1.11", "248c7682cd54588639f2f30bbb12e11ac7cd7003"),
     ("v1.12", "ae84916a1b45e6476e6b58bcddec8117182f6607"),
+    ("v1.12.2", "6cecea46b6487dceb9d446c4fbb67722d9c078b2"),
     ("v1.12.1", "ed6f87728e5ca40cfb9e510db146a37ec164ef67"),
 ];
 

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 pub const REPO_URL_DEFAULT: &str = "https://github.com/salient-data/dgxer.git";
 
 /// The models install.sh builds, in its order (the first one held is the default).
-pub const MODELS: &[&str] = &["qwen4", "qwen38"];
+pub const MODELS: &[&str] = &["qwen4", "qwen38", "muse"];
 
 /// The published installer, which a container install reads with curl (it does not ask for git on the host);
 /// `DGXER_INSTALLER_URL` replaces it.
@@ -123,13 +123,11 @@ impl Install {
     pub fn src(&self, dir: &str) -> PathBuf {
         self.share.join("versions").join(dir).join("src")
     }
-    /// install.sh's --model value for the models the current release holds.
-    pub fn model_arg(&self) -> &'static str {
-        match (self.models.iter().any(|m| m == "qwen4"), self.models.iter().any(|m| m == "qwen38")) {
-            (true, true) => "both",
-            (false, true) => "qwen38",
-            _ => "qwen4",
-        }
+    /// install.sh's --model value for the models the current release holds: their list, or `both` for the two that the word
+    /// means. Installers up to v1.12 know no list, and no other models.
+    pub fn model_arg(&self) -> String {
+        let list = self.models.join(",");
+        if list == "qwen4,qwen38" { "both".into() } else { list }
     }
     /// The dgxer binary the current release links as PREFIX/bin/dgxer.
     pub fn dgxer_bin(&self) -> PathBuf {
@@ -237,7 +235,7 @@ pub fn installer_args(inst: &Install, tag: &str, yes: bool, dry_run: bool) -> Ve
         // The image serves every model.
         Some(_) => a.push("--container".into()),
         // Nothing says "from source": install.sh keeps the kind of the install it finds.
-        None => a.extend(["--model".into(), inst.model_arg().into()]),
+        None => a.extend(["--model".into(), inst.model_arg()]),
     }
     if yes {
         a.push("--yes".into());
@@ -326,6 +324,10 @@ mod tests {
         assert_eq!(installer_args(&i, "v1.11", true, false), ["--version", "v1.11", "--prefix", &px, "--container", "--yes"]);
         let source = Install { image: None, current: "v1.10".into(), ..i };
         assert_eq!(installer_args(&source, "v1.11", false, true), ["--version", "v1.11", "--prefix", &px, "--model", "qwen4", "--dry-run"]);
+        let of = |models: &[&str]| Install { models: models.iter().map(|m| m.to_string()).collect(), ..source.clone() }.model_arg();
+        assert_eq!([of(&["qwen4"]), of(&["qwen38"]), of(&["muse"])], ["qwen4", "qwen38", "muse"]);
+        assert_eq!(of(&["qwen4", "qwen38"]), "both", "an installer up to v1.12 knows no list");
+        assert_eq!([of(&["qwen4", "muse"]), of(&["qwen4", "qwen38", "muse"])], ["qwen4,muse", "qwen4,qwen38,muse"]);
         assert_eq!(image_of(&v.join("v1.10")).unwrap(), None);
         // An IMAGE file that names a tag is refused: a tag can move.
         std::fs::write(v.join("v1.10-container/IMAGE"), "ghcr.io/x/dgxer:v1.10\n").unwrap();

@@ -35,6 +35,16 @@ fn compact_lines(context: Option<usize>) -> String {
     )
 }
 
+/// Where a client gets the server's API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Key {
+    /// The server asks for none.
+    None,
+    File(String),
+    /// The recipe holds the key itself (`serve.api_key`). It is a secret, so a block says where it stands and does not show it.
+    Recipe,
+}
+
 /// What a block needs to know about the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
@@ -44,8 +54,7 @@ pub struct Server {
     pub model: String,
     /// The longest prompt and answer together, in tokens (`max_model_len`). None: not known for the server that runs.
     pub context: Option<usize>,
-    /// None: the server asks for no key.
-    pub key_file: Option<String>,
+    pub key: Key,
 }
 
 impl Server {
@@ -56,16 +65,17 @@ impl Server {
 
     /// The key as a shell word; any word does for a server without one.
     fn key(&self) -> String {
-        match &self.key_file {
-            Some(f) => format!("\"$(cat {})\"", crate::plan::shell_quote(f)),
-            None => "none".into(),
+        match &self.key {
+            Key::File(f) => format!("\"$(cat {})\"", crate::plan::shell_quote(f)),
+            Key::Recipe => "'YOUR-KEY'".into(),
+            Key::None => "none".into(),
         }
     }
 
     /// The block for `tool`, one of [`TOOLS`].
     pub fn block(&self, tool: &str) -> Option<String> {
         let (url, model, key) = (self.url(), &self.model, self.key());
-        Some(match tool {
+        let block = match tool {
             "claude" => format!("export ANTHROPIC_BASE_URL={url}\nexport ANTHROPIC_API_KEY={key}\n{}claude\n", compact_lines(self.context)),
             "codex" => format!(
                 "# In ~/.codex/config.toml:\nmodel = \"{model}\"\nmodel_provider = \"dgxer\"\n\n[model_providers.dgxer]\nname = \"dgxer\"\nbase_url = \"{url}/v1\"\nenv_key = \"DGXER_KEY\"\nwire_api = \"responses\"\n\n# Then:\nexport DGXER_KEY={key}\ncodex\n"
@@ -74,16 +84,17 @@ impl Server {
                 "# In opencode.json:\n{{\n  \"provider\": {{\n    \"dgxer\": {{\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"options\": {{ \"baseURL\": \"{url}/v1\", \"apiKey\": \"{{env:DGXER_KEY}}\" }},\n      \"models\": {{ \"{model}\": {{}} }}\n    }}\n  }}\n}}\n\n# Then:\nexport DGXER_KEY={key}\nopencode --model dgxer/{model}\n"
             ),
             _ => return None,
-        })
+        };
+        Some(if self.key == Key::Recipe { format!("# The server asks for the key in its recipe (serve.api_key). Write it in the place of YOUR-KEY.\n{block}") } else { block })
     }
 
     /// A first request of the user's own. The key reaches curl on standard input, so it is in no command line.
     pub fn first_request(&self) -> String {
         let body = "'{\"model\": \"dgxer\", \"max_tokens\": 2048, \"messages\": [{\"role\": \"user\", \"content\": \"Say hello.\"}]}'";
         let url = format!("{}/v1/chat/completions", self.url());
-        match &self.key_file {
-            Some(f) => format!("printf 'header = \"Authorization: Bearer %s\"\\n' \"$(cat {})\" | curl -sS -K - {url} -H 'content-type: application/json' -d {body}", crate::plan::shell_quote(f)),
-            None => format!("curl -sS {url} -H 'content-type: application/json' -d {body}"),
+        match &self.key {
+            Key::File(_) | Key::Recipe => format!("printf 'header = \"Authorization: Bearer %s\"\\n' {} | curl -sS -K - {url} -H 'content-type: application/json' -d {body}", self.key()),
+            Key::None => format!("curl -sS {url} -H 'content-type: application/json' -d {body}"),
         }
     }
 }
@@ -99,7 +110,7 @@ mod tests {
     use super::*;
 
     fn server(key: Option<&str>) -> Server {
-        Server { host: "0.0.0.0".into(), port: 8100, model: "qwen4-35b-nvidia".into(), context: Some(DEFAULT_CONTEXT), key_file: key.map(String::from) }
+        Server { host: "0.0.0.0".into(), port: 8100, model: "qwen4-35b-nvidia".into(), context: Some(DEFAULT_CONTEXT), key: key.map_or(Key::None, |k| Key::File(k.into())) }
     }
 
     #[test]
@@ -145,6 +156,16 @@ mod tests {
         let json = oc.split("# Then:").next().unwrap().trim_start_matches("# In opencode.json:\n");
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         assert!(v["provider"]["dgxer"]["models"]["qwen4-35b-nvidia"].is_object());
+    }
+
+    #[test]
+    fn a_key_in_the_recipe_is_named_and_not_taken_for_none() {
+        let s = Server { key: Key::Recipe, ..server(None) };
+        for (t, _) in TOOLS {
+            let b = s.block(t).unwrap();
+            assert!(b.starts_with("# The server asks for the key in its recipe (serve.api_key).") && b.contains("='YOUR-KEY'\n") && !b.contains("=none"), "{b}");
+        }
+        assert!(s.first_request().contains("Bearer %s\"\\n' 'YOUR-KEY' | curl"), "{}", s.first_request());
     }
 
     #[test]
