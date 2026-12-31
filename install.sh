@@ -51,12 +51,13 @@
 repo_url_default() { echo https://github.com/salient-data/dgxer.git; }
 
 # The newest release this script installs by default.
-default_version() { echo v1.12.2; }
+default_version() { echo v1.13; }
 
 # The commit each release tag must point to. The script refuses a tag it does not list, and a tag whose commit
 # differs. A release adds its line here after it is tagged (the tagged tree cannot contain its own commit).
 pinned_sha() {
 	case "$1" in
+	v1.13) echo 872874a33b16a939ed6f1af2df7f2e7de9518fed ;;
 	v1.12.2) echo 6cecea46b6487dceb9d446c4fbb67722d9c078b2 ;;
 	v1.12.1) echo ed6f87728e5ca40cfb9e510db146a37ec164ef67 ;;
 	v1.12) echo ae84916a1b45e6476e6b58bcddec8117182f6607 ;;
@@ -84,6 +85,7 @@ image_repo_default() { echo ghcr.io/salient-data/dgxer; }
 # dgxer command does not know them.
 pinned_digest() {
 	case "$1" in
+	v1.13) echo sha256:67c537af061611255e994f777537a578b596a1307ce3f7038632da0d6afb7f5a ;;
 	v1.12.2) echo sha256:cd0ac8499587f56859a1e13ea58708302bcced4d9233ac1e1518246e8ce643e1 ;;
 	v1.12.1) echo sha256:cd06a850746807aa2998475e17725f46a29232dfd2d58e7540125623648ae1e1 ;;
 	v1.12) echo sha256:a7c552bee213cc2599b12b084fad4643b1822baca62fcb61d91d49d57b4cc862 ;;
@@ -1051,7 +1053,7 @@ main() {
 	case " $MODELS " in
 	*" muse "*) version_ge "${VERSION#v}" "$MUSE_SINCE" || die "release $VERSION has no muse: it came with v$MUSE_SINCE (--model $MODEL)" ;;
 	esac
-	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.12.2 v1.12.1 v1.12 v1.11 v1.10 v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1"
+	SHA=$(pinned_sha "$VERSION") || die "this script does not know release $VERSION; get the newest install.sh, or pick one of: v1.13 v1.12.2 v1.12.1 v1.12 v1.11 v1.10 v1.9 v1.8 v1.7 v1.6 v1.5 v1.4 v1.3 v1.2 v1.1.1 v1.1"
 	if [ "$KIND" = container ]; then
 		main_container
 	else
