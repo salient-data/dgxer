@@ -842,7 +842,7 @@ impl Engine {
     pub fn debug_places(&mut self, blocks: &[(usize, usize, u32)], places: usize) -> Result<Drafted> {
         let turn = self.decode.turn.device_ptr();
         let d = self.drafter.as_mut().ok_or_else(|| Error::Other("the engine has no drafter".into()))?;
-        d.pass.put(&self.stream, blocks)?;
+        d.pass.put(&self.stream, blocks, d.rings.count())?;
         d.pass.run(&self.stream, &self.plan, &d.weighed, turn, &d.rings, blocks.len(), places)?;
         self.stream.synchronize()?;
         let n = blocks.len() * places;

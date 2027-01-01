@@ -340,13 +340,15 @@ impl Scheduler {
                         || (self.cache.completions() > self.prompts.len() && self.cache.evict_snapshot(&mut self.pages, &mut self.snaps))
                 } else if self.retention == Retention::Recent2 {
                     // Unprotected holders first; anything else only for this prompt's deepest boundary (k == 0), never
-                    // for its interior ones: an interior boundary of a running lane, then a protected holder: the
-                    // session's own oldest, or the cheapest of the others, or, when only common beginnings are left,
-                    // the least recently used.
+                    // for its interior ones: an interior boundary of a running lane that no other prompt shares, then a
+                    // protected holder: the session's own oldest, or the cheapest of the others; then the end of a
+                    // beginning that running prompts share, and, when only cached common beginnings are left, the least
+                    // recently used.
                     self.cache.evict_unprotected(RECENT_KEEP, &spare, &mut self.pages, &mut self.snaps)
                         || (k == 0
-                            && (Self::take_interior(&mut self.taken, &self.prompts, prompt, |l| Self::runs(&self.lanes, l), true).map(|s| self.snaps.release(s)).is_some()
-                                || self.cache.evict_protected(RECENT_KEEP, prompt, 0, &mut self.pages, &mut self.snaps)
+                            && (Self::take_interior(&mut self.taken, &self.prompts, prompt, |l| Self::runs(&self.lanes, l), false).map(|s| self.snaps.release(s)).is_some()
+                                || self.cache.evict_protected(RECENT_KEEP, prompt, 0, &spare, &mut self.pages, &mut self.snaps)
+                                || Self::take_interior(&mut self.taken, &self.prompts, prompt, |l| Self::runs(&self.lanes, l), true).map(|s| self.snaps.release(s)).is_some()
                                 || self.cache.evict_snapshot(&mut self.pages, &mut self.snaps)))
                 } else {
                     self.cache.evict_snapshot(&mut self.pages, &mut self.snaps)
@@ -377,7 +379,7 @@ impl Scheduler {
     /// admitted meanwhile got no boundary at all, and its session's next turn read the whole prompt again: seen with
     /// eight sessions of 261,000 tokens and 16 slots. A lane that is still prefilling keeps its slots, because its pass
     /// has yet to fill them. The last boundary of a beginning that another lane's prompt, or `new`, shares goes only
-    /// with `any`, and when nothing else can: a new session with that beginning restores there. `lanes_of` says which lanes
+    /// with `any`, which callers ask for after the cache's protected holders: a new session with that beginning restores there. `lanes_of` says which lanes
     /// may give one. None if they have none to give.
     fn take_interior(taken: &mut [Vec<(usize, u32)>], prompts: &[Vec<u32>], new: &[u32], lanes_of: impl Fn(usize) -> bool, any: bool) -> Option<u32> {
         let mut best = None;
@@ -443,8 +445,8 @@ impl Scheduler {
     /// gives up its oldest if it has [`RECENT_KEEP`]: the boundaries that this lane's prefill took count too, as the
     /// newest, and an interior one of them goes when no cached one can, but not the end of a beginning that others
     /// share: then one that another running lane can spare goes, or the turn is not cached. Else an interior boundary of a running lane goes
-    /// ([`take_interior`](Self::take_interior)), and then the cheapest of the other sessions
-    /// ([`PrefixCache::evict_protected`]).
+    /// ([`take_interior`](Self::take_interior)), then the cheapest of the other sessions
+    /// ([`PrefixCache::evict_protected`]), and last the end of a beginning that running prompts share.
     pub fn alloc_turn_snapshot(&mut self, lane: usize, committed: &[u32]) -> Option<u32> {
         if !self.cache.takes_completion(committed) {
             return None;
@@ -467,11 +469,12 @@ impl Scheduler {
                 if taken.len() > 1 { None } else { taken.pop().map(|t| t.1) }
             });
         }
-        if let Some(slot) = Self::take_interior(&mut self.taken, &self.prompts, &[], runs, true) {
+        if let Some(slot) = Self::take_interior(&mut self.taken, &self.prompts, &[], runs, false) {
             return Some(slot);
         }
-        if !self.cache.evict_protected(RECENT_KEEP, own, n, &mut self.pages, &mut self.snaps) {
-            return None;
+        let spare = self.cache.ends_shared_with(&self.prompts);
+        if !self.cache.evict_protected(RECENT_KEEP, own, n, &spare, &mut self.pages, &mut self.snaps) {
+            return Self::take_interior(&mut self.taken, &self.prompts, &[], |l| Self::runs(&self.lanes, l), true);
         }
         self.snaps.alloc()
     }

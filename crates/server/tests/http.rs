@@ -997,6 +997,65 @@ async fn json_schema_response_format_is_enforced() {
     }
 }
 
+/// A structured-output field that cannot be applied is a 400 that names it; before, the client got free text and status 200.
+#[tokio::test]
+async fn a_structured_output_field_is_applied_or_refused() {
+    let Some(f) = fixture_script("free text") else { return eprintln!("no checkpoint; skipped") };
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "additionalProperties": false});
+    let ask = |path: &str, more: &Value| {
+        let base = if path == "/v1/completions" { json!({"prompt": "x", "max_tokens": 60}) } else { json!({"messages": user("x"), "max_tokens": 60, "chat_template_kwargs": {"enable_thinking": false}}) };
+        merged(base, more.clone())
+    };
+    let refused = [
+        (json!({"guided_regex": ["a", "b"]}), "guided_regex must be a string"),
+        (json!({"guided_grammar": {"a": 1}}), "guided_grammar must be a string"),
+        (json!({"guided_choice": "yes"}), "guided_choice must be a list of strings"),
+        (json!({"guided_choice": ["yes", 1]}), "guided_choice must be a list of strings"),
+        (json!({"guided_choice": []}), "guided_choice must be a list of strings"),
+        (json!({"guided_json": 5}), "guided_json must be a JSON schema"),
+        (json!({"guided_json": "[1]"}), "guided_json must be a JSON schema"),
+        (json!({"structured_outputs": "json"}), "structured_outputs must be an object"),
+        (json!({"structured_outputs": {"regex": 1}}), "structured_outputs.regex must be a string"),
+        (json!({"structured_outputs": {"json_object": "yes"}}), "structured_outputs.json_object must be true or false"),
+        (json!({"structured_outputs": {"structural_tag": "{}"}}), "structured_outputs.structural_tag is not supported"),
+        (json!({"structured_outputs": {"jsn": schema}}), "structured_outputs.jsn is not supported"),
+        (json!({"response_format": "json_object"}), "response_format must be an object"),
+        (json!({"response_format": {}}), "response_format must be an object"),
+        (json!({"response_format": {"type": "json_schema"}}), "response_format.json_schema.schema"),
+        (json!({"response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": "x"}}}), "response_format.json_schema.schema"),
+    ];
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        for (more, needle) in &refused {
+            let (s, r) = post(&f.app, path, ask(path, more)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{path} {more}: {r}");
+            assert!(r["error"]["message"].as_str().unwrap().contains(needle), "{path} {more}: {r}");
+        }
+    }
+    // Applied: the text begins as the constraint says, and not with the script's words.
+    let reply = async |more: Value| {
+        let (s, r) = post(&f.app, "/v1/completions", ask("/v1/completions", &more)).await;
+        assert_eq!(s, StatusCode::OK, "{more}: {r}");
+        r["choices"][0]["text"].as_str().unwrap().trim_start().to_string()
+    };
+    for more in [
+        json!({"response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": schema}}}),
+        json!({"response_format": {"type": "json_schema", "name": "s", "schema": schema}}),
+        json!({"structured_outputs": {"json": schema, "regex": null, "disable_any_whitespace": true, "disable_additional_properties": false}}),
+        json!({"structured_outputs": {"json": null}, "guided_json": schema.to_string()}),
+    ] {
+        let t = reply(more.clone()).await;
+        assert!(t.starts_with('{') && t[1..].trim_start().starts_with("\"n\""), "{more}: {t:?}");
+    }
+    assert!(reply(json!({"structured_outputs": {"json_object": true}})).await.starts_with('{'));
+    for more in [json!({"guided_choice": ["yes", "no"]}), json!({"structured_outputs": {"choice": ["yes", "no"]}})] {
+        let t = reply(more.clone()).await;
+        assert!(t == "yes" || t == "no", "{more}: {t:?}");
+    }
+    for more in [json!({}), json!({"response_format": null}), json!({"response_format": {"type": "text"}}), json!({"structured_outputs": null}), json!({"structured_outputs": {}}), json!({"structured_outputs": {"json_object": false}})] {
+        assert_eq!(reply(more.clone()).await, "free text", "{more}");
+    }
+}
+
 #[tokio::test]
 async fn an_over_limit_grammar_is_a_400_that_says_how_to_fix_it() {
     // A reference chain one past the limit (a chain of rules: start, then r0 -> r1 -> ...; 1,000 rules
@@ -1237,7 +1296,11 @@ async fn bodies_over_the_limit_get_a_json_413_on_every_route() {
         };
         let (s, r) = post(&app, path, body).await;
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {r}");
-        assert_eq!(r["error"]["code"], 413, "{path}: {r}");
+        if path == "/v1/messages" {
+            assert_eq!((&r["type"], &r["error"]["type"]), (&json!("error"), &json!("request_too_large")), "{path}: {r}");
+        } else {
+            assert_eq!(r["error"]["code"], 413, "{path}: {r}");
+        }
         assert!(r["error"]["message"].as_str().unwrap().contains("1048576 bytes"), "{path}: {r}");
     }
 }
@@ -1524,6 +1587,33 @@ async fn streamed_logprobs_leave_out_hidden_reasoning() {
     assert_eq!(seen(&entries), want, "reasoning shown: an entry for every token");
 }
 
+/// A call inside the thinking does not end it: the model thinks on until `</think>`. With `include_reasoning` false that
+/// text is nowhere in the response either, and a stop string in it does not end the answer.
+#[cfg(not(dgx_muse))]
+#[tokio::test]
+async fn the_thinking_behind_a_call_stays_hidden() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let script = tok.encode("First.<tool_call>\n<function=f>\n</function>\n</tool_call>SECRETWORD and HALT here.</think>\n\nThe answer is 156.");
+    let f = fixture(&d, &tok, MockMode::Script(Arc::new(move |_p: &[u32]| script.clone())), 0).unwrap();
+    for stream in [false, true] {
+        let body = |include: bool, stop: Value| {
+            json!({"messages": user("x"), "stream": stream, "max_tokens": 200, "logprobs": true, "top_logprobs": 0, "stop": stop, "include_reasoning": include,
+                   "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}], "chat_template_kwargs": {"enable_thinking": true}})
+        };
+        let text = |r: &ChatReply| r.entries.iter().map(|e| e["token"].as_str().unwrap()).collect::<String>();
+        let r = chat_once(&f.app, body(false, Value::Null), "hidden").await;
+        assert!(!r.raw.contains("SECRET") && !text(&r).contains("SECRET"), "stream {stream}: {}", r.raw);
+        assert!(text(&r).contains("The answer is 156.") && r.content.contains("The answer is 156."), "stream {stream}: {}", r.raw);
+        let r = chat_once(&f.app, body(true, Value::Null), "shown").await;
+        assert!(text(&r).contains("SECRET") && r.reasoning.contains("SECRETWORD and HALT here."), "stream {stream}: {}", r.raw);
+        let r = chat_once(&f.app, body(true, json!("HALT")), "stop").await;
+        assert!(r.content.contains("The answer is 156."), "stream {stream}: {}", r.raw);
+        let r = chat_once(&f.app, body(true, json!("answer")), "stop in the answer").await;
+        assert!(r.content.trim() == "The", "stream {stream}: {}", r.raw);
+    }
+}
+
 /// What a chat response carries, streamed or not: the logprobs entries in order, the body text, the content and
 /// reasoning text, and the finish reason.
 struct ChatReply {
@@ -1739,6 +1829,88 @@ async fn malformed_tool_input_is_a_400() {
         "tools": [{"name": "f", "input_schema": {"type": "object"}}]});
     let (s, r) = post(&f.app, "/v1/messages", bad).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+}
+
+/// Qwen4 shows a tool without a `function` object to the model as a function. Then the types of its arguments, a choice by
+/// name and `required` work as with the usual form, and the prompt is the same.
+#[tokio::test]
+async fn qwen4_a_bare_tool_works_like_a_wrapped_one() {
+    let call = "<tool_call>\n<function=f>\n<parameter=count>\n5\n</parameter>\n</function>\n</tool_call>";
+    let Some(f) = fixture_script(call) else { return eprintln!("no checkpoint; skipped") };
+    if !common::qwen4(&ckpt().unwrap()) {
+        return eprintln!("a rule of Qwen4's encoder; skipped");
+    }
+    let bare = json!({"name": "f", "description": "d", "parameters": {"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]}});
+    let wrapped = json!({"type": "function", "function": bare});
+    for choice in [json!("auto"), json!("required"), json!({"type": "function", "function": {"name": "f"}})] {
+        let mut calls = Vec::new();
+        for tool in [&bare, &wrapped] {
+            let body = json!({"messages": user("x"), "max_tokens": 200, "tools": [tool], "tool_choice": choice, "chat_template_kwargs": {"enable_thinking": false}});
+            let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+            assert_eq!(s, StatusCode::OK, "{choice}: {r}");
+            let c = &r["choices"][0]["message"]["tool_calls"][0]["function"];
+            assert_eq!(c["name"], "f", "{choice}: {r}");
+            calls.push((c["arguments"].clone(), r["usage"]["prompt_tokens"].clone()));
+        }
+        assert_eq!(calls[0], calls[1], "{choice}");
+        assert!(choice != "auto" || calls[0].0 == "{\"count\": 5}", "{:?}", calls[0]);
+    }
+}
+
+/// `temperature`, `top_p` and `min_p` of a wrong type or range are a 400 that names the field, on every route that reads them.
+#[tokio::test]
+async fn sampling_numbers_are_validated() {
+    let Some(f) = fixture_script("ok") else { return eprintln!("no checkpoint; skipped") };
+    let base = |path: &str| match path {
+        "/v1/completions" => json!({"prompt": "x", "max_tokens": 4}),
+        "/v1/messages" => json!({"model": "m", "messages": user("x"), "max_tokens": 4}),
+        "/v1/responses" => json!({"input": "x", "max_output_tokens": 4}),
+        _ => json!({"messages": user("x"), "max_tokens": 4}),
+    };
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"] {
+        let mut cases = vec![("temperature", json!("0.2"), false), ("temperature", json!(-1), false), ("temperature", json!(1e300), false), ("temperature", json!([1]), false)];
+        cases.extend([("top_p", json!("0.9"), false), ("top_p", json!(7), false), ("top_p", json!(-0.1), false), ("top_p", json!(true), false)]);
+        cases.extend([("temperature", json!(0), true), ("temperature", json!(2.5), true), ("temperature", json!(null), true), ("top_p", json!(0), true), ("top_p", json!(1), true), ("top_p", json!(null), true)]);
+        if path.ends_with("completions") {
+            cases.extend([("min_p", json!("0.1"), false), ("min_p", json!(2), false), ("min_p", json!(0.1), true)]);
+        }
+        for (key, v, ok) in cases {
+            let mut body = base(path);
+            body[key] = v.clone();
+            let (s, r) = post(&f.app, path, body).await;
+            assert_eq!(s, if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST }, "{path} {key} {v}: {r}");
+            assert!(ok || r["error"]["message"].as_str().unwrap().contains(&format!("{key} must be a number")), "{path} {key} {v}: {r}");
+        }
+    }
+}
+
+/// An answer that begins with an indented line keeps the indentation on every route, streamed or not.
+#[tokio::test]
+async fn the_indentation_of_the_first_line_stays() {
+    for thinks in [false, true] {
+        let reply = if thinks { turn("plan", "\n\n    return x") } else { "    return x".to_string() };
+        let Some(f) = fixture_script(&reply) else { return eprintln!("no checkpoint; skipped") };
+        if cfg!(dgx_muse) {
+            return eprintln!("Muse's text goes through as written; skipped");
+        }
+        let effort = if thinks { "high" } else { "none" };
+        for stream in [false, true] {
+            let messages = json!({"model": "m", "messages": user("x"), "max_tokens": 60, "stream": stream, "thinking": {"type": if thinks { "adaptive" } else { "disabled" }}});
+            let responses = json!({"input": "x", "max_output_tokens": 60, "stream": stream, "reasoning": {"effort": effort}});
+            for (path, body) in [("/v1/messages", messages), ("/v1/responses", responses)] {
+                let (s, r) = post(&f.app, path, body).await;
+                assert_eq!(s, StatusCode::OK, "{path}: {r}");
+                let text: String = if stream {
+                    events(r).iter().filter(|e| e["delta"]["type"] == "text_delta" || e["type"] == "response.output_text.delta").map(|e| e["delta"]["text"].as_str().or(e["delta"].as_str()).unwrap().to_string()).collect()
+                } else if path == "/v1/messages" {
+                    r["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect::<String>()
+                } else {
+                    r["output"].as_array().unwrap().iter().filter(|i| i["type"] == "message").map(|i| i["content"][0]["text"].as_str().unwrap()).collect()
+                };
+                assert_eq!(text, "    return x", "{path} thinks {thinks} stream {stream}");
+            }
+        }
+    }
 }
 
 /// The counters of the prefix cache are the sums of what the answers' usage said, on every route, streamed or not.

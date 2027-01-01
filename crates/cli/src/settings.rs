@@ -2,14 +2,12 @@
 //! to that binary: the table itself, and `--config FILE --print-config` to check a resolved `[serve]` table with
 //! the binary's own rules.
 
-use crate::plan;
+use crate::{native, plan};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 /// The `--settings-json` layout version this crate reads.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -18,53 +16,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// once; the first run after an install also reads the binary from disk. `dgxer start` holds its start lock meanwhile.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 
-/// `cmd`'s output, as [`Command::output`] gives it, or an error that names `bin` and `what` when it has not ended and
-/// closed its output within `limit`. The process is killed then; a program that it started itself is not.
+/// `cmd`'s output, or an error that names `bin` and `what` when it does not answer within `limit` ([`native::output_within`]).
 fn answer_within(cmd: &mut Command, bin: &Path, what: &str, limit: Duration) -> Result<Output> {
-    let end = Instant::now() + limit;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {} {what}", bin.display()))?;
-    let (tx, rx) = mpsc::channel();
-    // One reader for each pipe, so that a full pipe never stops the process. They are not joined: a pipe that another
-    // program still holds would keep them.
-    let pipes: [Option<Box<dyn Read + Send>>; 2] = [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
-    for (i, p) in pipes.into_iter().enumerate() {
-        let (tx, mut p) = (tx.clone(), p.expect("a piped stream"));
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let r = p.read_to_end(&mut b).map(|_| b);
-            let _ = tx.send((i, r));
-        });
-    }
-    let mut got = [Vec::new(), Vec::new()];
-    for _ in 0..2 {
-        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            Ok((i, r)) => got[i] = r.with_context(|| format!("reading the output of {} {what}", bin.display()))?,
-            Err(_) => return Err(no_answer(&mut child, bin, what, limit)),
-        }
-    }
-    // Both pipes are closed; the exit follows at once, except in a process that closed them itself and goes on.
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
-        if Instant::now() >= end {
-            return Err(no_answer(&mut child, bin, what, limit));
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    };
-    let [stdout, stderr] = got;
-    Ok(Output { status, stdout, stderr })
-}
-
-fn no_answer(child: &mut Child, bin: &Path, what: &str, limit: Duration) -> anyhow::Error {
-    let _ = child.kill();
-    let _ = child.wait();
-    anyhow!("{} did not answer {what} within {} s: is it dgxer's serve binary?", bin.display(), limit.as_secs_f32())
+    native::output_within(cmd, limit)
+        .with_context(|| format!("running {} {what}", bin.display()))?
+        .ok_or_else(|| anyhow!("{} did not answer {what} within {} s: is it dgxer's serve binary?", bin.display(), limit.as_secs_f32()))
 }
 
 /// A setting's value type, as `--settings-json` writes it.
@@ -363,6 +319,64 @@ pub fn print_config_in_image(image: &str, family: &str, file: &Path) -> Result<V
     printed_by(Command::new(&c.argv[0]).args(&c.argv[1..]), Path::new(image))
 }
 
+/// What a server says of its memory before a start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Memory {
+    /// The start fits, or the server is of a release that does not say.
+    Fits,
+    /// The start goes on, with too little memory or with little left; the text can have several lines.
+    Tight(String),
+    /// The server would refuse, with the ways to get room.
+    Refuses(String),
+    /// The settings are good and the question about the memory failed.
+    Unknown(String),
+}
+
+/// The settings that a server prints, and what it says of its memory, asked in one run. `ask(true)` runs the server with
+/// `--check-memory --print-config`, `ask(false)` with `--print-config` alone. An error is the server's refusal of the settings.
+pub fn ask_before_start(server: &str, ask: &dyn Fn(bool) -> Result<Output>) -> Result<(Vec<Printed>, Memory)> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let both = ask(true)?;
+    if both.status.success() {
+        let out = text(&both.stdout);
+        let memory = match (plan::memory_refusal(&out), plan::memory_note(&out)) {
+            (Some(why), _) => Memory::Refuses(why),
+            (None, Some(note)) => Memory::Tight(note),
+            (None, None) => Memory::Fits,
+        };
+        return Ok((parse_print_config(&out), memory));
+    }
+    // Which of the two failed? The settings alone say it.
+    let alone = ask(false)?;
+    if !alone.status.success() {
+        bail!("{server} rejects the settings: {}", text(&alone.stderr).trim());
+    }
+    Ok((parse_print_config(&text(&alone.stdout)), Memory::Unknown(plan::memory_check_failure(&text(&both.stderr)))))
+}
+
+/// [`ask_before_start`] of the serve binary `bin` with the config file `config`, with exactly the environment `env`.
+pub fn ask_binary(bin: &Path, config: &str, env: &[(String, String)]) -> Result<(Vec<Printed>, Memory)> {
+    ask_before_start(&bin.display().to_string(), &|memory| {
+        let mut cmd = Command::new(bin);
+        cmd.env_clear().env("CUDA_VISIBLE_DEVICES", "").args(["--config", config]);
+        cmd.args(memory.then_some("--check-memory")).arg("--print-config").envs(env.iter().cloned());
+        answer_within(&mut cmd, bin, "--print-config", ANSWER_LIMIT)
+    })
+}
+
+/// [`ask_before_start`] of the server in `image`, by the start plan's check command `check`, which ends in `--print-config`.
+pub fn ask_image(image: &str, check: &plan::Cmd) -> Result<(Vec<Printed>, Memory)> {
+    ask_before_start(&format!("{image}'s server"), &|memory| {
+        let (last, front) = check.argv[1..].split_last().context("an empty check command")?;
+        let mut cmd = Command::new(&check.argv[0]);
+        cmd.args(front).args(memory.then_some("--check-memory")).arg(last);
+        let limit = crate::native::CHECK_LIMIT;
+        crate::native::output_within(&mut cmd, limit)
+            .context("running docker for the settings check")?
+            .ok_or_else(|| anyhow!("docker did not finish the settings check within {} s; no server was started", limit.as_secs()))
+    })
+}
+
 fn printed_by(cmd: &mut Command, bin: &Path) -> Result<Vec<Printed>> {
     let out = answer_within(cmd, bin, "--print-config", ANSWER_LIMIT)?;
     if !out.status.success() {
@@ -374,6 +388,35 @@ fn printed_by(cmd: &mut Command, bin: &Path) -> Result<Vec<Printed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server's answer: its exit code and what it wrote.
+    fn answer(code: i32, out: &str, err: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt as _;
+        Output { status: std::process::ExitStatus::from_raw(code << 8), stdout: out.into(), stderr: err.into() }
+    }
+
+    #[test]
+    fn the_question_before_a_start_tells_settings_from_memory() {
+        const SET: &str = "port = 8000 # default\n";
+        let ask = |both: Output, alone: Option<Output>| ask_before_start("the server", &move |memory| Ok(if memory { both.clone() } else { alone.clone().expect("no second run") }));
+        let port = |p: &[Printed]| p[0].value.clone();
+        // An older server prints its settings and nothing of its memory.
+        for (more, memory) in [
+            ("", Memory::Fits),
+            ("memory_needed_bytes = 5\n", Memory::Fits),
+            ("memory_needed_bytes = 5\nmemory_note = little is left\n", Memory::Tight("little is left".into())),
+            ("memory_refusal = too much\nmemory_refusal = close programs\n", Memory::Refuses("too much\nclose programs".into())),
+        ] {
+            let (p, m) = ask(answer(0, &format!("{SET}{more}"), ""), None).unwrap();
+            assert_eq!((port(&p).as_deref(), p.len(), m), (Some("8000"), 1, memory), "{more}");
+        }
+        // The question about the memory failed, the settings are good: the start goes on.
+        let (p, m) = ask(answer(1, SET, "loading\nError: no config.json"), Some(answer(0, SET, ""))).unwrap();
+        assert_eq!((port(&p).as_deref(), m), (Some("8000"), Memory::Unknown("Error: no config.json".into())));
+        // Both fail: the settings are the reason.
+        let e = ask(answer(1, "", "Error: lanes"), Some(answer(1, "", "Error: lanes is 0\n"))).unwrap_err().to_string();
+        assert_eq!(e, "the server rejects the settings: Error: lanes is 0");
+    }
 
     const SAMPLE: &str = r#"{
       "version": 1, "family": "qwen4",

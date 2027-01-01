@@ -123,6 +123,11 @@ const fn float(min: f64, max: f64) -> Kind {
 }
 
 const BIG: i64 = i64::MAX;
+/// The largest `kv_tokens` and `snapshots`. Both are far more than a machine has memory for, so the check at the start
+/// refuses much smaller ones. They keep the page numbers within the 32 bits that the scheduler and the page tables have.
+/// `snapshots` is not limited to the 1,024 of a Muse server: on Qwen4 these take about 34 GB, which can fit.
+pub(crate) const MOST_KV_TOKENS: i64 = 1 << 36;
+pub(crate) const MOST_SNAPSHOTS: i64 = 1 << 16;
 const B: Lands = Lands::Binary;
 const E: Lands = Lands::Env;
 
@@ -230,8 +235,8 @@ pub static SETTINGS: &[Setting] = &[
     row("vision_steps_per_round", int(1, 4), if dgx_shapes::IS_QWEN4 { "2" } else { "1" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Steps of the vision tower queued beside each decode round while a picture is read. More steps read a picture sooner and slow running answers meanwhile. No effect while nothing decodes and no prompt is read. Default 2 on Qwen4 builds, 1 on the others."),
     // ── scheduler and admission ──
     row("lanes", int(1, 64), "8", B, "crates/serving/src/bin/dgx-serve-cuda.rs:107 (main)", "Concurrent sequences (at most MAX_LANES, 64)."),
-    row("snapshots", int(0, BIG), if dgx_shapes::IS_MUSE { "32" } else { "16" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:108 (main)", "Prefix-cache snapshot slots: about 59 MB each on Qwen3.8, 33 MB on Qwen4, 126 MB on Muse. Default 32 on Muse builds, 16 on the others."),
-    row("kv_tokens", int(0, BIG), "600000", B, "crates/serving/src/bin/dgx-serve-cuda.rs:109 (main)", "KV page pool shared by the lanes, in tokens (at least one lane's context)."),
+    row("snapshots", int(0, MOST_SNAPSHOTS), if dgx_shapes::IS_MUSE { "32" } else { "16" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:108 (main)", "Prefix-cache snapshot slots: about 59 MB each on Qwen3.8, 33 MB on Qwen4, 126 MB on Muse. Default 32 on Muse builds, 16 on the others."),
+    row("kv_tokens", int(0, MOST_KV_TOKENS), "600000", B, "crates/serving/src/bin/dgx-serve-cuda.rs:109 (main)", "KV page pool shared by the lanes, in tokens (at least one lane's context)."),
     row("pass_rows", int(dgx_sched::SNAP_EVERY as i64, BIG), if dgx_shapes::IS_MUSE { "2048" } else { "16384" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:115 (main)", "Most prompt rows in one layer-major prefill pass, at least 2048."),
     row("prefill_rows_per_round", int(0, BIG), if dgx_shapes::IS_QWEN4 { "65536" } else { "8192" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:113 (main)", "With prefill_first off: prefill row-layers per decode round. Default 65536 on Qwen4 builds, 8192 on Qwen3.8 (worker.rs SERVER_PREFILL_ROWS_PER_ROUND)."),
     row("prefill_first", Kind::Bool, if dgx_shapes::IS_QWEN4 || dgx_shapes::IS_MUSE { "false" } else { "true" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:114 (main)", "A prompt's passes run to their end while lanes decode; false interleaves them with rounds. Default false on Qwen4 and Muse builds (interleaved), true on Qwen3.8 (worker.rs SERVER_PREFILL_FIRST).").with_aliases(&[Alias { flag: "--prefill-interleave", value: Some("false") }]),
@@ -691,6 +696,9 @@ const MUSE_DRAFTS: u32 = 15;
 /// The most sessions that the drafter serves at once, and the most prompt rows of one pass.
 const MUSE_DRAFTER_LANES: usize = 8;
 const MUSE_PASS_ROWS: usize = 4096;
+/// Most saved states of a Muse server. They take more memory than a DGX Spark has, so the check of the memory refuses
+/// even fewer.
+const MUSE_SNAPSHOTS: usize = 1024;
 
 /// What a Muse Glimmer server cannot do, asked for by name: refused at startup, before anything is loaded, with the
 /// reason. The other settings of drafts and of the n-gram table have no effect there.
@@ -726,6 +734,9 @@ pub fn check_muse(cfg: &Resolved) -> anyhow::Result<()> {
     }
     if cfg.parse::<usize>("pass_rows")? > MUSE_PASS_ROWS {
         return no("pass_rows", &format!("reads at most {MUSE_PASS_ROWS} rows of a prompt in one pass; set {MUSE_PASS_ROWS} or less"));
+    }
+    if cfg.parse::<usize>("snapshots")? > MUSE_SNAPSHOTS {
+        return no("snapshots", &format!("takes about 126 MB for each saved state; set {MUSE_SNAPSHOTS} or less"));
     }
     let most = dgx_spec::round::EXACT_ROWS;
     if cfg.flag("spec") && cfg.parse::<usize>("lanes")? > most {
@@ -1204,6 +1215,8 @@ mod tests {
             (&["--lanes", "9", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], "lanes = 9"),
             (&["--lanes", "9", "--fixed-depth", "0", "--drafter-checkpoint", "/d", "--drafter-packed", "/d.dgxw"], "lanes = 9"),
             (&["--pass-rows", "4097"], "pass_rows = 4097"),
+            (&["--snapshots", "1025"], "snapshots = 1025"),
+            (&["--snapshots", "65536"], "snapshots = 65536"),
         ] {
             let e = see(a, &[], None).expect_err(name);
             assert!(e.starts_with(name) && e.contains("Muse Glimmer"), "{a:?}: {e}");
@@ -1213,6 +1226,26 @@ mod tests {
         if dgx_shapes::IS_MUSE {
             assert!(check_muse(&run(&[], &[], None).unwrap()).is_ok(), "a Muse build's own defaults");
         }
+    }
+
+    /// A pool or a number of saved states beyond every machine is refused with the setting's name and its limit, from each
+    /// source. The limit itself passes here: the check of the memory then speaks.
+    #[test]
+    fn a_pool_beyond_every_machine_is_refused() {
+        for (name, flag, most) in [("kv_tokens", "--kv-tokens", MOST_KV_TOKENS), ("snapshots", "--snapshots", MOST_SNAPSHOTS)] {
+            let line = |v: i64| format!("{name} = {v}\n");
+            let var = env_name(name);
+            assert_eq!(run(&[flag, &most.to_string()], &[], None).unwrap().str(name), most.to_string());
+            for over in [most + 1, 18_014_398_509_481_984, i64::MAX] {
+                let v = over.to_string();
+                for e in [run(&[flag, &v], &[], None), run(&[], &[(var.as_str(), v.as_str())], None), run(&["--config", "/c.toml"], &[], Some(&line(over)))] {
+                    let e = format!("{:#}", e.err().unwrap_or_else(|| panic!("{name} = {over} is accepted")));
+                    assert!(e.contains(&format!("{name}: {over} is outside 0 to {most}")), "{e}");
+                }
+            }
+        }
+        // A page is 64 tokens; the page tables hold a page's number plus one as an i32.
+        assert!(MOST_KV_TOKENS / 64 < i64::from(i32::MAX));
     }
 
     /// The drafter's files are refused by name where no drafter reads them, from each source; unset and empty are the same.

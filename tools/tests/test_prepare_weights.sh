@@ -228,6 +228,8 @@ fi
 # Each kind of live server alone makes --check-servers exit 2 and name it; none (and a stale run record) exits 0. A
 # stub docker answers `docker ps` per case; the native servers are copies of sleep; the run records live in a scratch
 # XDG_STATE_HOME. Needs no snapshot. A real dgx-serve-cuda running on this host fails the "none" case (it is live).
+# The check sees every process of the machine, so two runs of this test take turns here: each would meet the other's copy.
+exec 9>"/tmp/dgxer-test-t10-$(id -u).lock"; flock -w 120 9 || echo "T10: another run of this test has held its lock for 120 s" >&2
 mkdir -p "$TMP/b10" "$TMP/state/dgxer/run"
 cat > "$TMP/b10/docker" <<'STUB'
 #!/usr/bin/env bash
@@ -245,8 +247,13 @@ check10() { # name, mode, want rc, want text
   return 0
 }
 cp /bin/sleep "$TMP/b10/my-server"; cp /bin/sleep "$TMP/b10/dgx-serve-cuda-t10"
-"$TMP/b10/my-server" 300 & P_REC=$!
+runs10() { # pid, name: wait until the process runs that program; until then it is still a copy of this shell
+  local i; for i in {1..500}; do [[ "$(readlink "/proc/$1/exe" 2>/dev/null)" == "$TMP/b10/$2" ]] && return 0; sleep 0.02; done
+  fail T10 "$2 did not start within 10 s"; return 1
+}
+"$TMP/b10/my-server" 300 9>&- & P_REC=$!
 ok10=1
+runs10 "$P_REC" my-server || ok10=0
 check10 none "" 0 "no dgxer server is live" || ok10=0
 check10 label label 2 "a dgxer server container is running (dgxer-qwen4)" || ok10=0
 check10 legacy legacy 2 "container dgxer-engine is running" || ok10=0
@@ -255,10 +262,12 @@ check10 stale-record "" 0 "no dgxer server is live" || ok10=0
 printf '{\n  "recipe": "qwen4",\n  "pid": %s,\n  "exe": "%s",\n  "host": "127.0.0.1"\n}\n' "$P_REC" "$(readlink -f "$TMP/b10/my-server")" > "$TMP/state/dgxer/run/qwen4.json"
 check10 record "" 2 "names a live server (pid $P_REC" || ok10=0
 rm -f "$TMP/state/dgxer/run/qwen4.json"
-"$TMP/b10/dgx-serve-cuda-t10" 300 & P_NAT=$!
+"$TMP/b10/dgx-serve-cuda-t10" 300 9>&- & P_NAT=$!
+runs10 "$P_NAT" dgx-serve-cuda-t10 || ok10=0
 check10 native "" 2 "a dgxer server process is running (pid $P_NAT" || ok10=0
 kill "$P_REC" "$P_NAT" 2>/dev/null; wait "$P_REC" "$P_NAT" 2>/dev/null
 check10 none-after "" 0 "no dgxer server is live" || ok10=0
+exec 9>&-
 (( ok10 )) && pass T10 "--check-servers refuses a labelled container, the legacy name, a live run record and a native dgx-serve-cuda; passes none and a stale record"
 
 # --- T11: the image packages line runs grep in the image (--entrypoint grep; the default entrypoint prints usage) ------
@@ -369,7 +378,9 @@ cat > "$B15/docker" <<'STUB'
 B="$(dirname "$0")"; echo "docker $*" >> "$B/calls.log"
 case "$1 $2" in
   "ps -a") case "$(cat "$B/mode")" in own) echo "0123abcd qwen4" ;; foreign) echo "4567cdef " ;; esac ;;
-  "ps --format") [[ -e "$B/started" ]] && echo "$(cat "$B/started") Up 1 second" ;;
+  "ps --format") [[ "$3" != "{{.Names}}" ]] || { cat "$B/runs" 2>/dev/null; exit 0; }
+    [[ -e "$B/others" ]] && { cat "$B/others"; exit 0; }      # the new container has ended; these run
+    [[ -e "$B/started" ]] && echo "$(cat "$B/started") Up 1 second" ;;
   "run -d") for ((i = 1; i < $#; i++)); do [[ "${!i}" == --name ]] && { j=$((i + 1)); echo "${!j}" > "$B/started"; }; done ;;
 esac
 exit 0
@@ -385,7 +396,28 @@ for m in own foreign none; do
     none) (( rc == 0 )) && ! grep -q '^docker rm' <<<"$c15" ;;
   esac || bad="$bad $m (rc $rc: $o15)"
 done
+# A dot in NAME is a dot: docker is asked for that name alone, and a running container with another letter there is no
+# hindrance; one with this name is. A NAME that docker would refuse stops the start before docker is asked.
+start15() { rm -f "$B15/calls.log" "$B15/started"; PATH="$B15:/usr/bin:/bin" NAME="$1" MODEL_HOST="$FX/hub" MODEL_REV="$NEW4" IMAGE=dgxer-engine:test ENGINE=mock PORT="$((20000 + RANDOM % 9000))" bash "$SERVE" 2>&1; }
+echo none > "$B15/mode"; echo a-b > "$B15/runs"; o15="$(start15 a.b)"; rc=$?
+(( rc == 0 )) && grep -qF -- '--filter name=^/a\.b$ ' "$B15/calls.log" || bad="$bad dot-is-a-pattern (rc $rc: $o15)"
+echo a.b > "$B15/runs"; o15="$(start15 a.b)"; rc=$?
+(( rc == 2 )) && [[ "$o15" == *"a.b is already running"* ]] || bad="$bad starts-beside-its-own-name (rc $rc: $o15)"
+rm "$B15/runs"; echo "a-b Up 5 minutes" > "$B15/others"; o15="$(start15 a.b)"; rc=$?
+(( rc == 1 )) && [[ "$o15" != *"started; ready when"* ]] && grep -qx 'docker logs a.b' "$B15/calls.log" || bad="$bad ended-beside-a-similar-name (rc $rc: $o15)"
+rm "$B15/others"; o15="$(start15 'a|b')"; rc=$?
+(( rc == 2 )) && [[ "$o15" == *"is no name for a container"* && ! -e "$B15/calls.log" ]] || bad="$bad bad-name (rc $rc: $o15)"
 if [[ -z "$bad" ]]; then pass T15b "a stopped container of the same name is removed only when it is dgxer's"; else fail T15b "$bad"; fi
+
+# --- T15c: the server for tests never starts by default, and never under the model's name ------------------------------
+bad=""
+o15="$(env -u ENGINE PATH="$TMP/bin:$PATH" DRY_RUN=1 IMAGE=dgxer-engine:test MODEL_HOST="$FX/hub" MODEL_REV="$NEW4" bash "$SERVE" 2>&1)" && bad="$bad started-without-ENGINE"
+[[ "$o15" == *"ENGINE is required"* ]] || bad="$bad no-reason: $o15"
+o15="$(serve_dry env ENGINE=mock MODEL_REV="$NEW4" | tail -1)"
+[[ "$o15" == *" --engine mock "* && "$o15" == *" --model mock-echo "* ]] || bad="$bad mock: $o15"
+o15="$(serve_dry env ENGINE=mock MODEL_NAME=mine MODEL_REV="$NEW4" | tail -1)"
+[[ "$o15" == *" --model mine "* ]] || bad="$bad own-name: $o15"
+if [[ -z "$bad" ]]; then pass T15c "ENGINE has no default, and the mock names itself"; else fail T15c "$bad"; fi
 
 # --- T16: a step that fails or is stopped ----------------------------------------------------------------------------
 # A small copy of the tools with a manifest of tiny files, and a docker that plays the image: B16 holds its files.
@@ -416,6 +448,7 @@ case " $* " in
   *" --entrypoint grep "*) exit 0 ;;
   *csf_decode.py*) exit "$(cat "$B/verify" 2>/dev/null || echo 0)" ;;
   *qwen4_tokenizer.py*) cp "$B/tokenizer.json" "$out/tokenizer/" ;;
+  *ple_repack_nvfp4.py*) cp "$B/rows" "$out/packed/${!###*/}" ;;
   *" cold "*)
     [[ ! -e "$B/slow" ]] || { head -c 50 "$B/good" > "$out/packed/${!###*/}"; trap '' INT TERM; touch "$B/started"
       for ((i = 0; i < 200; i++)); do [[ ! -e "$B/removed-c16" ]] || exit 137; sleep 0.1; done; exit 0; }
@@ -495,6 +528,25 @@ else
   N16="$(prep16 --dry-run)"; N16_RC=$?; want16 0 dry; [[ -f "$P16.partial" ]] || bad="$bad dry-run-removed-it"
   N16="$(prep16)"; N16_RC=$?; want16 0 after-stop; cmp -s "$P16" "$B16/good" || bad="$bad no-pack-after-stop"
   if [[ -z "$bad" ]]; then pass T17 "a stopped preparation removes its container, frees the lock, and the next run makes room and goes on"; else fail T17 "$bad"; fi
+
+  # --- T17b: the PLE rows of an FP4-Local checkpoint -------------------------------------------------------------------
+  # Their size is as pinned and their content is damaged: the rows alone are written again. Another packer changes nothing
+  # for them.
+  bad=""; H17="$TMP/h16/models--nvidia--Qwen4-35B-A3B-FP4-Local/snapshots/$FP4" O16="$TMP/o17b" R17="$TMP/o17b/packed/ple-${FP4:0:8}-nvfp4.rows"
+  mkdir -p "$H17/tokenizer-compat"; echo config > "$H17/config.json"; echo template > "$H17/tokenizer-compat/chat_template.jinja"
+  printf '#!/usr/bin/env bash\necho Avail; cat "%s/avail"\n' "$B16" > "$B16/df"
+  head -c 300 /dev/zero | tr '\0' r > "$B16/rows"
+  { printf 'DGXW0001\0\0\0\0\0\0\0\0%s' "$FP4"; head -c 200 /dev/zero; } > "$B16/goodf"; echo goodf > "$B16/pack"
+  { row16 hub config.json "$H17/config.json"; row16 hub tokenizer-compat/chat_template.jinja "$H17/tokenizer-compat/chat_template.jinja"
+    row16 tokenizer tokenizer.json "$B16/tokenizer.json"; printf 'packed\t%s\t300\t-\npacked\tqwen4-35b-fp4local-%s.dgxw\t-\t-\n' "${R17##*/}" "${FP4:0:8}"; } > "$A16/tools/weights/qwen4-fp4local-${FP4:0:8}.manifest"
+  rows17() { : > "$B16/calls.log"; N16="$(prep16 --checkpoint qwen4-fp4local)"; N16_RC=$?; want16 0 "$1"; cmp -s "$R17" "$B16/rows" || bad="$bad $1:wrong-rows"
+    (( $(grep -c ple_repack_nvfp4.py "$B16/calls.log") == $2 && $(grep -c ' cold ' "$B16/calls.log") == $3 )) || bad="$bad $1:$(grep -cE 'ple_repack|cold' "$B16/calls.log")-files-written"; }
+  rows17 rows-first 1 1
+  rows17 rows-again 0 0; (( $(grep -c 'hashing the packed file' <<<"$N16") == 2 )) || bad="$bad rows:not-each-hashed-once"
+  printf x | dd of="$R17" bs=1 seek=50 conv=notrunc status=none; rows17 rows-damaged 1 0
+  sed -i 's/^image .*/image dgx-weights sha256:another/' "$O16/prepare/ple.done" "$O16/prepare/pack.done"; rows17 rows-other-packer 0 1
+  rm "$B16/pack"
+  if [[ -z "$bad" ]]; then pass T17b "damaged PLE rows are written again, and sound ones stay"; else fail T17b "$bad"; fi
 fi
 
 # --- T18: --checkpoint muse, native: two packs from two repositories --------------------------------------------------
@@ -539,6 +591,18 @@ for l in "MODEL_HOST=${MS%/snapshots/*}" "MODEL_REV=$MR" "PACKED=$MP" "DRAFTER_H
 done
 grep -qx "revision $DR" "$O18/prepare/drafter-pack.done" && grep -qx "revision $MR" "$O18/prepare/pack.done" || bad="$bad markers"
 : > "$A18/calls.log"; N18="$(prep18)"; N18_RC=$?; want18 0 again; [[ ! -s "$A18/calls.log" ]] || bad="$bad packed-a-third-time"
+# A damaged pack of the same packer, with its size and header as they were: that pack alone is written again. A dry run
+# only says that a real run looks.
+for p in "$MP" "$DP"; do
+  cp "$p" "$TMP/good18"; printf x | dd of="$p" bs=1 seek=70 conv=notrunc status=none
+  [[ "$(stat -c %s "$p")" == "$(stat -c %s "$TMP/good18")" ]] && ! cmp -s "$p" "$TMP/good18" || bad="$bad damage-not-as-planned"
+  N18="$(prep18 --dry-run)"; N18_RC=$?; want18 0 "damaged-dry"; grep -q 'a real run hashes the pack' <<<"$N18" || bad="$bad dry-run-silent-on-the-hash"
+  : > "$A18/calls.log"; N18="$(prep18)"; N18_RC=$?; want18 0 "damaged-${p##*/}"
+  cmp -s "$p" "$TMP/good18" || bad="$bad damaged-pack-used:${p##*/}"
+  [[ "$(wc -l < "$A18/calls.log")" == 1 ]] || bad="$bad damaged:$(wc -l < "$A18/calls.log")-packs-written"
+  (( $(grep -c 'hashing the pack' <<<"$N18") == 2 )) || bad="$bad damaged:not-each-hashed-once"
+done
+: > "$A18/calls.log"
 # A lost drafter pack is written again; the model's stays.
 rm "$DP"; N18="$(prep18)"; N18_RC=$?; want18 0 lost; [[ -f "$DP" && "$(wc -l < "$A18/calls.log")" == 1 ]] || bad="$bad lost-drafter"
 # Another packer: packs that the list names stay, each hashed under its own name; the released list names both real ones.
@@ -560,7 +624,16 @@ if [[ -z "$bad" ]]; then pass T18 "muse packs the model and its drafter, goes on
 bad=""
 echo wrong > "$DS/config.json"; N18="$(prep18 --redo drafter-verify)"; N18_RC=$?; want18 5 wrong-content; grep -q 'download it again' <<<"$N18" || bad="$bad no-download-again"
 echo "too long" > "$DS/config.json"; N18="$(prep18)"; N18_RC=$?; want18 4 wrong-size; grep -q "the drafter's config.json" <<<"$N18" || bad="$bad does-not-name-the-drafter"
-echo draft > "$DS/config.json"; mv "$DS" "$DS.away"; N18="$(prep18)"; N18_RC=$?; want18 3 no-drafter
+echo draft > "$DS/config.json"
+# MIN_MEM_GIB is a plain number of GiB: anything else is refused by name before a step runs.
+for x in 1+2 90GiB 090 -1 'a[$(touch "$TMP/ran")]'; do
+  : > "$A18/calls.log"; N18="$(MIN_MEM_GIB="$x" prep18 --redo pack)"; N18_RC=$?; want18 64 "MIN_MEM_GIB=$x"
+  grep -q 'MIN_MEM_GIB takes a whole number of GiB' <<<"$N18" && [[ ! -s "$A18/calls.log" ]] || bad="$bad MIN_MEM_GIB=$x-taken"
+done
+[[ ! -e "$TMP/ran" ]] || bad="$bad MIN_MEM_GIB-ran-a-command"
+# A variable MF in the user's shell does not take the place of the manifest: the short file is still found.
+echo "too long" > "$MS/config.json"; N18="$(MF=/dev/null prep18)"; N18_RC=$?; want18 4 foreign-MF; grep -q 'differs from the pinned sizes' <<<"$N18" || bad="$bad foreign-MF-hides-a-wrong-file"
+echo model > "$MS/config.json"; mv "$DS" "$DS.away"; N18="$(prep18)"; N18_RC=$?; want18 3 no-drafter
 grep -qF "(hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --revision $DR)" <<<"$N18" || bad="$bad no-download-hint"
 mv "$DS.away" "$DS"
 N18="$(prep18 --drafter-hub "$MS")"; N18_RC=$?; want18 3 model-as-drafter

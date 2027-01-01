@@ -41,15 +41,19 @@
 //! each value the kind the tool's JSON schema declares. All JSON text follows Python `json` conventions through
 //! `crate::pyjson`.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::grammar::{limits::MAX_WORK, off_worker};
 use crate::pyjson::{self, Py};
 use crate::tokenizer::{Detokenizer, Tokenizer};
+use crate::work::{self, size, spend, spent};
 
 // ------------------------------------------------------------------ public data
 
@@ -231,6 +235,11 @@ impl Qwen3Grammar {
         self.marker_ids[Marker::CallOpen as usize] == id
     }
 
+    /// `</tool_call>`.
+    pub fn is_call_close(&self, id: u32) -> bool {
+        self.marker_ids[Marker::CallClose as usize] == id
+    }
+
     /// A token whose text is the spelling of a marker or of a special token such as the end token, not text of the reply.
     /// With `no_tools` the call markers are text like any other ([`Stops::no_tools`](crate::api)).
     pub fn is_marker(&self, id: u32, no_tools: bool) -> bool {
@@ -331,6 +340,8 @@ struct CallRecord {
     body: String,
     /// The reading of `body` so far, for [`value_is_open`](Self::value_is_open).
     reader: BodyReader,
+    /// The place of its tool among the offered ones, once looked up: in the body, the name is complete.
+    tool: Option<Option<usize>>,
     /// Its `</function>` was read.
     closed: bool,
 }
@@ -340,7 +351,8 @@ impl CallRecord {
     /// Every byte is read about once, however often this is asked. Ask only where a tag starts: a tag's `<` cannot
     /// continue an unfinished parameter tag before it.
     fn value_is_open(&mut self, tools: &[Value]) -> bool {
-        let known = tool_properties(tools, pyjson::py_strip(&self.name)).map(|(_, properties)| properties);
+        let tool = *self.tool.get_or_insert_with(|| tool_named(tools, pyjson::py_strip(&self.name)));
+        let known = tool.and_then(|i| properties_of(&tools[i])).map(|(_, properties)| properties);
         match self.reader.advance(&self.body, known, false) {
             Tail::Outside => false,
             Tail::Open => true,
@@ -397,6 +409,11 @@ pub struct StreamParser {
     in_block: bool,
     /// Bytes of `lead` already released as content.
     released: usize,
+    /// A `<tool_call>` opened while the model was thinking, and no `</think>` came since. The model may have forgotten it, or
+    /// it still thinks; the call counts in both cases.
+    in_thought: bool,
+    /// That `</think>` came: the text since then is the answer, although a call stands before it.
+    answer_after_call: bool,
     finished: bool,
 }
 
@@ -421,6 +438,8 @@ impl StreamParser {
             lines_read: 0,
             in_block: false,
             released: 0,
+            in_thought: false,
+            answer_after_call: false,
             finished: false,
         }
     }
@@ -429,6 +448,13 @@ impl StreamParser {
     /// own text and its top alternatives are reasoning text.
     pub fn in_reasoning(&self) -> bool {
         self.mode == Mode::Thinking
+    }
+
+    /// True while the next token's text is no text of the answer: the model is reasoning, or it called a tool while it was
+    /// reasoning and no `</think>` came since. That text is reasoning when the `</think>` comes, and is dropped otherwise.
+    /// Where calls are not reported, the text behind one is the answer.
+    pub fn in_hidden_text(&self) -> bool {
+        self.in_reasoning() || (self.in_thought && !self.opt.suppress_tool_calls && !self.in_call())
     }
 
     /// True while a tool call is open: after `<tool_call>` or `<function=`, before `</function>`. After
@@ -482,6 +508,15 @@ impl StreamParser {
         }
     }
 
+    /// `content` of [`result`](Self::result) with the spaces back that its first line began with: beside a call the text loses
+    /// them, and the pieces of a stream keep them.
+    #[cfg(not(dgx_muse))]
+    pub(crate) fn indented(&self, content: &str) -> String {
+        let text = self.lead.trim_start_matches('\n');
+        let spaces = &text[..text.len() - text.trim_start_matches(pyjson::is_py_space).len()];
+        if content.starts_with(pyjson::is_py_space) { content.to_string() } else { format!("{spaces}{content}") }
+    }
+
     /// Adds `tail_text` and ends the input. The delta carries the rest of the
     /// content and all tool calls, without a call whose name was still open.
     /// Calls after this one return empty deltas.
@@ -499,12 +534,16 @@ impl StreamParser {
         self.finished = true;
         let r = self.result();
         let full = r.content.unwrap_or_default();
-        let sent = &self.lead[..self.released];
+        let mut sent = &self.lead[..self.released];
+        if !full.starts_with(sent) {
+            // Beside calls the content has no blanks at its start; those that a stream sent before the call stay sent.
+            sent = pyjson::py_strip_start(sent);
+        }
         let content = (full.len() > sent.len() && full.starts_with(sent)).then(|| full[sent.len()..].to_string());
         Delta { reasoning: self.take_new_reasoning(), content, tool_calls: r.tool_calls.unwrap_or_default() }
     }
 
-    fn push_token(&mut self, g: &Qwen3Grammar, id: u32, text: &str) -> Delta {
+    pub(crate) fn push_token(&mut self, g: &Qwen3Grammar, id: u32, text: &str) -> Delta {
         if self.finished {
             return Delta::default();
         }
@@ -527,6 +566,9 @@ impl StreamParser {
         buf.push_str(text);
         let (pieces, used) = g.scan(&buf, flushing);
         for piece in pieces {
+            if !work::in_time() {
+                break;
+            }
             match piece {
                 Piece::Plain(range) => self.route(&buf[range]),
                 Piece::Tag(tag) => self.on_tag(tag),
@@ -543,7 +585,7 @@ impl StreamParser {
                 self.new_reasoning.push_str(text);
             }
             Mode::Answer => {
-                if self.opt.suppress_tool_calls || !self.call_opened {
+                if self.in_lead() {
                     self.lead.push_str(text);
                 } else {
                     self.trailing.push_str(text);
@@ -570,12 +612,18 @@ impl StreamParser {
         }
     }
 
+    /// Text of the answer belongs to `lead`, the content of the reply, and not to `trailing`.
+    fn in_lead(&self) -> bool {
+        self.opt.suppress_tool_calls || !self.call_opened || self.answer_after_call
+    }
+
     fn open_call(&mut self, next: Mode) {
-        if !self.call_opened && !self.opt.suppress_tool_calls {
+        if self.in_lead() && !self.opt.suppress_tool_calls {
             // The answer goes on in `trailing`.
             (self.lines_read, self.in_block) = (0, false);
         }
         self.call_opened = true;
+        self.answer_after_call = false;
         self.records.push(CallRecord::default());
         self.mode = next;
     }
@@ -591,7 +639,7 @@ impl StreamParser {
     /// ``` block is open. An answer that quotes the markup, for example from a file or a web page, then makes no call.
     /// Every line is read once, however often this is asked.
     fn bare_call_can_start(&mut self) -> bool {
-        let answer = if self.opt.suppress_tool_calls || !self.call_opened { &self.lead } else { &self.trailing };
+        let answer = if self.in_lead() { &self.lead } else { &self.trailing };
         while let Some(n) = answer[self.lines_read..].find('\n') {
             // A block opens with ``` and its language, and ends with a line of ``` alone. ```text``` in one line is neither.
             if let Some(rest) = answer[self.lines_read..self.lines_read + n].trim().strip_prefix("```") {
@@ -636,6 +684,18 @@ impl StreamParser {
         // A call marker right after a `</function>` that was taken for text of an open value: the call ended there.
         if matches!(m, Marker::CallOpen | Marker::CallClose) {
             self.end_at_unread_close();
+        }
+        if (m, self.mode) == (Marker::ThinkClose, Answer) && self.in_thought && !self.opt.suppress_tool_calls {
+            // The text since the call was thinking, and the answer begins here.
+            self.in_thought = false;
+            let text = std::mem::take(&mut self.trailing);
+            self.reasoning.push_str(&text);
+            self.new_reasoning.push_str(&text);
+            self.answer_after_call = true;
+            (self.lines_read, self.in_block) = (0, false);
+        }
+        if (m, self.mode) == (Marker::CallOpen, Thinking) {
+            self.in_thought = true;
         }
         match (m, self.mode) {
             (Marker::ThinkOpen, Thinking) => {}
@@ -694,7 +754,7 @@ impl StreamParser {
     fn stream_delta(&mut self) -> Delta {
         let reasoning = self.take_new_reasoning();
         let mut content = None;
-        if self.opt.suppress_tool_calls || !self.call_opened {
+        if self.in_lead() {
             let cut = self
                 .lead
                 .char_indices()
@@ -835,9 +895,10 @@ fn read_parameter_body(raw: &str, known: Option<&Map<String, Value>>) -> String 
         reader.read.extend(end.map(|end| (value.name, (value.start, end))));
     }
     let mut members: Vec<(String, Py)> = Vec::new();
+    let mut names = HashSet::new();
     for ((name_start, name_end), (start, end)) in reader.read {
         let name = &raw[name_start..name_end];
-        if !members.iter().any(|(k, _)| k == name) {
+        if names.insert(name) {
             members.push((name.to_string(), Py::Str(drop_one_newline_each_end(&raw[start..end]).to_string())));
         }
     }
@@ -890,24 +951,61 @@ struct BodyReader {
     open: Option<OpenValue>,
     /// The complete parameters: name and value.
     read: Vec<(Span, Span)>,
-    /// The close tag that [`close_from`](Self::close_from) found last.
-    close_ahead: Option<usize>,
+    /// The names in `read`, so that a call with thousands of them is still read in linear time.
+    used: HashSet<String>,
+    /// The close tag that [`opens_behind_close`](Self::opens_behind_close) found last.
+    close_ahead: Option<CloseAhead>,
     /// No close tag lies between the last search's start and this byte.
     looked: usize,
+    /// The tag at `at` waits for the first close tag at or after this byte, and for what follows it.
+    waits_from: Option<usize>,
+    /// The open tag outside a value that has no `>` yet.
+    unfinished: Option<Unfinished>,
+}
+
+/// An open tag that waits for its `>`, with what is read of it, so that later text alone is searched.
+struct Unfinished {
+    start: usize,
+    /// Where its name starts, or the end of the text so far.
+    name: usize,
+    /// No `>` lies between `name` and this byte.
+    looked: usize,
+}
+
+/// A close tag that many open tags before it ask for, with what stands behind it, so that no blank is read once for each of them.
+struct CloseAhead {
+    at: usize,
+    /// The first byte behind the tag that is not blank, or the end of the text so far.
+    behind: usize,
+    /// Whether an open tag starts there, and the length of the text that said so.
+    opens: Option<(usize, bool)>,
 }
 
 impl BodyReader {
     /// Reads on to the end of `raw`, or to a tag that only later text can decide. With `last`, no more text comes.
     fn advance(&mut self, raw: &str, known: Option<&Map<String, Value>>, last: bool) -> Tail {
+        // Nothing but that close tag can decide the tag at `at`, so the tag is not read again for each piece of text.
+        if let Some(from) = self.waits_from.take_if(|_| !last)
+            && self.opens_behind_close(raw, from).is_none()
+        {
+            self.waits_from = Some(from);
+            return Tail::Open;
+        }
         loop {
+            if !work::in_time() {
+                return Tail::Outside;
+            }
             let Some(mut value) = self.open else {
-                let Some((start, prefix_end)) = next_open_prefix(raw, self.at) else {
+                let tag = self.unfinished.take().or_else(|| next_open_prefix(raw, self.at).map(|(start, end)| Unfinished { start, name: end, looked: end }));
+                let Some(Unfinished { start, name, looked }) = tag else {
                     self.at = raw.len();
                     return Tail::Outside;
                 };
-                let name_start = skip_white_space(raw, prefix_end);
-                let Some(name_len) = raw[name_start..].find('>') else {
+                let name_start = skip_white_space(raw, name);
+                let looked = looked.max(name_start);
+                let Some(name_len) = raw[looked..].find('>').map(|i| looked + i - name_start) else {
                     self.at = start;
+                    self.unfinished = Some(Unfinished { start, name: name_start, looked: raw.len() });
                     return Tail::Outside;
                 };
                 let name = (name_start, name_start + name_len);
@@ -956,6 +1054,7 @@ impl BodyReader {
             };
             self.at = resume;
             if ends {
+                self.used.insert(raw[value.name.0..value.name.1].to_string());
                 self.read.push((value.name, (value.start, at)));
                 self.open = None;
             } else {
@@ -970,29 +1069,30 @@ impl BodyReader {
             return Some(false);
         };
         let name = &raw[from..to];
-        let is_name = |span: Span| &raw[span.0..span.1] == name;
-        if known.is_some_and(|k| !k.contains_key(name)) || is_name(value.name) || self.read.iter().any(|&(n, _)| is_name(n)) {
+        if known.is_some_and(|k| !k.contains_key(name)) || &raw[value.name.0..value.name.1] == name || self.used.contains(name) {
             return Some(false);
         }
-        match self.close_from(raw, to + 1).and_then(|close| close_tag_end(raw, close)) {
-            Some(close_end) => match skip_white_space(raw, close_end) {
-                next if next < raw.len() => Some(open_prefix_end(raw, next).is_some()),
-                _ => last.then_some(true),
-            },
-            None => last.then_some(true),
-        }
+        let opens = self.opens_behind_close(raw, to + 1).or(last.then_some(true));
+        self.waits_from = opens.is_none().then_some(to + 1);
+        opens
     }
 
-    /// The first close tag at or after byte `from`, which never moves back from one call to the next.
-    fn close_from(&mut self, raw: &str, from: usize) -> Option<usize> {
-        if self.close_ahead.is_none_or(|close| close < from) {
+    /// Whether an open tag stands behind the first close tag at or after byte `from`, which never moves back from one call to the next.
+    /// `None`: there is no close tag yet, or only blanks behind it.
+    fn opens_behind_close(&mut self, raw: &str, from: usize) -> Option<bool> {
+        if self.close_ahead.as_ref().is_none_or(|close| close.at < from) {
             let start = from.max(self.looked);
-            self.close_ahead = raw[start..].match_indices('<').map(|(i, _)| start + i).find(|&i| close_tag_end(raw, i).is_some());
+            self.close_ahead = raw[start..].match_indices('<').find_map(|(i, _)| close_tag_end(raw, start + i).map(|behind| CloseAhead { at: start + i, behind, opens: None }));
             if self.close_ahead.is_none() {
                 self.looked = raw.len();
             }
         }
-        self.close_ahead
+        let close = self.close_ahead.as_mut()?;
+        if close.opens.is_none_or(|(length, _)| length != raw.len()) {
+            close.behind = skip_white_space(raw, close.behind);
+            close.opens = (close.behind < raw.len()).then(|| (raw.len(), open_prefix_end(raw, close.behind).is_some()));
+        }
+        close.opens.map(|(_, yes)| yes)
     }
 }
 
@@ -1068,33 +1168,62 @@ const OTHER: u8 = 1 << 7;
 /// An empty `tools` list has no governing entry.
 fn assign_schema_kinds(args_json: &str, name: &str, tools: &[Value]) -> String {
     let governing = (!name.is_empty()).then(|| tool_properties(tools, name)).flatten();
-    let rewritten = governing.and_then(|(root, properties)| match pyjson::loads(args_json) {
-        Some(Py::Dict(mut members)) => coerce_members(&mut members, properties, root).then(|| Py::Dict(members).dumps()),
-        _ => None,
+    let rewritten = governing.and_then(|(root, properties)| {
+        let Some(Py::Dict(members)) = pyjson::loads(args_json) else { return None };
+        by_schema(name, args_json.len(), |once| {
+            let mut typed = members.clone();
+            coerce_members(&mut typed, properties, root, once).then_some(typed)
+        })
     });
-    rewritten.unwrap_or_else(|| args_json.to_string())
+    rewritten.map_or_else(|| args_json.to_string(), |members| Py::Dict(members).dumps())
+}
+
+/// A call of the tool `name`, whose values are `length` bytes long, with the types that `read` gives them by all that the
+/// tool's schema says. The limit is that of a forced call's grammar, which looks at the same schema more often. When it is
+/// reached, `read` gets a [`KindsOnce`] and reads the whole call as v1.13 did, by the kinds of values alone.
+pub(crate) fn by_schema<T>(name: &str, length: usize, read: impl Fn(Option<&KindsOnce>) -> T) -> T {
+    off_worker(|| {
+        work::within(MAX_WORK + 200 * length as u64, || read(None)).unwrap_or_else(|| {
+            eprintln!("dgx-server: warning: the lists, options and references of the tool {name:?} take too much work for a call: its values get their types without a look at the listed values");
+            read(Some(&KindsOnce::default()))
+        })
+    })
 }
 
 /// Coerces, in place, each member whose schema in `properties` is an object.
-/// Visits every member, and returns whether any of them changed.
-fn coerce_members(members: &mut [(String, Py)], properties: &Map<String, Value>, root: &Value) -> bool {
+/// Visits every member, and returns whether any of them changed. `once`: see [`by_schema`].
+fn coerce_members(members: &mut [(String, Py)], properties: &Map<String, Value>, root: &Value, once: Option<&KindsOnce>) -> bool {
     members.iter_mut().fold(false, |changed, (key, value)| match properties.get(key.as_str()) {
-        Some(schema @ Value::Object(_)) => coerce(value, schema, root) | changed,
+        Some(schema @ Value::Object(_)) => coerce(value, schema, root, once) | changed,
         _ => changed,
     })
+}
+
+/// The names that a schema lists in `required`.
+pub(crate) fn required_names(schema: &Value) -> HashSet<&str> {
+    schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
 /// `function.parameters` of the first function entry named `name`, the root
 /// of its references, and the `properties` there, when they are a non-empty
 /// object.
 pub(crate) fn tool_properties<'a>(tools: &'a [Value], name: &str) -> Option<(&'a Value, &'a Map<String, Value>)> {
-    let entry = tools.iter().find(|t| {
+    properties_of(&tools[tool_named(tools, name)?])
+}
+
+/// The place of the first function entry named `name`.
+fn tool_named(tools: &[Value], name: &str) -> Option<usize> {
+    tools.iter().position(|t| {
         let is_function = match t.get("type") {
             Some(Value::String(kind)) => kind == "function",
             _ => true,
         };
         is_function && t.get("function").is_some_and(|f| f.get("name").and_then(Value::as_str) == Some(name))
-    })?;
+    })
+}
+
+/// [`tool_properties`] of this entry.
+fn properties_of(entry: &Value) -> Option<(&Value, &Map<String, Value>)> {
     let root = entry.get("function")?.get("parameters")?;
     match follow(root, root).get("properties")? {
         Value::Object(props) if !props.is_empty() => Some((root, props)),
@@ -1109,12 +1238,13 @@ const MAX_REFERENCES: usize = 64;
 /// The schema that a local reference of `schema` names: `#` or `#/a/b` in the
 /// tool's `parameters`. `None` without a reference, and for one that leads
 /// outside or to nothing.
-fn referenced<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
-    root.pointer(schema.get("$ref")?.as_str()?.strip_prefix('#')?)
+pub(crate) fn referenced<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
+    let path = schema.get("$ref")?.as_str()?.strip_prefix('#')?;
+    if spend(1 + path.len() / 16) { root.pointer(path) } else { None }
 }
 
 /// `schema`, or the end of its chain of local references.
-fn follow<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+pub(crate) fn follow<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
     let mut at = schema;
     for _ in 0..MAX_REFERENCES {
         match referenced(at, root) {
@@ -1126,10 +1256,14 @@ fn follow<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
 }
 
 /// Coerces `value` in place against an object `schema` of the tool whose
-/// `parameters` are `root`. Returns whether it changed.
-fn coerce(value: &mut Py, schema: &Value, root: &Value) -> bool {
+/// `parameters` are `root`. Returns whether it changed. `once`: see [`by_schema`].
+fn coerce(value: &mut Py, schema: &Value, root: &Value, once: Option<&KindsOnce>) -> bool {
+    let read = |text: &str| match once {
+        None => read_text(text, schema, root, read_as),
+        Some(once) => read_as(text, once.of(schema, root)),
+    };
     match value {
-        Py::Str(text) => match read_as(text, allowed_kinds(schema, root)) {
+        Py::Str(text) => match read(text) {
             Some(typed) => {
                 *value = typed;
                 true
@@ -1143,7 +1277,7 @@ fn coerce(value: &mut Py, schema: &Value, root: &Value) -> bool {
             let mut changed = false;
             for (key, member) in members.iter_mut() {
                 if let Some(sub @ Value::Object(_)) = props.get(key.as_str()) {
-                    changed |= coerce(member, sub, root);
+                    changed |= coerce(member, sub, root, once);
                 }
             }
             changed
@@ -1154,13 +1288,16 @@ fn coerce(value: &mut Py, schema: &Value, root: &Value) -> bool {
             };
             let mut changed = false;
             for elem in elems.iter_mut() {
-                changed |= coerce(elem, items, root);
+                changed |= coerce(elem, items, root, once);
             }
             changed
         }
         Py::Null | Py::Bool(_) | Py::Int(_) | Py::Float(_) => {
             let text = value.dumps();
-            let typed = read_as(&text, allowed_kinds(schema, root)).unwrap_or(Py::Str(text));
+            if once.is_none() && serde_json::from_str(&text).is_ok_and(|v| allows(&v, schema, root)) {
+                return false;
+            }
+            let typed = read(&text).unwrap_or(Py::Str(text));
             if same_scalar(value, &typed) {
                 false
             } else {
@@ -1183,61 +1320,127 @@ fn same_scalar(a: &Py, b: &Py) -> bool {
     }
 }
 
-/// The kinds a property schema allows, from `type`, `enum`, the
-/// `anyOf`/`oneOf`/`allOf` combinators and the schemas that local references
-/// (`$ref`) name in `root`. Never empty: a schema that names no kind allows
-/// strings.
+/// The kinds a property schema allows, from `type`, `nullable`, `enum`, the `anyOf`/`oneOf`/`allOf` combinators and the
+/// schemas that local references (`$ref`) name in `root`. A schema that names no kind allows strings, but not inside one
+/// that names a kind: `{"type": "object", "anyOf": [{"required": ["a"]}]}` is an object. A `const` that is a number, a
+/// boolean, a list or an object allows this one value and not its kind, so it adds none: beside a string, `1` is not true
+/// because `true` is allowed. When such constants are all there is, the kinds are empty.
 pub(crate) fn allowed_kinds(schema: &Value, root: &Value) -> u8 {
-    kinds_within(schema, root, &mut { MAX_REFERENCES })
+    kinds_within(schema, root, &mut { MAX_REFERENCES }, false)
 }
 
-/// [`allowed_kinds`] with at most `references` more references to follow.
-fn kinds_within(schema: &Value, root: &Value, references: &mut usize) -> u8 {
+/// [`allowed_kinds`] with at most `references` more references to follow. `named`: the schema around it names a kind.
+fn kinds_within(schema: &Value, root: &Value, references: &mut usize, named: bool) -> u8 {
     let Value::Object(s) = schema else {
-        return STRING;
+        return if named { 0 } else { STRING };
     };
-    let mut kinds = 0;
-    match s.get("type") {
-        Some(Value::String(t)) => kinds |= kind_named(t),
-        Some(Value::Array(ts)) => {
-            for t in ts.iter().filter_map(Value::as_str) {
-                kinds |= kind_named(t);
-            }
-        }
+    // The caller may ask for many values of one schema, so nothing is looked at behind a spent count.
+    if spent() {
+        return STRING;
+    }
+    let array = |k: &str| s.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+    let name = |t: &Value| 1 + t.as_str().map_or(0, |t| t.len() / 32);
+    let named_types = match s.get("type") {
+        Some(Value::Array(all)) => all.iter().map(name).sum(),
+        one => one.map_or(0, name),
+    };
+    if !spend(1 + array("enum") + named_types + options_of(s)) {
+        return STRING;
+    }
+    let mut kinds = own_kinds(s);
+    match s.get("const") {
+        Some(Value::String(_)) => kinds |= STRING,
+        Some(Value::Null) => kinds |= NULL,
         _ => {}
     }
-    if let Some(Value::Array(values)) = s.get("enum") {
-        for v in values {
-            kinds |= match v {
-                Value::Null => NULL,
-                Value::Bool(_) => BOOLEAN,
-                Value::Number(n) if n.as_i64().is_some() || n.as_u64().is_some() => INTEGER,
-                Value::Number(_) => NUMBER,
-                Value::String(_) => STRING,
-                Value::Array(_) => ARRAY,
-                Value::Object(_) => OBJECT,
-            };
-        }
-    }
+    let named = named || kinds != 0 || s.contains_key("const");
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(subs)) = s.get(key) {
             for sub in subs {
-                kinds |= kinds_within(sub, root, references);
+                kinds |= kinds_within(sub, root, references, named);
             }
         }
     }
-    if *references > 0 {
-        if let Some(target) = referenced(schema, root) {
-            *references -= 1;
-            kinds |= kinds_within(target, root, references);
-        }
+    if let Some(target) = referenced(schema, root).filter(|_| *references > 0) {
+        *references -= 1;
+        kinds |= kinds_within(target, root, references, named);
+    }
+    if kinds != 0 && s.get("nullable") == Some(&Value::Bool(true)) {
+        kinds |= NULL;
+    }
+    if kinds == 0 && !named { STRING } else { kinds }
+}
+
+/// The kinds that `type` and `enum` of the schema `s` name.
+fn own_kinds(s: &Map<String, Value>) -> u8 {
+    let types = match s.get("type") {
+        Some(Value::Array(ts)) => &ts[..],
+        Some(t) => std::slice::from_ref(t),
+        None => &[],
+    };
+    let listed = s.get("enum").and_then(Value::as_array).into_iter().flatten().map(|v| match v {
+        Value::Null => NULL,
+        Value::Bool(_) => BOOLEAN,
+        Value::Number(n) if n.as_i64().is_some() || n.as_u64().is_some() => INTEGER,
+        Value::Number(_) => NUMBER,
+        Value::String(_) => STRING,
+        Value::Array(_) => ARRAY,
+        Value::Object(_) => OBJECT,
+    });
+    types.iter().filter_map(Value::as_str).map(kind_named).chain(listed).fold(0, |all, k| all | k)
+}
+
+/// [`allowed_kinds`] as v1.13 found them: without `nullable` and `const`, and with strings in every option that names no kind.
+/// `known`: what a reference led to so far.
+fn kinds_before(schema: &Value, root: &Value, references: &mut usize, known: &mut Known) -> u8 {
+    let Value::Object(s) = schema else { return STRING };
+    let mut kinds = own_kinds(s);
+    for sub in ["anyOf", "oneOf", "allOf"].iter().filter_map(|k| s.get(*k)?.as_array()).flatten() {
+        kinds |= kinds_before(sub, root, references, known);
+    }
+    if *references > 0 && let Some(target) = referenced(schema, root) {
+        *references -= 1;
+        let place = (std::ptr::from_ref(target), *references);
+        let (found, left) = known.get(&place).copied().unwrap_or_else(|| {
+            let found = (kinds_before(target, root, references, known), *references);
+            known.insert(place, found);
+            found
+        });
+        kinds |= found;
+        *references = left;
     }
     if kinds == 0 { STRING } else { kinds }
 }
 
+/// How many options the schema `s` has in its combinators. Who visits them counts them first: some end at once.
+fn options_of(s: &Map<String, Value>) -> usize {
+    ["anyOf", "oneOf", "allOf"].iter().filter_map(|k| s.get(*k)?.as_array()).map(Vec::len).sum()
+}
+
+/// What [`kinds_before`] found behind a reference: the kinds, and how many references are left then. Both depend on the
+/// schema there and on how many were left before.
+type Known = HashMap<(*const Value, usize), (u8, usize)>;
+
+/// [`kinds_before`] of the schemas that the values of one call have, each found once, however many values share it, and each
+/// definition once, however many schemas refer to it. The schemas must stay where they are as long as this is used.
+#[derive(Default)]
+pub(crate) struct KindsOnce(RefCell<(HashMap<*const Value, u8>, Known)>);
+
+impl KindsOnce {
+    pub(crate) fn of(&self, schema: &Value, root: &Value) -> u8 {
+        let (all, known) = &mut *self.0.borrow_mut();
+        *all.entry(std::ptr::from_ref(schema)).or_insert_with(|| kinds_before(schema, root, &mut { MAX_REFERENCES }, known))
+    }
+}
+
 /// Maps a schema type name, after strip and lowercase, through the alias table.
 fn kind_named(name: &str) -> u8 {
-    match pyjson::py_strip(name).to_lowercase().as_str() {
+    let name = pyjson::py_strip(name);
+    // No name of the table is longer, so a long one is not copied.
+    if name.len() > 8 {
+        return OTHER;
+    }
+    match name.to_lowercase().as_str() {
         "null" => NULL,
         "integer" | "int" | "int32" | "int64" | "uint" | "uint32" | "uint64" | "long" | "short" | "unsigned" => INTEGER,
         "number" | "float" | "float32" | "float64" | "double" => NUMBER,
@@ -1247,6 +1450,328 @@ fn kind_named(name: &str) -> u8 {
         "string" | "str" | "text" | "varchar" | "char" | "enum" => STRING,
         _ => OTHER,
     }
+}
+
+/// A parameter's text as a value of its schema, or `None` where the text itself is the value.
+///
+/// A text that stands in a list of values is that value; when a string and another value are written alike, the first of
+/// them. Where the schema allows any text, `beside` reads it: each model has its own rule for a string beside other kinds.
+/// A text that the schema does not allow as a string is the value that an `enum` or `const` in one of its options writes
+/// that way, goes by the other kinds ([`read_as`]), or is a string in JSON quotes: with
+/// `{"anyOf": [{"type": "integer"}, {"const": "auto"}]}`, `"auto"` is the string without them.
+pub(crate) fn read_text(v: &str, schema: &Value, root: &Value, beside: impl Fn(&str, u8) -> Option<Py>) -> Option<Py> {
+    let kinds = allowed_kinds(schema, root);
+    if let Some(value) = listed(schema, root).and_then(|l| l.into_iter().find(|x| written(x) == v)) {
+        return if value.is_string() { None } else { pyjson::loads(v) };
+    }
+    let fits = |value: &Py| serde_json::from_str(&value.dumps()).map_or(true, |x| allows(&x, schema, root));
+    if kinds & STRING != 0 && allows(&Value::String(v.to_string()), schema, root) {
+        // An option can name a kind that the schema around it forbids. Then the text is the value.
+        return beside(v, kinds).filter(fits);
+    }
+    if literal(v, schema, root, 0).is_some_and(|x| allows(x, schema, root)) {
+        return pyjson::loads(v);
+    }
+    if kinds & STRING == 0 {
+        return read_as(v, kinds);
+    }
+    read_as(v, kinds & !STRING).filter(fits)
+}
+
+/// Whether `schema` allows the value `v`, by `type`, `nullable`, `enum`, `const`, the combinators and local references.
+/// What stands inside an object or a list is not looked at: one with a wrong member is still the object that was meant.
+/// Behind [`MAX_LIST_DEPTH`] references and options in a row it gives up ([`work::give_up`]).
+pub(crate) fn allows(v: &Value, schema: &Value, root: &Value) -> bool {
+    allows_within(v, schema, root, &mut Vec::new(), 0)
+}
+
+/// [`allows`] at `depth`, behind the references to `path`. A reference to a schema that is being looked at allows nothing
+/// more. Once the work is spent, the answer means nothing: who counts throws it away.
+fn allows_within(v: &Value, schema: &Value, root: &Value, path: &mut Vec<*const Value>, depth: usize) -> bool {
+    let Value::Object(s) = schema else { return schema != &Value::Bool(false) };
+    if depth >= MAX_LIST_DEPTH {
+        work::give_up();
+        return true;
+    }
+    if !visit(s) {
+        return true;
+    }
+    if v.is_null() && s.get("nullable") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    let options = |k: &str| s.get(k).and_then(Value::as_array);
+    let plain = has_type(v, s.get("type")) && options("enum").is_none_or(|e| e.iter().any(|x| equal(x, v))) && s.get("const").is_none_or(|c| equal(c, v));
+    let mut within = |x: &Value| allows_within(v, x, root, path, depth + 1);
+    let combined = plain
+        && ["anyOf", "oneOf"].iter().all(|k| options(k).is_none_or(|o| o.iter().any(&mut within)))
+        && options("allOf").is_none_or(|o| o.iter().all(&mut within));
+    match referenced(schema, root).filter(|_| combined) {
+        None => combined,
+        Some(target) if path.contains(&std::ptr::from_ref(target)) => false,
+        Some(target) => {
+            path.push(target);
+            let allowed = allows_within(v, target, root, path, depth + 1);
+            path.pop();
+            allowed
+        }
+    }
+}
+
+/// Counts one look at the schema `s`: itself, its options, its type names, and all that `enum` and `const` list. False: the
+/// work is spent. Then nothing of it is looked at any more, not even for its size.
+fn visit(s: &Map<String, Value>) -> bool {
+    let values = || ["enum", "const"].iter().filter_map(|k| s.get(*k)).map(size).sum::<usize>();
+    !work::spent() && spend(1 + options_of(s) + type_names(s) + values())
+}
+
+/// How many names the `type` of the schema `s` lists.
+pub(crate) fn type_names(s: &Map<String, Value>) -> usize {
+    s.get("type").and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+/// Whether two values are the same in JSON Schema: `1` and `1.0` are, and the order of an object's members says nothing.
+fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || ((x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64()),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| equal(x, y)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, x)| y.get(k).is_some_and(|y| equal(x, y))),
+        _ => a == b,
+    }
+}
+
+/// A text that two values share when they are [`equal`].
+fn alike(v: &Value) -> String {
+    match v {
+        Value::Number(n) if n.is_f64() => n.as_f64().filter(|x| x.fract() == 0.0 && !rounded(v)).map_or_else(|| n.to_string(), |x| format!("{}", x as i64)),
+        Value::Array(all) => format!("[{}]", all.iter().map(alike).collect::<Vec<_>>().join(",")),
+        Value::Object(members) => {
+            let mut all: Vec<_> = members.iter().map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), alike(v))).collect();
+            all.sort();
+            format!("{{{}}}", all.join(","))
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// At least as many bytes as [`alike`] writes for `v`.
+fn alike_bytes(v: &Value) -> usize {
+    let text = |s: &str| 2 + s.len() + s.bytes().map(|b| if b < b' ' { 5 } else { usize::from(b == b'"' || b == b'\\') }).sum::<usize>();
+    match v {
+        Value::String(s) => text(s),
+        Value::Array(all) => 2 + all.iter().map(|v| 1 + alike_bytes(v)).sum::<usize>(),
+        Value::Object(members) => 2 + members.iter().map(|(k, v)| 2 + text(k) + alike_bytes(v)).sum::<usize>(),
+        _ => 32,
+    }
+}
+
+/// A value as the chat templates write it into a call: a string as it is, everything else as Python's JSON.
+pub(crate) fn written(v: &Value) -> String {
+    v.as_str().map_or_else(|| pyjson::dumps(v), str::to_string)
+}
+
+/// The most references and options on the way to a list of values.
+const MAX_LIST_DEPTH: usize = 64;
+
+/// The most schemas and values that [`listed`] reads: they are held in memory. The text that it makes of a value counts as
+/// one more for each 64 bytes. Behind it, it gives up ([`work::give_up`]).
+const MAX_LISTED: usize = 500_000;
+
+/// What tells a value of a list from the others: whether it is a string, and its text ([`alike`] for all but strings, whose
+/// text is not copied).
+type Name<'a> = (bool, Cow<'a, str>);
+
+/// A value of a list with its name.
+type Entry<'a> = (Name<'a>, &'a Value);
+
+/// All values that `schema` allows, when it is a list of values: `enum`, `const`, null and booleans, behind references
+/// into `root` and in the options of `anyOf`, `oneOf` and `allOf`. What else stands beside the list rules out values. None
+/// when the schema allows anything else. The grammar of a forced call and the reader of every call both use it, so that
+/// they see the same list.
+pub(crate) fn listed<'a>(schema: &'a Value, root: &'a Value) -> Option<Vec<&'a Value>> {
+    let all = listed_within(schema, root, &mut Vec::new(), &mut { MAX_LISTED })?;
+    Some(all.into_iter().map(|(_, v)| v).collect())
+}
+
+/// The steps of a look at the name of each of these values.
+fn compared(values: &[Entry]) -> usize {
+    values.iter().map(|((_, text), _)| 1 + text.len() / 32).sum()
+}
+
+/// [`listed`] behind the schemas of `path`, with `left` of [`MAX_LISTED`]. A reference to a schema that is being read adds
+/// nothing, so references in a circle end.
+fn listed_within<'a>(schema: &'a Value, root: &'a Value, path: &mut Vec<*const Value>, left: &mut usize) -> Option<Vec<Entry<'a>>> {
+    static NULL: Value = Value::Null;
+    static BOOLEANS: [Value; 2] = [Value::Bool(true), Value::Bool(false)];
+    let s = schema.as_object().filter(|_| path.len() < MAX_LIST_DEPTH)?;
+    let entry = |v: &'a Value| -> Entry<'a> { ((v.is_string(), v.as_str().map_or_else(|| Cow::Owned(alike(v)), Cow::Borrowed)), v) };
+    let options = |k: &str| s.get(k).and_then(Value::as_array).filter(|o| !o.is_empty());
+    if !visit(s) {
+        return None;
+    }
+    // Counted before any text is made.
+    let held = |v: &Value| 1 + if v.is_string() { 0 } else { alike_bytes(v) / 64 };
+    let Some(rest) = left.checked_sub(1 + options("enum").into_iter().flatten().chain(s.get("const")).map(held).sum::<usize>()) else {
+        work::give_up();
+        return None;
+    };
+    *left = rest;
+    // The lists that must all hold a value, and what stands beside them and is no list.
+    let (mut lists, mut beside) = (Vec::new(), Vec::new());
+    if let Some(values) = s.get("enum").and_then(Value::as_array) {
+        // A whole number above 2^64 has lost its last digits here, so its text is not known.
+        if values.iter().any(rounded) {
+            return None;
+        }
+        lists.push(values.iter().map(entry).collect::<Vec<_>>());
+    }
+    if let Some(value) = s.get("const") {
+        if rounded(value) {
+            return None;
+        }
+        lists.push(vec![entry(value)]);
+    }
+    let inline = !lists.is_empty();
+    let kinds: Vec<&str> = match s.get("type") {
+        Some(Value::String(t)) => vec![t],
+        Some(Value::Array(ts)) => ts.iter().map(|t| t.as_str().unwrap_or_default()).collect(),
+        _ => Vec::new(),
+    };
+    if !kinds.is_empty() && kinds.iter().all(|t| *t == "null" || *t == "boolean") {
+        // Each of the two names once, however often it stands there.
+        let second = kinds.iter().find(|t| **t != kinds[0]);
+        let of = |t: &str| if t == "null" { std::slice::from_ref(&NULL) } else { &BOOLEANS[..] };
+        let mut values: Vec<_> = of(kinds[0]).iter().chain(second.into_iter().flat_map(|t| of(t))).map(entry).collect();
+        if inline {
+            values.push(entry(&NULL)); // see below
+        }
+        lists.push(values);
+    }
+    let mut inside = |x: &'a Value| {
+        path.push(x);
+        let values = listed_within(x, root, path, left);
+        path.pop();
+        values
+    };
+    // The values that come up from the options are moved here, and their names are compared.
+    let brought = |all: &[Vec<Entry>]| spend(all.iter().map(|values| compared(values)).sum());
+    for key in ["anyOf", "oneOf"] {
+        let Some(each) = options(key) else { continue };
+        match each.iter().map(&mut inside).collect::<Option<Vec<_>>>() {
+            Some(all) if !brought(&all) => return None,
+            None => beside.push((key, &each[..])),
+            Some(all) if key == "anyOf" => lists.push(all.into_iter().flatten().collect()),
+            Some(all) => {
+                let mut held: HashMap<&Name, usize> = HashMap::new();
+                for values in &all {
+                    for name in values.iter().map(|(name, _)| name).collect::<HashSet<_>>() {
+                        *held.entry(name).or_default() += 1;
+                    }
+                }
+                let once: Vec<bool> = all.iter().flatten().map(|(name, _)| held[name] == 1).collect();
+                lists.push(all.into_iter().flatten().zip(once).filter_map(|(value, once)| once.then_some(value)).collect());
+            }
+        }
+    }
+    for part in options("allOf").into_iter().flatten() {
+        match inside(part) {
+            Some(values) => lists.push(values),
+            None => beside.push(("allOf", std::slice::from_ref(part))),
+        }
+    }
+    if let Some(target) = referenced(schema, root) {
+        if path.contains(&std::ptr::from_ref(target)) {
+            lists.push(Vec::new());
+        } else {
+            path.push(target);
+            let values = listed_within(target, root, path, left);
+            path.pop();
+            match values {
+                Some(values) => lists.push(values),
+                None => beside.push(("$ref", std::slice::from_ref(target))),
+            }
+        }
+    }
+    let mut lists = lists.into_iter();
+    let mut values = lists.next()?;
+    for other in lists {
+        if !spend(compared(&values) + compared(&other)) {
+            return None;
+        }
+        let names: HashSet<&Name> = other.iter().map(|(name, _)| name).collect();
+        values.retain(|(name, _)| names.contains(name));
+    }
+    if !spend(values.len() * (1 + type_names(s))) {
+        return None;
+    }
+    // A null in the schema's own list was put there on purpose, whatever its `type` says.
+    values.retain(|(_, v)| (inline && v.is_null()) || (has_type(v, s.get("type")) && in_bounds(v, s)));
+    for (key, parts) in beside {
+        if !spend(values.len() * parts.len()) {
+            return None;
+        }
+        values.retain(|(_, v)| {
+            let mut held = parts.iter().filter(|p| !work::spent() && allows(v, p, root));
+            held.next().is_some() && (key != "oneOf" || held.next().is_none())
+        });
+    }
+    if s.get("nullable") == Some(&Value::Bool(true)) && !values.iter().any(|(_, v)| v.is_null()) {
+        values.push(entry(&NULL));
+    }
+    Some(values)
+}
+
+/// A whole number that the JSON reader holds as a float, without its last digits.
+fn rounded(v: &Value) -> bool {
+    v.is_f64() && v.as_f64().is_some_and(|x| x.fract() == 0.0 && x.abs() >= 9_007_199_254_740_992.0)
+}
+
+/// The value written like `text` that is no string and stands in an `enum` or `const` of `schema` or of its options.
+fn literal<'a>(text: &str, schema: &'a Value, root: &'a Value, depth: usize) -> Option<&'a Value> {
+    let s = schema.as_object().filter(|s| depth < MAX_LIST_DEPTH && visit(s))?;
+    let array = |k: &str| s.get(k).and_then(Value::as_array).into_iter().flatten();
+    let own = array("enum").chain(s.get("const")).find(|v| !v.is_string() && written(v) == text);
+    own.or_else(|| {
+        let mut more = ["anyOf", "oneOf", "allOf"].into_iter().flat_map(array).chain(referenced(schema, root));
+        more.find_map(|x| literal(text, x, root, depth + 1))
+    })
+}
+
+/// Whether the `type` of a schema (a name, a list of names or none) allows the value `v`.
+pub(crate) fn has_type(v: &Value, types: Option<&Value>) -> bool {
+    let is = |t: &str| match t {
+        "string" => v.is_string(),
+        "null" => v.is_null(),
+        "boolean" => v.is_boolean(),
+        "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|x| x.fract() == 0.0),
+        "number" => v.is_number(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => true,
+    };
+    match types {
+        Some(Value::String(t)) => is(t),
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).any(is),
+        _ => true,
+    }
+}
+
+/// Whether `v` is no number or keeps to the bounds of the schema `s`, as far as a float shows it: a divisor counts only
+/// between whole numbers that a float holds.
+fn in_bounds(v: &Value, s: &Map<String, Value>) -> bool {
+    const WHOLE: f64 = 9_007_199_254_740_992.0;
+    let Some(x) = v.as_f64() else { return true };
+    let bound = |k: &str| s.get(k).and_then(Value::as_f64);
+    let exact = x.abs() < WHOLE;
+    bound("minimum").is_none_or(|b| x >= b)
+        && bound("maximum").is_none_or(|b| x <= b)
+        && bound("exclusiveMinimum").is_none_or(|b| x > b || (x == b && !exact))
+        && bound("exclusiveMaximum").is_none_or(|b| x < b || (x == b && !exact))
+        && bound("multipleOf").is_none_or(|b| !exact || b < 1.0 || b >= WHOLE || x.fract() != 0.0 || b.fract() != 0.0 || x % b == 0.0)
+}
+
+/// Whether the text `v` of a parameter with the schema `schema` is read as `value`.
+pub(crate) fn reads_as(v: &str, schema: &Value, root: &Value, value: &Value) -> bool {
+    read_text(v, schema, root, read_as).is_some_and(|x| serde_json::from_str::<Value>(&x.dumps()).is_ok_and(|x| x == *value))
 }
 
 /// Reads text `v` as the first allowed kind it fits, in the order null,
@@ -1343,6 +1868,68 @@ mod tests {
             return MARKER_IDS[i];
         }
         specials().into_iter().find(|(_, s)| s == text).map(|(id, _)| id).expect("known special token")
+    }
+
+    /// [`kinds_before`] without a memory: each definition is read for each reference to it.
+    fn kinds_each_time(schema: &Value, root: &Value, references: &mut usize) -> u8 {
+        let Value::Object(s) = schema else { return STRING };
+        let mut kinds = own_kinds(s);
+        for sub in ["anyOf", "oneOf", "allOf"].iter().filter_map(|k| s.get(*k)?.as_array()).flatten() {
+            kinds |= kinds_each_time(sub, root, references);
+        }
+        if *references > 0 && let Some(target) = referenced(schema, root) {
+            *references -= 1;
+            kinds |= kinds_each_time(target, root, references);
+        }
+        if kinds == 0 { STRING } else { kinds }
+    }
+
+    /// The kinds behind references are the same whether a definition was read before or not, also where the references end:
+    /// definitions that refer to one another and to themselves, each with a kind of its own, in every order.
+    #[test]
+    fn known_definitions_change_no_kinds() {
+        let name = |i: usize| format!("#/$defs/D{}", i % 7);
+        let to = |i: usize| json!({"$ref": name(i)});
+        let kinds = ["null", "integer", "number", "boolean", "object", "array", "string"];
+        let one = |i: usize| json!({"type": kinds[i], "anyOf": vec![to(i * i + 3); 1 + i % 3], "allOf": vec![to(5 * i + 1); i % 2], "$ref": name(i + 1)});
+        let defs: Map<String, Value> = (0..7).map(|i| (format!("D{i}"), one(i))).collect();
+        let wide: Vec<Value> = (0..40).map(|n| json!({"oneOf": (0..n).map(to).collect::<Vec<_>>(), "allOf": [{"anyOf": [to(n), {"enum": [1.5]}]}]})).collect();
+        let reference = json!({"$ref": "#/$defs/E"});
+        let few: Vec<Value> = (0..5).map(|n| json!({"allOf": vec![reference.clone(); 61 + n], "anyOf": [{"$ref": "#/$defs/F"}]})).collect();
+        let mut root = json!({"$defs": defs, "properties": {}});
+        root["$defs"]["E"] = json!({"type": "integer"});
+        root["$defs"]["F"] = json!({"type": "boolean", "$ref": "#/$defs/G"});
+        root["$defs"]["G"] = json!({"type": "null"});
+        let all: Vec<Value> = wide.into_iter().chain(few).collect();
+        let alone: Vec<u8> = all.iter().map(|s| kinds_each_time(s, &root, &mut { MAX_REFERENCES })).collect();
+        for order in [all.iter().enumerate().collect::<Vec<_>>(), all.iter().enumerate().rev().collect()] {
+            let once = KindsOnce::default();
+            for (i, schema) in order {
+                assert_eq!(once.of(schema, &root), alone[i], "{schema}");
+            }
+        }
+        assert!(alone.iter().collect::<HashSet<_>>().len() > 2, "{alone:?}");
+    }
+
+    /// Every name of the table is found in any case and between blanks; a longer name is none of them.
+    #[test]
+    fn the_names_of_kinds() {
+        let table: [(u8, &[&str]); 7] = [
+            (NULL, &["null"]),
+            (INTEGER, &["integer", "int", "int32", "int64", "uint", "uint32", "uint64", "long", "short", "unsigned"]),
+            (NUMBER, &["number", "float", "float32", "float64", "double"]),
+            (BOOLEAN, &["boolean", "bool"]),
+            (OBJECT, &["object", "dict"]),
+            (ARRAY, &["array", "arr", "list", "sequence"]),
+            (STRING, &["string", "str", "text", "varchar", "char", "enum"]),
+        ];
+        for (kind, name) in table.iter().flat_map(|(kind, names)| names.iter().map(move |n| (*kind, *n))) {
+            for written in [name.to_string(), name.to_uppercase(), format!(" \t{name}\n{}", " ".repeat(40))] {
+                assert_eq!(kind_named(&written), kind, "{written:?}");
+            }
+            assert_eq!(kind_named(&format!("{name}{name}{name}")), OTHER);
+        }
+        assert_eq!([kind_named(""), kind_named("sequences"), kind_named("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")], [OTHER; 3]);
     }
 
     fn function_tool(name: &str, properties: Value) -> Value {
@@ -1656,6 +2243,61 @@ mod tests {
         vec![function_tool("save", json!({"path": {"type": "string"}, "text": {"type": "string"}}))]
     }
 
+    /// A call that the model writes while it thinks counts, also when the model thinks on, closes the thinking and answers.
+    /// Nothing of that is lost: the text up to the `</think>` is reasoning, and the text behind it is the answer.
+    #[test]
+    fn a_call_inside_the_thinking_counts_and_the_answer_after_it_stays() {
+        let g = grammar();
+        let call = "\n<function=save>\n<parameter=path>\na.txt\n</parameter>\n</function>\n";
+        let run = |after: &[&str], one_by_one: bool| {
+            let mut sp = StreamParser::new(ParseOptions { tools: save_tool(), thinking: true, ..Default::default() });
+            let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+            for piece in ["I could call ", "<tool_call>", call, "</tool_call>"].iter().chain(after) {
+                let deltas: Vec<Delta> = match *piece {
+                    p @ ("<tool_call>" | "</tool_call>" | "</think>") => vec![sp.push_token(&g, id_of(p), "")],
+                    p if one_by_one => p.split_inclusive(|_: char| true).map(|c| sp.push_token(&g, 0, c)).collect(),
+                    p => vec![sp.push_token(&g, 0, p)],
+                };
+                for d in deltas {
+                    reasoning.push_str(d.reasoning.as_deref().unwrap_or(""));
+                    content.push_str(d.content.as_deref().unwrap_or(""));
+                    calls.extend(d.tool_calls);
+                }
+            }
+            let d = sp.finish(&g, "");
+            reasoning.push_str(d.reasoning.as_deref().unwrap_or(""));
+            content.push_str(d.content.as_deref().unwrap_or(""));
+            calls.extend(d.tool_calls);
+            let r = sp.result();
+            assert_eq!((r.reasoning.unwrap_or_default(), r.content.unwrap_or_default(), r.tool_calls.unwrap_or_default().len()), (reasoning.clone(), content.clone(), calls.len()), "{after:?}: the stream is the whole reply");
+            (reasoning, content, calls.len())
+        };
+        for one_by_one in [false, true] {
+            let reply = |reasoning: &str, content: &str, calls: usize| (reasoning.to_string(), content.to_string(), calls);
+            assert_eq!(run(&[" but no.", "</think>", "The answer."], one_by_one), reply("I could call  but no.", "The answer.", 1));
+            // Another call after the answer counts too. Text behind that one is not returned, as behind every call.
+            assert_eq!(run(&[" but no.", "</think>", "Now.", "<tool_call>", call, "</tool_call>", "Then."], one_by_one), reply("I could call  but no.", "Now.", 2));
+            assert_eq!(run(&["</think>", "Now. ", "</think>", "Then."], one_by_one), reply("I could call ", "Now. Then.", 1));
+            // Nothing follows, or no `</think>` came: as after every call.
+            for after in [&[][..], &["</think>"], &["</think>", "\n\n"], &["Then."]] {
+                assert_eq!(run(after, one_by_one), reply("I could call ", "", 1), "{after:?}");
+            }
+        }
+    }
+
+    /// The streamed content is the whole one, also when the answer begins with blank lines and a call follows.
+    #[test]
+    fn the_text_before_a_call_is_streamed_whole() {
+        let g = grammar();
+        let mut sp = StreamParser::new(ParseOptions { tools: save_tool(), ..Default::default() });
+        let mut content = String::new();
+        for (id, text) in [(0, "\n\nx"), (0, " <fun"), (id_of("<tool_call>"), ""), (0, "\n<function=save>\n</function>\n"), (id_of("</tool_call>"), "")] {
+            content.push_str(sp.push_token(&g, id, text).content.as_deref().unwrap_or(""));
+        }
+        content.push_str(sp.finish(&g, "").content.as_deref().unwrap_or(""));
+        assert_eq!((content.trim_start(), sp.result().content.as_deref()), ("x <fun", Some("x <fun")));
+    }
+
     /// Function tags in a parameter value, for example in source code that the call writes, are part of the value.
     #[test]
     fn function_tags_inside_a_value_are_text() {
@@ -1829,6 +2471,40 @@ mod tests {
         sp.push_text(&g, &format!("<function=save><parameter=text>{value}</parameter></function>"));
         assert_eq!(sp.finish(&g, "").tool_calls.len(), 1);
         assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
+    /// A value that a schema lists is found however the schema and the model write it.
+    #[test]
+    fn a_listed_value_is_found_however_it_is_written() {
+        for (schema, given, want) in [
+            (json!({"enum": ["auto", 1.0]}), json!("1"), json!(1)),
+            (json!({"enum": ["auto", 1.0]}), json!("1.0"), json!(1.0)),
+            (json!({"enum": ["auto", 1.0]}), json!("2"), json!("2")),
+            (json!({"allOf": [{"enum": [{"a": 1, "b": 2}, "x"]}, {"enum": [{"b": 2, "a": 1}]}]}), json!("{\"a\": 1, \"b\": 2}"), json!({"a": 1, "b": 2})),
+            // A whole number fits both options. It stays a number, although `oneOf` asks for exactly one.
+            (json!({"oneOf": [{"type": "integer"}, {"type": "number"}]}), json!("5"), json!(5)),
+        ] {
+            let tool = json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"p": schema}}}});
+            let got = assign_schema_kinds(&json!({"p": given}).to_string(), "f", &[tool]);
+            assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), json!({"p": want}), "{schema}: {given}");
+        }
+    }
+
+    /// Without room for the work, a whole call is read as v1.13 read it: no `nullable`, and a text in every option without a kind.
+    #[test]
+    fn a_call_behind_the_limit_is_read_as_before() {
+        let heavy = json!({"allOf": vec![json!({"$ref": "#/$defs/L"}); 2_000]});
+        let properties = json!({"h": heavy, "a": {"type": "string", "nullable": true}, "b": {"type": "integer"}, "c": {"enum": ["7", 7]}});
+        let tool = |heavy: bool| {
+            let mut properties = properties.clone();
+            if !heavy {
+                properties["h"] = json!({"type": "string"});
+            }
+            json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": properties, "$defs": {"L": {"enum": (0..4_000).collect::<Vec<_>>()}}}}})
+        };
+        let given = r#"{"h": "x", "a": "null", "b": "5", "c": "7"}"#;
+        assert_eq!(assign_schema_kinds(given, "f", &[tool(false)]), r#"{"h": "x", "a": null, "b": 5, "c": "7"}"#);
+        assert_eq!(assign_schema_kinds(given, "f", &[tool(true)]), r#"{"h": "x", "a": "null", "b": 5, "c": 7}"#);
     }
 
     /// Values whose schema is a local reference get the kinds of the schema that it names.
@@ -2838,4 +3514,117 @@ mod tests {
         ("A13", "<parameter=k>1</parameter>\n</parameter>\n", "{\"k\": \"1\"}"),
         ("A14", "<parameter=k>1</parameter> and no more", "{\"k\": \"1\"}"),
     ];
+
+    /// What the grammar writes for a listed value is read as this value, and the list holds what the schema allows.
+    #[test]
+    fn a_listed_value_is_read_as_itself() {
+        let root = json!({"$defs": {"Color": {"type": "string", "enum": ["red", "2"]}, "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"const": "red"}]}}});
+        for (schema, want) in [
+            (json!({"enum": ["1", 2, null, true, 1.5, [1], {"a": null}]}), json!(["1", 2, null, true, 1.5, [1], {"a": null}])),
+            (json!({"type": ["string", "null"], "enum": ["null", "red"]}), json!(["null", "red"])),
+            (json!({"type": "string", "enum": ["red", null, 5]}), json!(["red", null])),
+            (json!({"type": "string", "enum": ["red"], "nullable": true}), json!(["red", null])),
+            (json!({"enum": ["red", "blue"], "const": "blue"}), json!(["blue"])),
+            (json!({"oneOf": [{"enum": ["a", "b"]}, {"enum": ["b", 1]}]}), json!(["a", 1])),
+            (json!({"anyOf": [{"$ref": "#/$defs/Color"}, {"type": ["boolean", "null"]}]}), json!(["red", "2", true, false, null])),
+            (json!({"allOf": [{"$ref": "#/$defs/Loop"}]}), json!(["red"])),
+            (json!({"const": 1}), json!([1])),
+            // What stands beside a list rules out values: another list, a type behind a reference, the other options.
+            (json!({"allOf": [{"enum": [1, 2, "2", "3"]}, {"enum": ["3", 2, 3]}]}), json!([2, "3"])),
+            (json!({"allOf": [{"enum": [1]}, {"enum": [2]}]}), json!([])),
+            (json!({"$ref": "#/$defs/Color", "enum": ["red", "blue"]}), json!(["red"])),
+            (json!({"enum": ["a", 1, 2.5], "allOf": [{"type": ["integer", "string"]}]}), json!(["a", 1])),
+            (json!({"enum": ["a", 1], "oneOf": [{"type": "string"}, {"type": ["string", "integer"]}]}), json!([1])),
+            (json!({"$ref": "#/$defs/Color", "nullable": true}), json!(["red", "2", null])),
+        ] {
+            assert_eq!(listed(&schema, &root).map(|l| json!(l)), Some(want.clone()), "{schema}");
+            for value in want.as_array().unwrap() {
+                let text = written(value);
+                let read = read_text(&text, &schema, &root, read_as).unwrap_or(Py::Str(text));
+                assert_eq!(serde_json::from_str::<Value>(&read.dumps()).unwrap(), *value, "{schema}");
+            }
+        }
+        for free in [json!({}), json!({"type": "string"}), json!({"type": ["boolean", "string"]}), json!({"anyOf": [{"const": 1}, {"type": "integer"}]}), json!({"enum": [1e20]})] {
+            assert_eq!(listed(&free, &root), None, "{free}");
+        }
+    }
+
+    /// Beside a list, a text goes by what the schema allows. Where it allows any text, everything is read as before.
+    #[test]
+    fn a_text_beside_a_list_is_read_by_the_schema() {
+        let root = json!({"$defs": {"Color": {"type": "string", "enum": ["red"]}}});
+        for (schema, text, want) in [
+            (json!({"anyOf": [{"type": "integer"}, {"const": "auto"}]}), "\"auto\"", json!("auto")),
+            (json!({"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/Color"}]}), "007", json!(7)),
+            (json!({"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/Color"}]}), "blue", json!("blue")),
+            (json!({"anyOf": [{"type": "string"}, {"const": 1}]}), "2", json!("2")),
+            (json!({"type": "object", "anyOf": [{"required": ["a"]}]}), "{\"a\": 1}", json!({"a": 1})),
+            (json!({"type": "integer", "nullable": true}), "null", json!(null)),
+            (json!({"type": "string", "nullable": true}), "null", json!(null)),
+            // the word "null" in a list is written like null: the entry of the list, the first one of two
+            (json!({"type": ["string", "null"], "enum": ["null", "red"]}), "null", json!("null")),
+            (json!({"enum": ["null", null]}), "null", json!("null")),
+            (json!({"enum": [null, "null"]}), "null", json!(null)),
+            (json!({"type": ["string", "integer"]}), "007", json!(7)),
+            (json!({"type": ["string", "array"]}), "\"a b\"", json!("a b")),
+        ] {
+            let read = read_text(text, &schema, &root, read_as).unwrap_or(Py::Str(text.to_string()));
+            assert_eq!(serde_json::from_str::<Value>(&read.dumps()).unwrap(), want, "{schema} {text}");
+        }
+    }
+
+    /// An option allows null, and the schema around it only text: the word null is the text. Without that, it is null.
+    #[test]
+    fn a_null_that_the_schema_forbids_stays_a_text() {
+        let options = json!([{"type": "string", "nullable": true}, {"const": 1}]);
+        let read = |schema: Value| read_text("null", &schema, &schema, read_as).map(|p| p.dumps());
+        assert_eq!(read(json!({"type": "string", "anyOf": options})), None);
+        assert_eq!(read(json!({"anyOf": options})), Some("null".to_string()));
+    }
+
+    /// Behind the limit of work the kinds are the same as before it, also in a circle and behind a schema that was read before.
+    #[test]
+    fn the_kinds_read_once_are_the_kinds() {
+        let root = json!({"$defs": {"Color": {"enum": ["red", null]}, "N": {"enum": [1, 2.5]}, "Any": {"description": "x"}, "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "boolean"}]},
+            "A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"},
+            "C": {"anyOf": [{"$ref": "#/$defs/D"}, {"type": "integer"}]}, "D": {"anyOf": [{"$ref": "#/$defs/C"}, {"type": "null"}]}}});
+        let of = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+        let all = json!([
+            {}, true, {"type": "integer"}, {"type": ["string", "null"]}, {"const": 1}, {"const": "a"}, {"enum": [[], {}]}, {"type": "integer", "nullable": true}, {"nullable": true},
+            of("Color"), of("N"), of("Any"), of("Loop"), of("A"), of("B"), of("C"), of("D"), of("None"), {"anyOf": [of("Color"), of("N")]}, {"type": "object", "anyOf": [of("Any"), {"required": ["a"]}]},
+            {"allOf": [of("Color"), of("Color")], "type": "string"}, {"oneOf": [{"type": "integer"}, {}]}, {"anyOf": [true, {"const": 5}]},
+        ]);
+        let all = all.as_array().unwrap();
+        let (there, back): (Vec<_>, Vec<_>) = (all.iter().collect(), all.iter().rev().collect());
+        for order in [there, back] {
+            let once = KindsOnce::default();
+            for schema in order.iter().chain(&order) {
+                assert_eq!(once.of(schema, &root), kinds_each_time(schema, &root, &mut { MAX_REFERENCES }), "{schema}");
+            }
+        }
+        // These are v1.13's kinds, which know neither `nullable` nor `const`.
+        let of = |schema: Value| kinds_each_time(&schema, &root, &mut { MAX_REFERENCES });
+        assert_eq!([of(json!({"type": "integer", "nullable": true})), of(json!({"const": 1})), of(json!({"type": "object", "anyOf": [{}]}))], [INTEGER, STRING, OBJECT | STRING]);
+    }
+
+    /// The options of a schema stand inside one another as deep as a request's JSON can nest them, behind references in a
+    /// row. Reading such a schema ends, on the stack of a tokio thread.
+    #[test]
+    fn deep_options_behind_references_fit_a_tokio_stack() {
+        let chain = |links: usize, options: usize| {
+            let next = |i: usize| (0..options).fold(json!({"$ref": format!("#/$defs/d{}", i + 1)}), |s, _| json!({"anyOf": [s]}));
+            let mut defs: serde_json::Map<String, Value> = (0..links).map(|i| (format!("d{i}"), next(i))).collect();
+            defs.insert(format!("d{links}"), json!({"enum": ["7", 8]}));
+            json!({"$defs": defs, "properties": {"v": {"$ref": "#/$defs/d0"}}})
+        };
+        let read = |root: Value| {
+            let texts = move || ["7", "8"].map(|v| read_text(v, &root["properties"]["v"], &root, read_as).map(|p| p.dumps()));
+            std::thread::Builder::new().stack_size(2 << 20).spawn(texts).unwrap().join().unwrap()
+        };
+        // 31 references with an option each: the list is found, so 8 is a number and 7 the text
+        assert_eq!(read(chain(30, 1)), [None, Some("8".to_string())]);
+        // behind more than 64 the list is not found; the kinds are, up to 64 references
+        assert_eq!(read(chain(63, 55)), [Some("7".to_string()), Some("8".to_string())]);
+        assert_eq!(read(chain(200, 55)), [None, None]);
+    }
 }

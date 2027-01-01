@@ -15,6 +15,8 @@ Options:
   --no-setup         install only; dgxer setup does the rest at any time
   --yes              answer yes to every question (installing Rust, uninstalling); with --recipe, setup asks nothing
                      either. It never agrees to a change of the system
+  --fetch-only       check the host and fetch what the install needs, the image or the source; install nothing. Servers
+                     may run meanwhile
   --dry-run          check the host and print every step; change nothing and fetch nothing
                      (from source, it reads the release tag's commit with git ls-remote)
   --uninstall        remove what this script installed under the prefix; container images and prepared weights stay,

@@ -249,17 +249,21 @@ async fn function_markup_quoted_in_the_thinking_is_not_a_call() {
 }
 
 /// The `<tool_call>` marker, one token, also ends thinking that `</think>` did not close (`is_call_open` in
-/// src/parser.rs; the doc of `Stops` in src/api.rs). Ordinary tokens that spell it are thinking like any text. The
-/// same on both models; each request asks for thinking, which Qwen3.8 does not do by default.
+/// src/parser.rs; the doc of `Stops` in src/api.rs). When a `</think>` and an answer follow the call, the reply holds the
+/// answer beside it. Ordinary tokens that spell the marker are thinking like any text. The same on both models; each request asks for
+/// thinking, which Qwen3.8 does not do by default.
 #[tokio::test]
 async fn the_call_marker_ends_the_thinking_and_its_spelling_does_not() {
     let Some(d) = checkpoint() else { return };
     let quoted = format!("Write {CALL} later.");
-    let marker = serve(&d, |tok| {
-        let ids = tok.encode(&format!("{quoted}</think>Done."));
-        assert!(ids.contains(&tok.token_to_id("<tool_call>").unwrap()));
-        ids
-    });
+    let with_marker = |text: &str| {
+        serve(&d, |tok| {
+            let ids = tok.encode(text);
+            assert!(ids.contains(&tok.token_to_id("<tool_call>").unwrap()));
+            ids
+        })
+    };
+    let (marker, closed) = (with_marker(&quoted), with_marker(&format!("{quoted}</think>Done.")));
     let spelled = serve(&d, |tok| {
         // With the file's added tokens left out, every marker name in a text encodes as ordinary tokens.
         let path = d.join("tokenizer.json");
@@ -276,6 +280,9 @@ async fn the_call_marker_ends_the_thinking_and_its_spelling_does_not() {
         let c = marker.chat(asked(), stream).await;
         assert_eq!((c.reasoning.as_str(), c.content.as_str(), c.finish.as_str()), ("Write ", "", "tool_calls"), "stream {stream}: {c:?}");
         assert_eq!(c.calls, call, "stream {stream}");
+        let c = closed.chat(asked(), stream).await;
+        assert_eq!((c.reasoning.as_str(), c.content.as_str(), c.finish.as_str()), ("Write  later.", "Done.", "tool_calls"), "stream {stream}: {c:?}");
+        assert_eq!(c.calls, call, "stream {stream}");
         let c = spelled.chat(asked(), stream).await;
         assert_eq!((c.reasoning.as_str(), c.content.as_str(), c.finish.as_str()), (quoted.as_str(), "Done.", "stop"), "stream {stream}: {c:?}");
         assert!(c.calls.is_empty(), "stream {stream}: {c:?}");
@@ -289,6 +296,10 @@ async fn the_call_marker_ends_the_thinking_and_its_spelling_does_not() {
     spelled.thought();
     let c = r["content"].as_array().unwrap();
     assert_eq!((c.len(), &c[0]["thinking"], &c[1]["text"], &r["stop_reason"]), (2, &json!(quoted), &json!("Done."), &json!("end_turn")), "{r}");
+    let r = post(&closed.app, "/v1/messages", body()).await;
+    closed.thought();
+    let c = r["content"].as_array().unwrap();
+    assert_eq!((c.len(), &c[0]["thinking"], &c[1]["text"], &c[2]["type"], &r["stop_reason"]), (3, &json!("Write  later."), &json!("Done."), &json!("tool_use"), &json!("tool_use")), "{r}");
 
     let body = || json!({"model": "m", "input": "q", "tools": responses_tools(), "max_output_tokens": 200, "reasoning": {"effort": "high"}});
     let r = post(&marker.app, "/v1/responses", body()).await;
@@ -299,6 +310,80 @@ async fn the_call_marker_ends_the_thinking_and_its_spelling_does_not() {
     spelled.thought();
     let out = r["output"].as_array().unwrap();
     assert_eq!((out.len(), &out[0]["content"][0]["text"], &out[1]["content"][0]["text"]), (2, &json!(quoted), &json!("Done.")), "{r}");
+    let r = post(&closed.app, "/v1/responses", body()).await;
+    closed.thought();
+    let out = r["output"].as_array().unwrap();
+    assert_eq!((out.len(), &out[0]["content"][0]["text"], &out[1]["content"][0]["text"], &out[2]["type"]), (3, &json!("Write  later."), &json!("Done."), &json!("function_call")), "{r}");
+}
+
+/// Thinking, answer and calls of a reply, put together from the parts of the stream.
+async fn streamed(app: &axum::Router, path: &str, mut body: Value) -> (String, String, Vec<(String, Value)>) {
+    body["stream"] = json!(true);
+    let req = Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    let raw = app.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let (mut thinking, mut text, mut calls) = (String::new(), String::new(), Vec::<(String, String)>::new());
+    for e in String::from_utf8_lossy(&raw).lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok()) {
+        let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+        match e["type"].as_str().unwrap_or("") {
+            "content_block_start" if e["content_block"]["type"] == "tool_use" => calls.push((s(&e["content_block"]["name"]), String::new())),
+            "content_block_delta" => {
+                thinking += &s(&e["delta"]["thinking"]);
+                text += &s(&e["delta"]["text"]);
+                if let Some(part) = e["delta"]["partial_json"].as_str() {
+                    calls.last_mut().unwrap().1 += part;
+                }
+            }
+            "response.output_item.added" if e["item"]["type"] == "function_call" => calls.push((s(&e["item"]["name"]), String::new())),
+            "response.reasoning_text.delta" => thinking += &s(&e["delta"]),
+            "response.output_text.delta" => text += &s(&e["delta"]),
+            "response.function_call_arguments.delta" => calls.last_mut().unwrap().1 += &s(&e["delta"]),
+            _ => {}
+        }
+    }
+    (thinking, text, calls.into_iter().map(|(n, a)| (n, serde_json::from_str(&a).unwrap())).collect())
+}
+
+/// A call inside the thinking, more thinking, `</think>` and an answer: with and without a stream, all three routes give
+/// the same thinking, answer and call.
+#[tokio::test]
+async fn a_call_inside_the_thinking_and_the_answer_after_it_are_the_same_in_a_stream() {
+    let Some(d) = checkpoint() else { return };
+    let s = serve(&d, |tok| tok.encode(&format!("Write {CALL} later.</think>\n\nDone. ")));
+    let args = json!({"city": "Oslo"});
+    let want = ("Write  later.".to_string(), "Done.".to_string(), vec![("get_weather".to_string(), args.clone())]);
+    for stream in [false, true] {
+        let c = s.chat(json!({"tools": chat_tools(), "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}}), stream).await;
+        let calls: Vec<(String, Value)> = c.calls.iter().map(|(n, a)| (n.clone(), serde_json::from_str(a).unwrap())).collect();
+        assert_eq!((c.reasoning.clone(), c.content.trim().to_string(), calls), want, "stream {stream}: {c:?}");
+    }
+    let body = messages_body(json!({"tools": messages_tools(), "max_tokens": 200, "thinking": {"type": "enabled", "budget_tokens": 100}}));
+    let r = post(&s.app, "/v1/messages", body.clone()).await;
+    let c = &r["content"];
+    assert_eq!((&c[0]["thinking"], &c[1]["text"], &c[2]["name"], &c[2]["input"], c.as_array().unwrap().len()), (&json!(want.0), &json!(want.1), &json!("get_weather"), &args, 3), "{r}");
+    assert_eq!(streamed(&s.app, "/v1/messages", body).await, want, "/v1/messages");
+    let body = json!({"model": "m", "input": "q", "tools": responses_tools(), "max_output_tokens": 200, "reasoning": {"effort": "high"}});
+    let r = post(&s.app, "/v1/responses", body.clone()).await;
+    let out = &r["output"];
+    assert_eq!((&out[0]["content"][0]["text"], &out[1]["content"][0]["text"], &out[2]["name"], out.as_array().unwrap().len()), (&json!(want.0), &json!(want.1), &json!("get_weather"), 3), "{r}");
+    assert_eq!(serde_json::from_str::<Value>(out[2]["arguments"].as_str().unwrap()).unwrap(), args);
+    assert_eq!(streamed(&s.app, "/v1/responses", body).await, want, "/v1/responses");
+}
+
+/// The same reply with stop strings. One that begins as the call's end does holds that text back, which must still come
+/// before the thinking behind it. One of blanks does not count in the blank line before the answer.
+#[tokio::test]
+async fn stop_strings_beside_a_call_inside_the_thinking() {
+    let Some(d) = checkpoint() else { return };
+    let s = serve(&d, |tok| tok.encode(&format!("Write {CALL} later.</think>\n\nDone.\n\nMore")));
+    for (stop, answer, finish) in [("</tool_call>\nEND", "Done.\n\nMore", "tool_calls"), ("\n\n", "Done.", "stop")] {
+        for stream in [false, true] {
+            let c = s.chat(json!({"tools": chat_tools(), "stop": [stop], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": true}}), stream).await;
+            let calls: Vec<(String, Value)> = c.calls.iter().map(|(n, a)| (n.clone(), serde_json::from_str(a).unwrap())).collect();
+            assert_eq!((c.reasoning.as_str(), c.content.trim(), calls), ("Write  later.", answer, vec![("get_weather".to_string(), json!({"city": "Oslo"}))]), "{stop:?}, stream {stream}: {c:?}");
+            // Which word a stop string gives beside a call is not this test's question; it must not be the token limit.
+            assert!(c.finish == finish || c.finish == "tool_calls", "{stop:?}, stream {stream}: {c:?}");
+        }
+    }
 }
 
 /// The token limit inside the thinking: the reply says so, holds the thinking and no answer, and counts the thinking.

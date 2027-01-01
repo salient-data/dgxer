@@ -71,6 +71,9 @@
 //! * Tool calls are parsed when they close, so a streamed call arrives whole:
 //!   `response.output_item.added`, one `response.function_call_arguments.delta`
 //!   with all the arguments, `.done`, `response.output_item.done`.
+//! * The functions inside a `namespace` tool whose name starts with `mcp__` are offered to the model under joined names
+//!   ([`Namespaced`]); other namespaces are left out of the prompt. The calls carry
+//!   the function's own `name` and its `namespace`, and are read back that way from `input`.
 //! * `usage.input_tokens_details.cached_tokens` is the prefix/turn cache hit length. `reasoning_tokens`
 //!   counts the generated tokens before `</think>`.
 //! * Errors use the chat route's envelope `{"error": {"message", "type",
@@ -95,6 +98,7 @@
 //! with `incomplete_details.reason` `max_output_tokens` when the length limit
 //! ended generation. Any `model` is served by the loaded model and echoed.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -106,7 +110,7 @@ use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
-use crate::api::{ApiError, AppState, ChatPrep, ChatRun, LeftOut, Outcome, REASONING_EFFORTS, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, now, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
+use crate::api::{ApiError, AppState, CONTEXT_LENGTH_EXCEEDED, ChatFormat, ChatPrep, ChatRun, LeadBreaks, LeftOut, Outcome, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, now, omitted, random_hex, render_chat, request_effort, submit_chat, until_closed};
 use crate::engine::FinishReason;
 #[cfg(not(dgx_muse))]
 use crate::parser::{Delta, ParsedCall, StreamParser};
@@ -330,7 +334,7 @@ fn left_out_of_tool_results(req: &Map<String, Value>, images: bool) -> LeftOut {
 /// `instructions` and `input` as OpenAI chat messages. With `vision` (the
 /// server's image input), `input_image` parts of user messages and function
 /// call outputs become chat image parts instead of notes.
-fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
+fn chat_messages(req: &Map<String, Value>, images: bool, names: &Namespaced) -> Result<Vec<Value>> {
     let mut out: Vec<Value> = Vec::new();
     match req.get("instructions") {
         None | Some(Value::Null) => {}
@@ -389,7 +393,7 @@ fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
                     Some(v @ Value::Object(_)) => v.to_string(),
                     Some(_) => return Err(bad(format!("{at}.arguments: must be a JSON string"), "input")),
                 };
-                turn.calls.push(json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}));
+                turn.calls.push(json!({"id": call_id, "type": "function", "function": {"name": names.known_as(obj, name), "arguments": arguments}}));
             }
             "function_call_output" => {
                 turn.flush(&mut out);
@@ -406,6 +410,13 @@ fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
                 }
             }
             "item_reference" => return Err(bad(format!("{at}: item_reference is not supported: this server stores no items"), "input")),
+            // An item that only the hosted API or another tool of the client writes. A conversation that began there goes on
+            // here: a call and its result become their notes.
+            t if t.ends_with("_call") => turn.text.push(omitted(t, images)),
+            t if t.ends_with("_call_output") => {
+                turn.flush(&mut out);
+                out.push(json!({"role": "user", "content": omitted(t, images)}));
+            }
             t => return Err(bad(format!("{at}: unsupported input item type '{t}'"), "input")),
         }
     }
@@ -416,9 +427,195 @@ fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// The function tools in chat form, and the tools left out because this server does not run them: the type and the name
-/// of each (`web_search`, `namespace` and the like; Codex sends both beside its functions).
-fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<(String, String)>)> {
+/// The namespaces whose functions the model gets: Codex names the tools of an MCP server this way. Its own groups, such as those
+/// for goals, stay out of the prompt, as before, and are named in the log.
+const MCP_NAMESPACE: &str = "mcp__";
+
+/// The namespace that a request may write for its functions outside every namespace.
+const DEFAULT_NAMESPACE: &str = "functions";
+
+/// The most bytes of all names of a request's namespaces' functions, each counted with its namespace.
+const MAX_NAMES: usize = 128 << 10;
+
+/// The functions of a request's `namespace` tools that are offered ([`MCP_NAMESPACE`]): in Codex, the tools of an MCP server. A model has one list of functions
+/// and no namespaces, so each is offered to it under one joined name (`mcp__jira` and `search` give `mcp__jira__search`),
+/// and a call of it goes back under its own name and namespace, as two fields.
+#[derive(Default)]
+struct Namespaced {
+    /// By the name that the model knows.
+    known: HashMap<String, Joined>,
+    /// The name that the model knows, by namespace and own name.
+    offered: HashMap<(String, String), String>,
+}
+
+struct Joined {
+    namespace: String,
+    name: String,
+}
+
+/// Whether the model gets the functions of the namespace tool `group`.
+fn is_offered(group: &Value) -> bool {
+    group.get("name").and_then(Value::as_str).is_some_and(|n| n.starts_with(MCP_NAMESPACE))
+}
+
+/// The name of a function tool, in the flat shape or in the nested chat shape.
+fn tool_name(t: &Value) -> Option<&str> {
+    t.get("name").or_else(|| t.get("function").and_then(|f| f.get("name"))).and_then(Value::as_str)
+}
+
+fn is_type(t: &Value, ty: &str) -> bool {
+    t.get("type").and_then(Value::as_str).unwrap_or("function") == ty
+}
+
+impl Namespaced {
+    /// An error when two different functions would get the same name: a call of it could belong to either.
+    fn of(req: &Map<String, Value>) -> Result<Self> {
+        let mut names = Namespaced::default();
+        let plain: HashSet<&str> = listed(req.get("tools")).filter(|t| is_type(t, "function")).filter_map(tool_name).collect();
+        let mut left = MAX_NAMES;
+        for group in listed(req.get("tools")).filter(|t| is_type(t, "namespace") && is_offered(t)) {
+            let namespace = group.get("name").and_then(Value::as_str).unwrap_or("");
+            for name in listed(group.get("tools")).filter(|t| is_type(t, "function")).filter_map(tool_name) {
+                // Each function carries its namespace's name, here and in the prompt.
+                left = left
+                    .checked_sub(namespace.len() + name.len())
+                    .ok_or_else(|| bad(format!("tools: the names of the namespaces' functions, each with its namespace, are longer than {MAX_NAMES} bytes together; send fewer functions or shorter names"), "tools"))?;
+                if names.find(namespace, name).is_some() {
+                    continue;
+                }
+                let joined = join(namespace, name);
+                let other = names.known.get(&joined).map(|n| format!("'{}' of namespace '{}'", n.name, n.namespace));
+                if let Some(other) = other.or_else(|| plain.contains(joined.as_str()).then(|| format!("the function '{joined}'"))) {
+                    return Err(bad(format!("tools: '{name}' of namespace '{namespace}' and {other} have the same name for the model, '{joined}'; rename one of them"), "tools"));
+                }
+                names.offered.insert((namespace.into(), name.into()), joined.clone());
+                names.known.insert(joined, Joined { namespace: namespace.into(), name: name.into() });
+            }
+        }
+        Ok(names)
+    }
+
+    /// The name that the model knows the function `name` of `namespace` by, when the request offers it.
+    fn find(&self, namespace: &str, name: &str) -> Option<&String> {
+        self.offered.get(&(namespace.to_string(), name.to_string()))
+    }
+
+    /// The name that the model knows the function `v` names by: `name`, joined with the `namespace` beside it if there is one.
+    fn known_as(&self, v: &Map<String, Value>, name: &str) -> String {
+        match v.get("namespace").and_then(Value::as_str) {
+            Some(ns) => self.find(ns, name).cloned().unwrap_or_else(|| join(ns, name)),
+            None => name.to_string(),
+        }
+    }
+
+    /// The function's own name, for a name that the model wrote.
+    fn own_name<'a>(&'a self, known: &'a str) -> &'a str {
+        self.known.get(known).map_or(known, |n| &n.name)
+    }
+
+    /// A `function_call` item with its function's own name, and with its namespace if it has one.
+    fn call(&self, id: &str, call_id: &str, known: &str, arguments: &str, status: &str) -> Value {
+        let mut item = json!({"type": "function_call", "id": id, "call_id": call_id, "name": self.own_name(known), "arguments": arguments, "status": status});
+        if let Some(n) = self.known.get(known) {
+            item["namespace"] = json!(n.namespace);
+        }
+        item
+    }
+}
+
+fn join(namespace: &str, name: &str) -> String {
+    match namespace {
+        "" | DEFAULT_NAMESPACE => name.to_string(),
+        ns if ns.ends_with('_') || name.starts_with('_') => format!("{ns}{name}"),
+        ns => format!("{ns}__{name}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joined_names() {
+    for (namespace, name, joined) in [
+        ("mcp__jira", "search", "mcp__jira__search"),
+        ("mcp__jira__", "search", "mcp__jira__search"),
+        ("crm", "_find", "crm_find"),
+        ("functions", "shell", "shell"),
+        ("", "shell", "shell"),
+    ] {
+        assert_eq!(join(namespace, name), joined);
+    }
+}
+
+/// A forced function counts by its namespace and name together, not by the name that the model sees.
+#[cfg(test)]
+#[test]
+fn a_choice_names_an_offered_pair() {
+    let req = json!({"tools": [{"type": "namespace", "name": "mcp__a", "tools": [{"type": "function", "name": "b__c"}]}]});
+    let names = Namespaced::of(req.as_object().unwrap()).ok().unwrap();
+    let choice = |ns: Value, name: &str| chat_tool_choice(&json!({"type": "function", "namespace": ns, "name": name}), &[], &[], &names).ok().flatten().map(|c| c["function"]["name"].clone());
+    assert_eq!(choice(json!("mcp__a"), "b__c"), Some(json!("mcp__a__b__c")));
+    // joined they give the same text
+    assert_eq!(choice(json!("mcp__a__b"), "c"), None);
+    assert_eq!(choice(json!("x"), "y"), None);
+    for ns in [json!("functions"), json!(""), Value::Null] {
+        assert_eq!(choice(ns, "shell"), Some(json!("shell")));
+    }
+}
+
+/// A function tool in chat form. `at`: its place in the request, for an error.
+fn chat_function(t: &Value, at: &str) -> Result<Value> {
+    // The flat Responses shape; the nested chat shape is accepted too.
+    let f = match t.get("function") {
+        Some(f @ Value::Object(_)) if t.get("name").is_none() => f,
+        _ => t,
+    };
+    let name = f.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("{at}.name: Field required"), "tools"))?;
+    let parameters = match f.get("parameters") {
+        None | Some(Value::Null) => json!({"type": "object", "properties": {}}),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => return Err(bad(format!("{at}.parameters: must be a JSON schema object"), "tools")),
+    };
+    let mut func = json!({"name": name, "parameters": parameters});
+    if let Some(d) = f.get("description").filter(|d| !d.is_null()) {
+        func["description"] = d.clone();
+    }
+    Ok(func)
+}
+
+/// The functions of the namespace tool `group` in chat form. What the namespace says of itself, such as an MCP server's own
+/// instructions, stands before the description of its first function. Tools in it that are no functions go to `dropped`.
+/// `defer_loading` has no effect: this server has no tool search that could load a function later.
+fn namespace_functions(group: &Value, at: &str, names: &Namespaced, dropped: &mut Vec<(String, String)>) -> Result<Vec<Value>> {
+    let namespace = group.get("name").and_then(Value::as_str).unwrap_or("");
+    // Codex writes this sentence when there is nothing to say.
+    let nothing = format!("Tools in the {namespace} namespace.");
+    let mut about = group.get("description").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty() && *d != nothing);
+    let (mut out, mut seen) = (Vec::<Value>::new(), HashSet::new());
+    for (i, t) in listed(group.get("tools")).enumerate() {
+        if !is_type(t, "function") {
+            let ty = t.get("type").and_then(Value::as_str).unwrap_or("");
+            dropped.push((ty.to_string(), tool_name(t).unwrap_or(ty).to_string()));
+            continue;
+        }
+        let mut func = chat_function(t, &format!("{at}.tools.{i}"))?;
+        let known = names.find(namespace, func["name"].as_str().unwrap_or(""));
+        func["name"] = json!(known);
+        if !seen.insert(known) {
+            continue;
+        }
+        if let Some(a) = about.take() {
+            func["description"] = json!(format!("{a}\n\n{}", func["description"].as_str().unwrap_or("")).trim_end());
+        }
+        out.push(json!({"type": "function", "function": func}));
+    }
+    if out.is_empty() {
+        dropped.push(("namespace".into(), if namespace.is_empty() { "namespace" } else { namespace }.into()));
+    }
+    Ok(out)
+}
+
+/// The function tools in chat form, those of MCP namespaces under their joined names, and the tools left out because this
+/// server does not run them: the type and the name of each (`web_search` and the like; Codex sends it beside its functions).
+fn chat_tools(req: &Map<String, Value>, names: &Namespaced) -> Result<(Vec<Value>, Vec<(String, String)>)> {
     let tools = match req.get("tools") {
         None | Some(Value::Null) => return Ok((Vec::new(), Vec::new())),
         Some(Value::Array(t)) => t,
@@ -433,33 +630,25 @@ fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<(String, Stri
             Some(v) => return Err(bad(format!("tools.{i}.type: must be a string, got {v}"), "tools")),
         };
         if ty != "function" {
-            // A function under a wrong type is a mistake to report, not a tool to leave out.
-            if t.get("parameters").is_some() || t.get("function").is_some() {
+            // A function under a wrong type is a mistake to report, not a tool to leave out. Codex's `tool_search` has
+            // `parameters` too, but no name.
+            if t.get("function").is_some() || (t.get("parameters").is_some() && t.get("name").is_some()) {
                 return Err(bad(format!("tools.{i}.type: a function tool has the type 'function', got '{ty}'"), "tools"));
+            }
+            if ty == "namespace" && is_offered(t) {
+                out.extend(namespace_functions(t, &format!("tools.{i}"), names, &mut dropped)?);
+                continue;
             }
             let name = t.get("name").and_then(Value::as_str).unwrap_or(ty);
             dropped.push((ty.to_string(), name.to_string()));
             continue;
         }
-        // The flat Responses shape; the nested chat shape is accepted too.
-        let f = match t.get("function") {
-            Some(f @ Value::Object(_)) if t.get("name").is_none() => f,
-            _ => t,
-        };
-        let name = f.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("tools.{i}.name: Field required"), "tools"))?;
-        let parameters = match f.get("parameters") {
-            None | Some(Value::Null) => json!({"type": "object", "properties": {}}),
-            Some(p @ Value::Object(_)) => p.clone(),
-            Some(_) => return Err(bad(format!("tools.{i}.parameters: must be a JSON schema object"), "tools")),
-        };
-        let mut func = json!({"name": name, "parameters": parameters});
-        if let Some(d) = f.get("description").filter(|d| !d.is_null()) {
-            func["description"] = d.clone();
-        }
+        #[cfg_attr(not(dgx_muse), allow(unused_mut))]
+        let mut func = chat_function(t, &format!("tools.{i}"))?;
         // Muse's encoder refuses a deferred function: it must see the flag.
         #[cfg(dgx_muse)]
         {
-            if let Some(d) = t.get("defer_loading").or_else(|| f.get("defer_loading")) {
+            if let Some(d) = t.get("defer_loading").or_else(|| t.get("function").and_then(|f| f.get("defer_loading"))) {
                 func["defer_loading"] = d.clone();
             }
         }
@@ -470,7 +659,7 @@ fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<(String, Stri
 
 /// `tool_choice` in chat form. A choice that only left-out tools could satisfy (one of them by its type or name, or
 /// `required` with no function tool left) becomes auto, as on `/v1/messages`.
-fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[(String, String)]) -> Result<Option<Value>> {
+fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[(String, String)], names: &Namespaced) -> Result<Option<Value>> {
     match tc {
         Value::Null => Ok(None),
         Value::String(s) if s == "required" && tools.is_empty() && !dropped.is_empty() => Ok(Some(json!("auto"))),
@@ -482,7 +671,17 @@ fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[(String, String)]) -
                 .or_else(|| o.get("function").and_then(|f| f.get("name")))
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("tool_choice.name: Field required", "tool_choice"))?;
-            Ok(Some(json!({"type": "function", "function": {"name": name}})))
+            // Two names that were not offered can join to one that was: the call of another function would be forced.
+            let offered = |ns: &str| match ns {
+                "" | DEFAULT_NAMESPACE => !names.known.contains_key(name),
+                ns => names.find(ns, name).is_some(),
+            };
+            if let Some(ns) = o.get("namespace").and_then(Value::as_str)
+                && !offered(ns)
+            {
+                return Err(bad(format!("tool_choice: the function '{name}' of the namespace '{ns}' is not in tools"), "tool_choice"));
+            }
+            Ok(Some(json!({"type": "function", "function": {"name": names.known_as(o, name)}})))
         }
         _ => Err(bad(format!("tool_choice must be \"auto\", \"none\", \"required\" or {{\"type\": \"function\", \"name\": ...}}, got {tc}"), "tool_choice")),
     }
@@ -490,16 +689,17 @@ fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[(String, String)]) -
 
 /// The Responses request as an OpenAI chat request body for
 /// [`crate::api::render_chat`] / [`crate::api::submit_chat`].
-pub(crate) fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value> {
+pub(crate) fn chat_body(req: &Map<String, Value>, model: ChatFormat, images: bool) -> Result<Value> {
     let mut body = Map::new();
-    body.insert("messages".into(), Value::Array(chat_messages(req, images)?));
-    let (tools, dropped) = chat_tools(req)?;
+    let names = Namespaced::of(req)?;
+    body.insert("messages".into(), Value::Array(chat_messages(req, images, &names)?));
+    let (tools, dropped) = chat_tools(req, &names)?;
     if !dropped.is_empty() {
         let names: Vec<&str> = dropped.iter().map(|(_, n)| n.as_str()).collect();
         eprintln!("dgx-server: warning: left out of the prompt, a tool this server does not run: {}", names.join(", "));
     }
     if let Some(tc) = req.get("tool_choice")
-        && let Some(c) = chat_tool_choice(tc, &tools, &dropped)? {
+        && let Some(c) = chat_tool_choice(tc, &tools, &dropped, &names)? {
             body.insert("tool_choice".into(), c);
         }
     if !tools.is_empty() {
@@ -529,8 +729,7 @@ pub(crate) fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value>
         None | Some(Value::Null) => None,
         Some(Value::Object(r)) => match r.get("effort") {
             None | Some(Value::Null) => None,
-            Some(Value::String(e)) if template_effort(e).is_some() => Some(e.clone()),
-            Some(e) => return Err(bad(format!("reasoning.effort must be one of {REASONING_EFFORTS:?}, got {e}"), "reasoning.effort")),
+            Some(e) => Some(request_effort(model, e).map_err(|accepted| bad(format!("reasoning.effort must be one of {accepted}, got {e}"), "reasoning.effort"))?),
         },
         Some(_) => return Err(bad("reasoning must be an object", "reasoning")),
     };
@@ -556,29 +755,6 @@ pub(crate) fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value>
 
 // ── response translation ─────────────────────────────────────────────────────
 
-/// Drops leading whitespace of an item's text across stream pieces (the
-/// model writes "\n\n" after `</think>`).
-#[derive(Default)]
-struct LeadTrim {
-    started: bool,
-}
-
-impl LeadTrim {
-    fn apply(&mut self, s: &str) -> Option<String> {
-        // Muse's text goes through as written: it starts with no blank lines of the format's.
-        #[cfg(dgx_muse)]
-        {
-            self.started = true;
-        }
-        let s = if self.started { s } else { s.trim_start() };
-        if s.is_empty() {
-            return None;
-        }
-        self.started = true;
-        Some(s.to_string())
-    }
-}
-
 /// Whether tool calls in the output are returned: not with tool_choice
 /// none, and not when the request defines no tools.
 fn emits_calls(prep: &ChatPrep) -> bool {
@@ -602,9 +778,8 @@ fn message_item(id: &str, text: &str, status: &str) -> Value {
            "content": [{"type": "output_text", "text": text, "annotations": []}]})
 }
 
-fn call_item(id: &str, call_id: &str, c: &ParsedCall) -> Value {
-    let status = if c.cut { "incomplete" } else { "completed" };
-    json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": c.sent_arguments(), "status": status})
+fn call_item(id: &str, call_id: &str, c: &ParsedCall, names: &Namespaced) -> Value {
+    names.call(id, call_id, &c.name, c.sent_arguments(), if c.cut { "incomplete" } else { "completed" })
 }
 
 /// The response status, `incomplete_details`, and the status of the last
@@ -714,13 +889,14 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         let mut turn = turn;
         let st = st_b;
         let r = (|| {
-            let cbody = chat_body(&req, st.cfg.vision.enabled)?;
+            let cbody = chat_body(&req, st.cfg.chat_format, st.cfg.vision.enabled)?;
             let prep = render_chat(&st, &cbody, st.cfg.max_model_len)?;
             if prep.prompt.len() >= st.cfg.max_model_len {
-                return Err(bad(
+                let e = bad(
                     format!("This model's maximum context length is {} tokens. However, your request has {} input tokens.", st.cfg.max_model_len, prep.prompt.len()),
                     "input",
-                ));
+                );
+                return Err(ApiError { code: Some(CONTEXT_LENGTH_EXCEEDED), ..e });
             }
             submit_chat(&st, &cbody, prep, true, &mut turn, left)
         })();
@@ -733,6 +909,7 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     let thinking = prep.thinking;
     let emit_calls = emits_calls(&prep);
     let base = response_base(&req, &item_id("resp"), &model);
+    let names = crate::grammar::off_worker(|| Namespaced::of(&req))?;
 
     if !stream {
         let mut sp = StreamParser::new(opt);
@@ -750,8 +927,8 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         sp.finish(&st.qwen3, "");
         let parsed = sp.result();
         let (status, incomplete, last_status) = final_status(&out);
-        let reasoning = parsed.reasoning.as_deref().and_then(|r| LeadTrim::default().apply(r));
-        let text = parsed.content.as_deref().and_then(|t| LeadTrim::default().apply(t));
+        let reasoning = parsed.reasoning.as_deref().and_then(|r| LeadBreaks::default().apply(r));
+        let text = parsed.content.as_deref().and_then(|t| LeadBreaks::default().apply(&sp.indented(t)));
         let calls: Vec<ParsedCall> = if emit_calls { parsed.tool_calls.unwrap_or_default() } else { Vec::new() };
         let with_message = text.is_some() || calls.is_empty();
         let mut output = Vec::new();
@@ -764,7 +941,7 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             let s = if calls.is_empty() { last_status } else { "completed" };
             output.push(message_item(&item_id("msg"), text.as_deref().unwrap_or(""), s));
         }
-        output.extend(calls.iter().map(|c| call_item(&item_id("fc"), &item_id("call"), c)));
+        output.extend(calls.iter().map(|c| call_item(&item_id("fc"), &item_id("call"), c, &names)));
         let u = usage(prompt_len, out.cached_tokens, out.completion_tokens, reasoning_tokens(&st, thinking, &out));
         return Ok(Json(response_obj(&base, status, output, u, incomplete, Value::Null)).into_response());
     }
@@ -783,10 +960,11 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         seq: 0,
         output: Vec::new(),
         open: None,
-        think: LeadTrim::default(),
-        text: LeadTrim::default(),
+        think: LeadBreaks::default(),
+        text: LeadBreaks::default(),
         emit_calls,
         encrypted,
+        names,
         calls_sent: 0,
         message_sent: false,
         #[cfg(dgx_muse)]
@@ -864,10 +1042,11 @@ struct ItemWriter {
     seq: u64,
     output: Vec<Value>,
     open: Option<OpenItem>,
-    think: LeadTrim,
-    text: LeadTrim,
+    think: LeadBreaks,
+    text: LeadBreaks,
     emit_calls: bool,
     encrypted: bool,
+    names: Namespaced,
     calls_sent: usize,
     message_sent: bool,
     #[cfg(dgx_muse)]
@@ -963,12 +1142,13 @@ impl ItemWriter {
         let index = self.output.len();
         let id = item_id("fc");
         let call_id = item_id("call");
-        let added = json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": "", "status": "in_progress"});
-        let item = call_item(&id, &call_id, c);
+        let added = self.names.call(&id, &call_id, &c.name, "", "in_progress");
+        let item = call_item(&id, &call_id, c, &self.names);
+        let name = item["name"].clone();
         self.calls_sent += 1;
         let ok = self.send("response.output_item.added", json!({"output_index": index, "item": added}))
             && self.send("response.function_call_arguments.delta", json!({"item_id": id, "output_index": index, "delta": c.sent_arguments()}))
-            && self.send("response.function_call_arguments.done", json!({"item_id": id, "output_index": index, "name": c.name, "arguments": c.sent_arguments()}))
+            && self.send("response.function_call_arguments.done", json!({"item_id": id, "output_index": index, "name": name, "arguments": c.sent_arguments()}))
             && self.send("response.output_item.done", json!({"output_index": index, "item": item}));
         #[cfg(dgx_muse)]
         if ok {

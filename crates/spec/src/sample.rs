@@ -105,6 +105,13 @@ pub struct SampleOut {
     pub tokens: [i32; MAX_OUT],
 }
 
+impl SampleOut {
+    /// The tokens emitted.
+    pub fn tokens(&self) -> &[i32] {
+        &self.tokens[..self.n_tokens as usize]
+    }
+}
+
 const _: () = assert!(size_of::<SampleSeq>() == 40);
 const _: () = assert!(size_of::<SampleRow>() == 32 + 8 * MAX_CAND);
 const _: () = assert!(size_of::<SampleDraft>() == 56);

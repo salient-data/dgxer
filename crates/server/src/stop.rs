@@ -127,14 +127,13 @@ impl StopFilter {
         out
     }
 
-    /// Muse: reasoning has gone by, so blanks before the next character are not the answer.
-    #[cfg(dgx_muse)]
+    /// Thinking has gone by, so blanks before the next character are not the answer.
     pub fn thought(&mut self) {
         self.lead = true;
     }
 
-    /// Muse: a message has ended. What is held is released, and no match goes on into the next message.
-    #[cfg(dgx_muse)]
+    /// A message of Muse has ended, or a call in the thinking of the Qwen models. What is held is released, and no match goes
+    /// on into what follows.
     pub fn end_message(&mut self) -> Vec<Piece> {
         self.markers.clear();
         self.lead &= self.held.iter().all(|p| is_blank(&p.text));

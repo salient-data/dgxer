@@ -11,11 +11,12 @@ use dgx_sched::quantum::{LayerKind, LayerModel, Layout, Pacer, PassCursor, PlanC
 use dgx_sched::sched::{AdmitError, Config, Scheduler, round_tokens};
 use dgx_server::engine::{EngineEvent, FinishReason, GenerateRequest, QueueLimits, RequestId, SamplingParams, WaitTicket};
 use dgx_server::grammar::{GrammarMatcher, failure_event};
-use dgx_spec::round::{ERR_CATCHUP, ERR_ROWS, LERR_CATCHUP, LERR_NONFINITE};
+use dgx_spec::round::{ERR_CATCHUP, ERR_ROWS, LERR_CATCHUP, LERR_NO_TOKEN, LERR_NONFINITE};
 use dgx_spec::sample::SampleSeq;
 use tokio::sync::mpsc;
 
 use crate::admit_gate::{AdmitGate, Mark, PARK, Wake, gather, park};
+use crate::lanes_soon::{LaneCount, LaneWait, wanted};
 use crate::pictures::{ReqMedia, Seen, Sight, gives_way};
 use crate::tower::{GpuTower, OnStream};
 use crate::robust::Robust;
@@ -685,6 +686,8 @@ struct Worker {
     text_first: Option<TextFirst>,
     /// Holds admission while the front request waits for KV pages and nothing has changed ([`AdmitGate`]).
     gate: AdmitGate,
+    /// Holds a pass back for lanes that are about to go free ([`LaneWait`]).
+    lane_wait: LaneWait,
     /// The front request's deferral for KV pages and its bounded backfill ([`KvDeferral`]).
     kv_defer: KvDeferral,
     /// DGX_ADMIT_TRACE: the (request, reason) of the last skip line, so a request logs once per reason change.
@@ -869,6 +872,15 @@ fn waits_for_turn(prompt: &[u32], pending: &[Option<Pending>], lanes: &[Option<R
         })
 }
 
+/// The lanes as [`LaneWait`] counts them. `free`: those of the scheduler. A lane that ended holds one of three places: its
+/// request waits for the STOP, its state for the check, or its release for the answer of its prompt end.
+fn lane_count(free: usize, lanes: &[Option<Running>], pending: &[Option<Pending>], deferred: &[Option<bool>]) -> LaneCount {
+    let stops = |r: &&Running| matches!(r.kind, Kind::Round { stopping: Some(_) });
+    let stopping = lanes.iter().flatten().filter(stops).count();
+    let checking = pending.iter().zip(deferred).filter(|(p, d)| p.is_some() || d.is_some()).count();
+    LaneCount { free, stopping, checking, writing: lanes.iter().flatten().count() > stopping }
+}
+
 /// The lanes whose turn finished normally and whose STOP is not applied yet.
 fn ending(lanes: &[Option<Running>]) -> impl Iterator<Item = &Running> {
     lanes.iter().flatten().filter(|r| matches!(r.kind, Kind::Round { stopping: Some((_, true)) }))
@@ -1050,6 +1062,7 @@ pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Rec
         #[cfg(dgx_muse)]
         text_first,
         gate: AdmitGate::default(),
+        lane_wait: LaneWait::default(),
         kv_defer: KvDeferral::default(),
         admit_last: None,
         counted_round: 0,
@@ -1069,6 +1082,7 @@ pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Rec
     };
     // Before the loop, which waits for the first request.
     counts.show_pool(w.sched.pool_use());
+    *counts.spec.lock().unwrap() = w.spec_counters();
     // Warm-up done: /health answers 200 from here on (while this thread runs).
     counts.ready.store(true, Ordering::Release);
     // The worker outlives a panic of its loop: dropping it would free device memory, which can wait on the stream for ever.
@@ -1091,7 +1105,7 @@ fn exit_code(e: &anyhow::Error) -> i32 {
 /// Adds the messages in the channel to `msgs`; false: the channel is closed. `burst`: nobody is served, but the insert
 /// checks of finished turns still run, so the loop did not sleep on the channel. A new request then waits this long for
 /// the rest of its burst, as after a sleep. Without it the first one starts a pass alone and the others wait for its end.
-fn take_queued(inbox: &std_mpsc::Receiver<Msg>, msgs: &mut Vec<Msg>, burst: Option<std::time::Duration>) -> bool {
+fn take_queued(inbox: &std_mpsc::Receiver<Msg>, msgs: &mut Vec<Msg>, burst: Option<std::time::Duration>, beat: impl Fn()) -> bool {
     loop {
         match inbox.try_recv() {
             Ok(m) => msgs.push(m),
@@ -1102,7 +1116,7 @@ fn take_queued(inbox: &std_mpsc::Receiver<Msg>, msgs: &mut Vec<Msg>, burst: Opti
     if let Some(limit) = burst
         && msgs.iter().any(|m| matches!(m, Msg::Submit(..)))
     {
-        gather(inbox, msgs, limit);
+        return gather(inbox, msgs, limit, beat);
     }
     true
 }
@@ -1132,7 +1146,7 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
             }
             counts.progress.working(true);
             if let Some(limit) = burst.take() {
-                gather(&w.inbox, &mut msgs, limit);
+                gather(&w.inbox, &mut msgs, limit, || counts.progress.beat()); // `take_queued` below reports a closed channel
             }
         }
         // The front request is held and nothing decodes: what it waits for (pages, or the answer of its last turn's
@@ -1152,7 +1166,7 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
         // Rounds in flight: no waiting here. The round driver needs prompt polls (the
         // next round's PLE rows go to the reader when a round publishes, a draft
         // token's rows as soon as it is sampled), so the loop spins like multi_check.
-        if !take_queued(&w.inbox, &mut msgs, burst) {
+        if !take_queued(&w.inbox, &mut msgs, burst, || counts.progress.beat()) {
             return Ok(());
         }
         for m in msgs {
@@ -1210,24 +1224,27 @@ fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
             && mr.driver.next_round != w.counted_round
         {
             w.counted_round = mr.driver.next_round;
-            // The aggregate over both methods (MTP and copy), each from the same (lane, round)
-            // accounting: a run is a (lane, round) that verified at least one draft token.
-            // accepted_per_pos is the aggregate by position, through max(MTP depth, widest proposal seen),
-            // so its sum equals accepted_tokens.
-            let d = &mr.driver;
-            let agg = d.tally.aggregate();
-            let c = dgx_server::engine::SpecCounters {
-                drafts: agg.runs,
-                draft_tokens: agg.proposed,
-                accepted_tokens: agg.accepted,
-                accepted_per_pos: d.tally.aggregate_per_pos(w.cfg.spec.map_or(0, |s| s.max_depth as usize).max(d.tally.widest)),
-            };
-            *counts.spec.lock().unwrap() = Some(c);
+            *counts.spec.lock().unwrap() = w.spec_counters();
         }
     }
 }
 
 impl Worker {
+    /// The draft counters of `/metrics`; None without speculative rounds. The aggregate over both methods (MTP and copy), each
+    /// from the same (lane, round) accounting: a run is a (lane, round) that verified at least one draft token.
+    /// accepted_per_pos is the aggregate by position, through max(MTP depth, widest proposal seen), so its sum equals
+    /// accepted_tokens.
+    fn spec_counters(&self) -> Option<dgx_server::engine::SpecCounters> {
+        let tally = &self.mr.as_ref()?.driver.tally;
+        let agg = tally.aggregate();
+        Some(dgx_server::engine::SpecCounters {
+            drafts: agg.runs,
+            draft_tokens: agg.proposed,
+            accepted_tokens: agg.accepted,
+            accepted_per_pos: tally.aggregate_per_pos(self.cfg.spec.map_or(0, |s| s.max_depth as usize).max(tally.widest)),
+        })
+    }
+
     /// Tells the hang watch ([`crate::hang_watch`]) that the GPU still finishes work: an event recorded on the stream is
     /// done. The next one follows [`BEAT_EVERY`] after it, so the rounds pay for one event a second.
     fn beat(&mut self) -> anyhow::Result<()> {
@@ -1677,6 +1694,7 @@ impl Worker {
     fn admit(&mut self) -> anyhow::Result<()> {
         self.drop_stale_kv_wait();
         if self.waiting.is_empty() {
+            self.lane_wait.over();
             self.gate.open();
             return Ok(());
         }
@@ -1697,9 +1715,17 @@ impl Worker {
             self.note_skip("first round wait", 0);
             return Ok(());
         }
+        let now = std::time::Instant::now();
+        // Lanes of ended answers are about to go free and this pass could use them: it opens a moment later, with all
+        // ([`LaneWait`]). The loop goes on meanwhile, so the STOPs, the checks and new messages are handled.
+        let (budget, window) = (self.cfg.pass_rows.min(self.eng.options().max_ctx), if self.packing() { self.cfg.admit_window } else { std::time::Duration::ZERO });
+        let lanes = lane_count(self.sched.lanes.free_lanes(), &self.lanes, &self.pending, &self.release_deferred);
+        if self.lane_wait.holds(lanes, wanted(self.waiting.iter().map(|r| r.prompt.len()), budget, self.packing()), window, now) {
+            self.note_skip("lanes about to go free", 0);
+            return Ok(());
+        }
         // A front request refused for pages, or held for its last turn's insert check, is tried again when the scheduler,
         // the queue or the open checks have changed, not at every pass of the loop.
-        let now = std::time::Instant::now();
         let Some(wake) = self.gate.wake(self.admit_mark(), now) else { return Ok(()) };
         self.gate.open();
         let mut admitted_any = false;
@@ -1858,6 +1884,7 @@ impl Worker {
             }
         }
         if !self.pf.is_empty() {
+            self.lane_wait.over();
             // A lane started above (restored to its end) left the prefill mode.
             if let Some(mr) = &self.mr {
                 mr.prefill_guard(&mut self.eng, true);
@@ -2412,16 +2439,7 @@ impl Worker {
         if let Some(mr) = self.mr.as_mut() {
             // STOP every running lane, let the queued rounds finish, then clear the error words. Only after that is a
             // round safe to launch (the next round_prep checks them); one more round applies the STOPs.
-            let mut last = 0;
-            for lane in 0..self.lanes.len() {
-                if let Some(r) = self.lanes[lane].as_mut()
-                    && matches!(r.kind, Kind::Round { stopping: None })
-                {
-                    let seq = mr.stop(lane);
-                    last = last.max(seq);
-                    r.kind = Kind::Round { stopping: Some((seq, false)) };
-                }
-            }
+            let last = stop_round_lanes(&mut self.lanes, &mut |l| mr.stop(l));
             // The rounds this drain finishes run round_lanes, so they may already apply the STOPs.
             mr.drain(&mut self.eng)?;
             mr.reset_round_errors(&mut self.eng)?;
@@ -2475,6 +2493,7 @@ impl Worker {
             q.reset();
         }
         self.first_round_until = None;
+        self.lane_wait.over();
         if let Some(eyes) = self.eyes.as_mut() {
             let (sight, mut tower) = eyes.split(&self.eng);
             sight.reset(&mut tower);
@@ -3007,6 +3026,22 @@ fn covered_global_bits(lane_error: &[(usize, u32)]) -> u32 {
     if lane_error.iter().any(|&(_, b)| b & LERR_CATCHUP != 0) { ERR_CATCHUP } else { 0 }
 }
 
+/// STOPs every lane that runs in the rounds, for the worker reset, and gives the highest op seq among the STOPs of all lanes; 0 if no lane is in the
+/// rounds. A STOP that was posted before (a request that has ended or was cancelled) counts too: the reset releases that lane as well, so the device
+/// must have applied it first. Else an old round could still write tokens for the lane's next request.
+fn stop_round_lanes(lanes: &mut [Option<Running>], post_stop: &mut dyn FnMut(usize) -> u32) -> u32 {
+    let mut last = 0;
+    for (lane, r) in lanes.iter_mut().enumerate().filter_map(|(l, r)| Some((l, r.as_mut()?))) {
+        if matches!(r.kind, Kind::Round { stopping: None }) {
+            r.kind = Kind::Round { stopping: Some((post_stop(lane), false)) };
+        }
+        if let Kind::Round { stopping: Some((seq, _)) } = r.kind {
+            last = last.max(seq);
+        }
+    }
+    last
+}
+
 /// A round that ran without its forward or catch-up (sticky device bits) emitted wrong tokens. Bits that a
 /// lane's error explains are handled per lane ([`fail_lanes`]); `Err(bits)` are the ones with no lane, which
 /// reset the worker ([`Worker::reset_worker`]).
@@ -3039,6 +3074,8 @@ fn lane_error_message(bits: u32, id: RequestId) -> String {
         format!("non-finite value in the model's output (request {id}); the request was stopped")
     } else if bits & LERR_CATCHUP != 0 {
         format!("the speculative round's catch-up overflowed in this request's lane (request {id}); the request was stopped, retry it")
+    } else if bits & LERR_NO_TOKEN != 0 {
+        format!("the sampler gave this request no token (request {id}); the request was stopped")
     } else {
         format!("device error bits {bits:#x} in this request's lane (request {id}); the request was stopped")
     }
@@ -3312,11 +3349,15 @@ mod lane_error_tests {
 
     impl Rig {
         fn new() -> Self {
+            Self::with_lanes(4)
+        }
+
+        fn with_lanes(n: usize) -> Self {
             Rig {
-                sched: Scheduler::with_lanes(Config { pages: PAGES, pages_per_lane: 260, snapshots: SNAPS }, 4),
+                sched: Scheduler::with_lanes(Config { pages: PAGES, pages_per_lane: 260, snapshots: SNAPS }, n),
                 mb: Box::default(),
-                lanes: (0..4).map(|_| None).collect(),
-                rx: (0..4).map(|_| None).collect(),
+                lanes: (0..n).map(|_| None).collect(),
+                rx: (0..n).map(|_| None).collect(),
                 stops: Vec::new(),
                 queue: WaitQueue::new(QueueLimits::default()),
                 next_id: 100,
@@ -3398,6 +3439,58 @@ mod lane_error_tests {
         }
         let c = robust.counters();
         assert_eq!((c.lane_errors_nonfinite, c.lane_errors_catchup, c.worker_resets), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_reset_waits_for_a_stop_that_was_posted_before() {
+        let mut rig = Rig::new();
+        let gone = rig.start(true);
+        // Its request was cancelled: STOP 7 is posted, and the device has applied 6 ops.
+        rig.lanes[gone].as_mut().unwrap().kind = Kind::Round { stopping: Some((7, false)) };
+        let last = stop_round_lanes(&mut rig.lanes, &mut |l| panic!("lane {l} has its STOP already"));
+        assert_eq!(last, 7, "no other lane runs, and the reset waits for this one");
+        let (mut applied, mut rounds) = (6, 0);
+        wait_stops_applied(last, |pass| {
+            if pass.is_some() {
+                (applied, rounds) = (applied + 1, rounds + 1);
+            }
+            Ok(applied)
+        })
+        .unwrap();
+        assert_eq!((applied, rounds), (7, 1), "one round applies the STOP before the lane is released");
+    }
+
+    #[test]
+    fn a_reset_stops_the_running_lanes_and_waits_for_the_newest_stop() {
+        let mut rig = Rig::new();
+        let lanes = [rig.start(true), rig.start(true), rig.start(false), rig.start(true)];
+        rig.lanes[lanes[1]].as_mut().unwrap().kind = Kind::Round { stopping: Some((7, true)) };
+        let (mut seq, mut asked) = (7, Vec::new());
+        let last = stop_round_lanes(&mut rig.lanes, &mut |l| {
+            asked.push(l);
+            seq += 1;
+            seq
+        });
+        assert_eq!((last, asked), (9, vec![lanes[0], lanes[3]]), "one new STOP for each lane that still runs in the rounds");
+        assert!(matches!(rig.lanes[lanes[1]].as_ref().unwrap().kind, Kind::Round { stopping: Some((7, true)) }), "the old STOP stays");
+        assert!(matches!(rig.lanes[lanes[2]].as_ref().unwrap().kind, Kind::Step { .. }), "a lane outside the rounds needs none");
+        assert_eq!(stop_round_lanes(&mut [None, None], &mut |_| unreachable!()), 0);
+    }
+
+    #[test]
+    fn a_lane_without_a_token_fails_alone() {
+        let mut rig = Rig::new();
+        let (ends, stays) = (rig.start(true), rig.start(true));
+        let ev = LaneEvents { tokens: vec![vec![], vec![6], vec![], vec![]], lane_error: vec![(ends, LERR_NO_TOKEN)], ..Default::default() };
+        assert_eq!(check_rounds(&ev), Ok(()), "the worker is not reset");
+        rig.fail(&Robust::default(), &ev.lane_error);
+        let got = rig.events(ends);
+        assert!(is_error(&got[0], "the sampler gave this request no token (request 100)"), "{got:?}");
+        assert!(matches!(got.last(), Some(EngineEvent::Finished(FinishReason::Cancelled))), "{got:?}");
+        assert_eq!(rig.stops, [ends]);
+        assert!(rig.events(stays).is_empty() && matches!(rig.lanes[stays].as_ref().unwrap().kind, Kind::Round { stopping: None }));
+        assert_eq!(rig.lanes[stays].as_mut().unwrap().req.emit(ev.tokens[stays][0], None), None);
+        assert!(matches!(rig.events(stays)[..], [EngineEvent::Token { id: 6, .. }]));
     }
 
     #[test]
@@ -3547,6 +3640,171 @@ mod lane_error_tests {
         assert_eq!(follow_up(&mut rig, &pending, &next), Some(399), "the whole turn is restored");
     }
 
+    /// What happens in the model of [`first_pass`], at a time in tenths of a millisecond.
+    #[derive(Clone, Copy)]
+    enum Now {
+        /// A new request.
+        Comes,
+        /// A round applies the lane's STOP: its turn goes to the check.
+        Stopped(usize),
+        /// The lane's check answers, clean or not.
+        Answers(usize, bool),
+    }
+
+    /// Eight lanes. Those of `stops` have ended and wait for their STOP, those of `checks` for their check, those of `writes`
+    /// write an answer.
+    fn ended(stops: std::ops::Range<usize>, checks: std::ops::Range<usize>, writes: std::ops::Range<usize>) -> (Rig, Vec<Option<Pending>>) {
+        let (mut rig, mut pending) = (Rig::with_lanes(8), (0..8).map(|_| None).collect::<Vec<_>>());
+        (0..stops.len() + checks.len() + writes.len()).for_each(|_| _ = rig.start(true));
+        for l in stops.clone().chain(checks.clone()) {
+            assert!(!stop_running(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| 7, l, true, FinishReason::Stop));
+        }
+        checks.for_each(|l| applied(&mut rig, &mut pending, l));
+        (rig, pending)
+    }
+
+    fn applied(rig: &mut Rig, pending: &mut [Option<Pending>], l: usize) {
+        let r = rig.lanes[l].take().expect("a lane whose STOP is open");
+        pending[l] = Some(Pending { id: r.req.id, tokens: r.req.prompt, prompt_len: 300, snap: None, replay: 0, started: std::time::Instant::now() });
+    }
+
+    /// The worker's loop up to its first pass, as `serve` and `admit` have it: what happened, the wait, then requests from the
+    /// front until one has no lane or does not fit. Gives the pass's prompts and when it opens. The prompts have 300 tokens.
+    fn first_pass(rig: &mut Rig, pending: &mut [Option<Pending>], budget: usize, events: &[(u64, Now)]) -> (usize, u64) {
+        let (t0, mut wait, mut waiting) = (std::time::Instant::now(), LaneWait::default(), VecDeque::new());
+        for t in 0..1000 {
+            for &(_, e) in events.iter().filter(|e| e.0 == t) {
+                match e {
+                    Now::Comes => waiting.push_back((0..300u32).map(|i| (i * 31 + 977 * (waiting.len() as u32 + 1)) % 40_000 + 100_000).collect::<Vec<_>>()),
+                    Now::Stopped(l) => applied(rig, pending, l),
+                    Now::Answers(l, clean) => {
+                        pending[l] = None;
+                        release_in(&mut rig.sched, &mut rig.mb, l, clean);
+                    }
+                }
+            }
+            let lanes = lane_count(rig.sched.lanes.free_lanes(), &rig.lanes, pending, &[None; 8]);
+            let want = wanted(waiting.iter().map(Vec::len), budget, true);
+            if wait.holds(lanes, want, std::time::Duration::from_millis(2), t0 + std::time::Duration::from_micros(100 * t)) {
+                continue;
+            }
+            let (mut n, mut rows) = (0, 0);
+            while let Some(p) = waiting.front() {
+                if n > 0 && rows + p.len() - 1 > budget || rig.sched.admit_reserving(900 + n as u64, p, 64).is_err() {
+                    break;
+                }
+                (n, rows) = (n + 1, rows + p.len() - 1);
+                waiting.pop_front();
+            }
+            if n > 0 {
+                return (n, t);
+            }
+        }
+        panic!("no pass in 100 ms");
+    }
+
+    /// Requests that come at the same moment.
+    fn come(n: usize) -> Vec<(u64, Now)> {
+        vec![(0, Now::Comes); n]
+    }
+
+    #[test]
+    fn eight_requests_behind_eight_open_checks_share_one_pass() {
+        let (mut rig, mut pending) = ended(0..0, 0..8, 0..0);
+        let events: Vec<_> = come(8).into_iter().chain((0..8).map(|l| (10 + 5 * l as u64, Now::Answers(l, true)))).collect();
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &events), (8, 45), "the pass opens at the last answer");
+    }
+
+    #[test]
+    fn eight_requests_wait_for_the_two_lanes_that_are_still_checked() {
+        let (mut rig, mut pending) = ended(0..0, 0..2, 0..0);
+        let events = [come(8), vec![(20, Now::Answers(0, true)), (40, Now::Answers(1, true))]].concat();
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &events), (8, 40));
+        // Without an answer the six that have a lane start at the limit.
+        let (mut rig, mut pending) = ended(0..0, 0..2, 0..0);
+        let limit = crate::lanes_soon::LANES_SOON.as_micros() as u64 / 100;
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &come(8)), (6, limit));
+    }
+
+    #[test]
+    fn a_stop_that_is_not_applied_yet_counts_like_an_open_check() {
+        let (mut rig, mut pending) = ended(0..2, 0..0, 0..0);
+        let events = [come(8), vec![(5, Now::Stopped(0)), (5, Now::Stopped(1)), (30, Now::Answers(0, true)), (35, Now::Answers(1, true))]].concat();
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &events), (8, 35));
+    }
+
+    /// The loop does not gather a burst while a STOP is open. All eight come within the burst's window of 2 ms.
+    #[test]
+    fn a_burst_beside_an_open_stop_is_taken_together() {
+        let (mut rig, mut pending) = ended(0..2, 0..0, 0..0);
+        let burst = (0..8).map(|i| (2 * i, Now::Comes));
+        let events: Vec<_> = burst.chain([(3, Now::Stopped(0)), (3, Now::Stopped(1)), (25, Now::Answers(0, true)), (25, Now::Answers(1, true))]).collect();
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &events), (8, 25));
+    }
+
+    #[test]
+    fn a_single_request_with_a_lane_waits_at_most_for_the_bursts_window() {
+        let (mut rig, mut pending) = ended(0..0, 0..7, 0..0);
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &come(1)), (1, 0), "beside checks the loop has waited already");
+        let (mut rig, mut pending) = ended(0..7, 0..0, 0..0);
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &come(1)), (1, 20));
+    }
+
+    #[test]
+    fn no_pass_waits_for_a_lane_that_it_cannot_use() {
+        // Six prompts of 299 rows fit into 2,048, and six lanes are free.
+        let (mut rig, mut pending) = ended(0..0, 0..2, 0..0);
+        assert_eq!(first_pass(&mut rig, &mut pending, 2048, &come(8)), (6, 0));
+        // With five free lanes the sixth prompt is worth the wait.
+        let (mut rig, mut pending) = ended(0..0, 0..3, 0..0);
+        assert_eq!(first_pass(&mut rig, &mut pending, 2048, &[come(8), vec![(15, Now::Answers(2, true))]].concat()), (6, 15));
+    }
+
+    #[test]
+    fn no_pass_waits_while_an_answer_is_written() {
+        let (mut rig, mut pending) = ended(0..1, 1..2, 2..3);
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &come(8)), (5, 0));
+    }
+
+    /// The wait does not touch the check: a bad answer frees the lane with nothing cached, and its lane serves the next request.
+    #[test]
+    fn a_bad_answer_frees_the_lane_for_the_pass_and_caches_nothing() {
+        let (mut rig, mut pending) = ended(0..0, 0..2, 0..0);
+        let events = [come(8), vec![(10, Now::Answers(0, false)), (20, Now::Answers(1, false))]].concat();
+        assert_eq!(first_pass(&mut rig, &mut pending, 16384, &events), (8, 20));
+        assert_eq!((rig.sched.cache.len(), rig.sched.cache.completions()), (0, 0));
+    }
+
+    #[test]
+    fn a_lane_that_ended_counts_once_wherever_it_waits() {
+        let (rig, pending) = ended(0..2, 2..5, 5..6);
+        let free = rig.sched.lanes.free_lanes();
+        let mut deferred = [None; 8];
+        assert_eq!(lane_count(free, &rig.lanes, &pending, &deferred), LaneCount { free: 2, stopping: 2, checking: 3, writing: true });
+        // Held for the answer of its prompt end: lane 2, which has its check open too, and lane 6.
+        (deferred[2], deferred[6]) = (Some(true), Some(false));
+        assert_eq!(lane_count(free, &rig.lanes, &pending, &deferred).checking, 4);
+        let (rig, pending) = ended(0..1, 1..2, 0..0);
+        assert!(!lane_count(6, &rig.lanes, &pending, &[None; 8]).writing, "a lane that only waits for its STOP writes nothing");
+    }
+
+    /// What the model above takes from the loop: the answers are read before the admission, and the wait returns to the loop before
+    /// it has taken a request or refused one.
+    #[test]
+    fn the_wait_stands_before_the_queue_is_read_and_returns_to_the_loop() {
+        let src = include_str!("worker.rs");
+        let admit = src[src.find("    fn admit(&mut self)").unwrap()..].split("\n    }\n").next().unwrap();
+        let at = |c: &str| admit.find(c).unwrap_or_else(|| panic!("no {c}"));
+        assert!(at("self.lane_wait.holds(") < at("self.gate.wake(") && at("self.gate.wake(") < at("while let Some(req) = self.waiting.get(idx)"));
+        let branch = admit[at("self.lane_wait.holds(")..].split("\n        }\n").next().unwrap();
+        assert!(branch.trim_end().ends_with("return Ok(());") && !branch.contains("sleep") && !branch.contains("park("), "{branch}");
+        assert_eq!(admit.matches("self.lane_wait.over();").count(), 2, "nobody waits, and a pass has opened");
+        let reset = src[src.find("    fn reset_device(&mut self)").unwrap()..].split("\n    }\n").next().unwrap();
+        assert!(reset.contains("self.lane_wait.over();"), "after a reset no lane is about to go free");
+        let serve = src[src.find("fn serve(w: &mut Worker").unwrap()..].split("\n}\n").next().unwrap();
+        assert!(serve.find("w.poll_inserts()?").unwrap() < serve.find("w.admit()").unwrap());
+    }
+
     /// A stop string ends a turn: the server sends a finish and closes the channel. The lane is found and ends as finished,
     /// so the next request, which has the prompt but not all generated tokens, waits for it and restores the last boundary.
     /// The cache holds the fed tokens alone.
@@ -3585,6 +3843,95 @@ mod lane_error_tests {
         for (len, reply) in [(299, 0), (300, 0), (0, 0), (299, 1), (398, 100), (400, 100)] {
             assert_eq!(fed_reply(len, 300, reply), None, "length {len}, {reply} generated");
         }
+    }
+
+    /// `deliver` for one lane, without a GPU: hands out its tokens, then frees it if its STOP counts as applied. For
+    /// requests without a grammar and without a turn to cache. The test below compares the conditions with the source.
+    fn hand_out(rig: &mut Rig, lane: usize, tokens: &[u32], applied: u32) {
+        if let Some(r) = rig.lanes[lane].as_mut()
+            && matches!(r.kind, Kind::Round { stopping: None })
+        {
+            for &t in tokens {
+                r.pos += 1;
+                assert_eq!(r.req.emit(t, None), None);
+            }
+        }
+        if let Some(Running { kind: Kind::Round { stopping: Some((seq, finished)) }, .. }) = rig.lanes[lane]
+            && applied >= seq
+        {
+            rig.lanes[lane] = None;
+            release_in(&mut rig.sched, &mut rig.mb, lane, finished);
+        }
+    }
+
+    /// Starts a request that has nothing to prefill, as `admit` does at once; returns its lane.
+    fn start_restored(rig: &mut Rig, prompt: &[u32]) -> usize {
+        let restored = rig.sched.clone().admit_reserving(901, prompt, 64).expect("a lane is free").restored;
+        assert_eq!(restored, prompt.len() - 1, "nothing to prefill");
+        rig.start_with(901, prompt.to_vec(), true)
+    }
+
+    /// A turn in the cache, and the prompt that goes on from it by one token: the whole answer sent back.
+    fn prompt_behind_a_cached_turn(rig: &mut Rig) -> Vec<u32> {
+        let l = rig.start(true);
+        let r = rig.lanes[l].take().unwrap();
+        let prompt: Vec<u32> = r.req.prompt.iter().copied().chain((0..100).map(|i| 60_000 + i)).collect();
+        let fed = &prompt[..prompt.len() - 1];
+        let snap = rig.sched.alloc_turn_snapshot(l, fed).unwrap();
+        rig.sched.finish_completion(&mut rig.mb, l, fed, snap);
+        rig.sched.on_applied(rig.mb.posted);
+        prompt
+    }
+
+    /// Why a STOP may count as applied only with the last tokens of its lane (`MultiRound::poll`): the worker knows a
+    /// token's request by the lane alone. A request with nothing to prefill starts in a freed lane before the next poll,
+    /// and gets whatever that poll still brings for the lane.
+    ///
+    /// This shows what an early `applied` would do. It does not test that `MultiRound::poll` keeps the rule, and passes
+    /// without it too: that test is crates/engine/tests/stop_applied.rs, on the GPU.
+    #[test]
+    fn a_freed_lanes_late_tokens_would_go_to_its_next_request() {
+        for cached in [false, true] {
+            for early in [false, true] {
+                let mut rig = Rig::new();
+                let next = if cached { prompt_behind_a_cached_turn(&mut rig) } else { vec![5] };
+                let lane = rig.start(true);
+                for _ in 0..3 {
+                    rig.start(true);
+                }
+                assert_eq!(rig.sched.lanes.free_lane(), None, "the next request has to wait for this lane");
+                // The client leaves while two rounds are queued. The second one still runs the lane, and applies the STOP, op 7.
+                assert!(!stop_running(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| 7, lane, false, FinishReason::Cancelled));
+                hand_out(&mut rig, lane, &[11], if early { 7 } else { 6 });
+                assert_eq!(rig.sched.lanes.free_lane(), early.then_some(lane));
+                if early {
+                    assert_eq!(start_restored(&mut rig, &next), lane);
+                }
+                hand_out(&mut rig, lane, &[21, 22], 7);
+                if !early {
+                    assert_eq!(start_restored(&mut rig, &next), lane);
+                }
+                hand_out(&mut rig, lane, &[31], 7);
+                let got: Vec<u32> = rig.events(lane).iter().filter_map(|e| if let EngineEvent::Token { id, .. } = e { Some(*id) } else { None }).collect();
+                let want: &[u32] = if early { &[21, 22, 31] } else { &[31] };
+                assert_eq!(got, want, "cached {cached}, early {early}: 21 and 22 belong to the request before");
+            }
+        }
+        // What `hand_out` and `start_restored` copy.
+        let src = include_str!("worker.rs");
+        let body = |from: &str| src[src.find(from).unwrap()..].split("\n    }\n").next().unwrap();
+        let in_order = |body: &str, parts: &[&str]| {
+            let mut rest = body;
+            for p in parts {
+                rest = &rest[rest.find(p).unwrap_or_else(|| panic!("no {p:?} in its place"))..];
+            }
+        };
+        in_order(
+            body("    fn deliver(&mut self"),
+            &["for (lane, toks) in ev.tokens", "if !matches!(r.kind, Kind::Round { stopping: None }) {", "r.req.emit(tok, logprobs)", "stopping: Some((seq, finished))", "&& ev.applied >= seq", "self.lanes[lane].take()", "self.finish_lane(lane, &r, finished)"],
+        );
+        in_order(body("    fn admit(&mut self)"), &["m.in_flight() > 1", "if end == from {", "self.start_lane(p)?;"]);
+        in_order(src.split("\nfn serve(w: &mut Worker").nth(1).unwrap().split("\n}\n").next().unwrap(), &["w.admit()", "w.spec_round()"]);
     }
 
     /// Whatever becomes of the lane, the follow-up is admitted.
@@ -3647,7 +3994,7 @@ mod lane_error_tests {
         // The worker's own way there needs a GPU: the loop returns when the channel is closed, and the end takes the worker itself.
         let src = include_str!("worker.rs");
         let body = src[src.find("fn serve(w: &mut Worker").unwrap()..].split("\n}\n").next().unwrap();
-        assert!(body.contains("Err(_) => return Ok(()),") && body.contains("if !take_queued(&w.inbox, &mut msgs, burst) {\n            return Ok(());"), "{body}");
+        assert!(body.contains("Err(_) => return Ok(()),") && body.contains("if !take_queued(&w.inbox, &mut msgs, burst, || counts.progress.beat()) {\n            return Ok(());"), "{body}");
         let _: fn(Worker) -> anyhow::Result<()> = Worker::shutdown;
         let mut rig = Rig::new();
         let running = rig.start(true);
@@ -3990,7 +4337,7 @@ mod cancel_in_prefill_tests {
                 stx
             });
             let mut msgs = Vec::new();
-            assert!(take_queued(&srx, &mut msgs, limit));
+            assert!(take_queued(&srx, &mut msgs, limit, || {}));
             drop(sender.join().unwrap());
             ids(&msgs)
         };
@@ -4000,12 +4347,103 @@ mod cancel_in_prefill_tests {
         // Without a new request there is nothing to wait for: the checks are polled again at once.
         let (stx, srx) = std_mpsc::channel();
         let (mut msgs, t0, long) = (Vec::new(), Instant::now(), Some(Duration::from_secs(20)));
-        assert!(take_queued(&srx, &mut msgs, long) && msgs.is_empty());
+        assert!(take_queued(&srx, &mut msgs, long, || {}) && msgs.is_empty());
         stx.send(Msg::Cancel(7)).unwrap();
-        assert!(take_queued(&srx, &mut msgs, long) && matches!(msgs[..], [Msg::Cancel(7)]));
+        assert!(take_queued(&srx, &mut msgs, long, || {}) && matches!(msgs[..], [Msg::Cancel(7)]));
         assert!(t0.elapsed() < Duration::from_secs(10), "it waited without a new request");
         drop(stx);
-        assert!(!take_queued(&srx, &mut msgs, long), "the closed channel is reported");
+        assert!(!take_queued(&srx, &mut msgs, long, || {}), "the closed channel is reported");
+    }
+
+    /// What `take_queued` leaves in `msgs`, in order: s1 a request with id 1, c1 its cancel, f1 its end.
+    fn names(msgs: &[Msg]) -> Vec<String> {
+        msgs.iter().map(|m| match m {
+            Msg::Submit(id, ..) => format!("s{id}"),
+            Msg::Cancel(id) => format!("c{id}"),
+            Msg::Finish(id) => format!("f{id}"),
+        }).collect()
+    }
+
+    #[test]
+    fn a_channel_that_closes_during_the_wait_for_a_burst_is_reported() {
+        use std::time::{Duration, Instant};
+        let (stx, srx) = std_mpsc::channel();
+        stx.send(submit(1).0).unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(stx);
+        });
+        let (mut msgs, t0) = (Vec::new(), Instant::now());
+        assert!(!take_queued(&srx, &mut msgs, Some(Duration::from_secs(20)), || {}), "the closed channel is reported in the same turn");
+        assert!(t0.elapsed() < Duration::from_secs(10), "the close ends the wait");
+        assert_eq!(names(&msgs), ["s1"]);
+        sender.join().unwrap();
+    }
+
+    /// The wait has one end, counted from its start: requests that keep coming do not move it.
+    #[test]
+    fn requests_that_keep_coming_do_not_make_the_wait_longer() {
+        use std::time::{Duration, Instant};
+        let (stx, srx) = std_mpsc::channel();
+        stx.send(submit(1).0).unwrap();
+        let sender = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            for id in 2.. {
+                std::thread::sleep(Duration::from_millis(20));
+                if t0.elapsed() > Duration::from_secs(20) || stx.send(submit(id).0).is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut msgs, t0) = (Vec::new(), Instant::now());
+        assert!(take_queued(&srx, &mut msgs, Some(Duration::from_millis(200)), || {}), "the channel is open");
+        let took = t0.elapsed();
+        drop(srx);
+        sender.join().unwrap();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(10), "{took:?}");
+        assert!(names(&msgs).iter().enumerate().all(|(i, n)| *n == format!("s{}", i + 1)), "in order: {:?}", names(&msgs));
+    }
+
+    /// Messages that a prompt pass has read stand before the channel's, and there is no second wait for them (`burst` is
+    /// None then: see the source check below).
+    #[test]
+    fn messages_left_from_a_prompt_pass_come_first_and_wait_no_more() {
+        let (stx, srx) = std_mpsc::channel();
+        let mut early = Vec::new();
+        stx.send(submit(1).0).unwrap();
+        assert!(called_away(&srx, &mut early, false, false));
+        stx.send(submit(2).0).unwrap();
+        let mut msgs = std::mem::take(&mut early);
+        assert!(take_queued(&srx, &mut msgs, None, || {}));
+        assert_eq!(names(&msgs), ["s1", "s2"]);
+    }
+
+    #[test]
+    fn an_end_alone_starts_no_wait() {
+        use std::time::{Duration, Instant};
+        let (stx, srx) = std_mpsc::channel();
+        stx.send(Msg::Finish(1)).unwrap();
+        let (mut msgs, t0) = (Vec::new(), Instant::now());
+        assert!(take_queued(&srx, &mut msgs, Some(Duration::from_secs(20)), || {}));
+        assert!(t0.elapsed() < Duration::from_secs(10), "it waited without a new request");
+        assert_eq!(names(&msgs), ["f1"]);
+    }
+
+    /// The cancel comes during the wait: the loop gets both in one turn, the request first, so the cancel finds it.
+    #[test]
+    fn a_request_and_its_cancel_during_the_wait_stay_in_order() {
+        use std::time::Duration;
+        let (stx, srx) = std_mpsc::channel();
+        stx.send(submit(1).0).unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            stx.send(Msg::Cancel(1)).unwrap();
+            stx
+        });
+        let mut msgs = Vec::new();
+        assert!(take_queued(&srx, &mut msgs, Some(Duration::from_secs(1)), || {}));
+        assert_eq!(names(&msgs), ["s1", "c1"]);
+        drop(sender.join().unwrap());
     }
 
     /// The loop's part of it, as source checks: the wait counts the served requests alone, the sleep the checks too.
@@ -4021,7 +4459,7 @@ mod cancel_in_prefill_tests {
         assert!(idle.contains("w.pending.iter()") && idle.contains("w.prompt_pending.iter()"), "a check needs its polls: no sleep on the channel");
         assert!(line("let mut burst = ").contains("(at_rest && w.early.is_empty() && w.packing()).then_some(w.cfg.admit_window)"));
         let at = |s: &str| turn.find(s).unwrap_or_else(|| panic!("not in the loop: {s}"));
-        assert!(at("if let Some(limit) = burst.take()") < at("take_queued(&w.inbox, &mut msgs, burst)"), "one wait for a burst, not two");
+        assert!(at("if let Some(limit) = burst.take()") < at("take_queued(&w.inbox, &mut msgs, burst, || counts.progress.beat())"), "one wait for a burst, not two");
     }
 
     #[test]

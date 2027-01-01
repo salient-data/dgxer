@@ -16,6 +16,8 @@
 #   --no-setup         install only; dgxer setup does the rest at any time
 #   --yes              answer yes to every question (installing Rust, uninstalling); with --recipe, setup asks nothing
 #                      either. It never agrees to a change of the system
+#   --fetch-only       check the host and fetch what the install needs, the image or the source; install nothing. Servers
+#                      may run meanwhile
 #   --dry-run          check the host and print every step; change nothing and fetch nothing
 #                      (from source, it reads the release tag's commit with git ls-remote)
 #   --uninstall        remove what this script installed under the prefix; container images and prepared weights stay,
@@ -102,6 +104,7 @@ pinned_digest() {
 minimums() {
 	DRIVER_MIN=580
 	NVCC_MIN=13.0
+	NVCC_TESTED=13.0.88
 	DISK_MIN_GIB_ONE=20
 	DISK_MIN_GIB_MORE=5 # for each further model
 	ALL_MODELS="qwen4 qwen38 muse"
@@ -121,7 +124,7 @@ usage() {
 	if [ -f "$1" ] && grep -q '^# dgxer installer' "$1"; then
 		sed -n '2,/^# Every line/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'
 	else
-		say "usage: install.sh [--container | --from-source] [--version vX.Y.Z] [--prefix DIR] [--model qwen4|qwen38|muse|both|LIST] [--recipe NAME] [--no-setup] [--yes] [--dry-run] [--uninstall] [--rollback]"
+		say "usage: install.sh [--container | --from-source] [--version vX.Y.Z] [--prefix DIR] [--model qwen4|qwen38|muse|both|LIST] [--recipe NAME] [--no-setup] [--yes] [--fetch-only] [--dry-run] [--uninstall] [--rollback]"
 	fi
 }
 
@@ -332,6 +335,7 @@ preflight_source() {
 		if [ -z "$nv" ] || ! version_ge "$nv" "$NVCC_MIN"; then
 			fail "CUDA nvcc $NVCC_MIN or newer is required (found $nvcc: ${nv:-unknown version})"
 		fi
+		nvfull=$("$nvcc" --version 2>/dev/null | sed -n 's/.*, V\([0-9][0-9.]*\).*/\1/p' | head -n 1)
 	else
 		fail "nvcc was not found (looked in ${CUDA_HOME:-/usr/local/cuda}/bin and PATH): CUDA $NVCC_MIN or newer is required; set CUDA_HOME if it is elsewhere"
 	fi
@@ -356,6 +360,9 @@ preflight_source() {
 		die "$fails requirement(s) not met; nothing was changed"
 	fi
 	say "host: $os $arch, $gpu, driver $drv, nvcc $nv, $((free_kib / 1048576)) GiB free at $where, $((mem_kib / 1048576)) GiB memory"
+	if [ -n "$nvfull" ] && [ "$nvfull" != "$NVCC_TESTED" ] && version_ge "$nvfull" "$NVCC_TESTED"; then
+		say "note: this machine has nvcc $nvfull. Releases are built and tested with nvcc $NVCC_TESTED. Newer versions are not tested."
+	fi
 }
 
 # Puts cargo on PATH, installing Rust with rustup only if cargo is missing and the user agrees.
@@ -391,6 +398,22 @@ check_remote_tag() {
 	say "source: $REPO_URL tag $VERSION = $SHA (pinned)"
 }
 
+# Moves $1, which can hold somebody's own files, to the first free name beside it: $old.
+put_aside() {
+	old=$1.old
+	n=2
+	while [ -e "$old" ] || [ -L "$old" ]; do
+		old=$1.old-$n
+		n=$((n + 1))
+	done
+	run mv "$1" "$old"
+}
+
+# In each folder that this script fills: the files that it wrote there, with their sums. An uninstall removes those that
+# still are as they stand in it.
+LIST=INSTALLED.sha256
+list_files() { (cd "$1" && find . -type f ! -path "./$LIST" -exec sha256sum {} +) >"$1/$LIST"; }
+
 # Clones the tag into VDIR/src, or reuses a clean clone already at the pinned commit.
 fetch_source() {
 	src=$VDIR/src
@@ -413,13 +436,7 @@ fetch_source() {
 	fi
 	# The tree that this version runs with stays until the new one is here. It can hold somebody's changes.
 	if [ -e "$src" ]; then
-		old=$src.old
-		n=2
-		while [ -e "$old" ]; do
-			old=$src.old-$n
-			n=$((n + 1))
-		done
-		run mv "$src" "$old"
+		put_aside "$src"
 		say "source: the earlier tree is kept as $old"
 	fi
 	run mv "$src.tmp" "$src"
@@ -517,8 +534,12 @@ EOF
 		say "would write: $stage/COMPLETE ($VERSION $SHA)"
 	else
 		printf '%s %s\n' "$VERSION" "$SHA" >"$stage/COMPLETE"
+		list_files "$stage" || die "could not write $stage/$LIST; the installed version is unchanged"
 	fi
-	run rm -rf "$VDIR/$m"
+	if [ -e "$VDIR/$m" ]; then
+		put_aside "$VDIR/$m"
+		say "build: the earlier folder was not complete; it is kept as $old"
+	fi
 	run mv "$stage" "$VDIR/$m"
 	CLEAN=
 	run rm -rf "$target"
@@ -610,6 +631,7 @@ install_container() {
 			-C /opt/dgxer/host -ch . >"$stage/host.tar" || stage_die "could not copy the host files out of the image"
 		tar -x -f "$stage/host.tar" -C "$stage/src" || stage_die "could not unpack the image's host files"
 		rm -f "$stage/host.tar"
+		find "$stage/src" -type d -empty -delete || stage_die "could not tidy the image's host files"
 		want=$(docker image inspect -f '{{index .Config.Labels "dgxer.bin.dgxer.sha256"}}' "$IMAGE" 2>/dev/null) || want=
 		got=$(sha256sum "$stage/src/bin/dgxer" 2>/dev/null | awk '{ print $1 }')
 		[ -n "$got" ] && [ "$got" = "$want" ] ||
@@ -619,11 +641,28 @@ install_container() {
 		cp "$stage/src/bin/dgxer" "$stage/qwen4/bin/dgxer" && chmod 755 "$stage/qwen4/bin/dgxer" ||
 			stage_die "could not copy the dgxer command"
 		{ echo container >"$stage/KIND" && printf '%s\n' "$IMAGE" >"$stage/IMAGE" &&
-			printf '%s %s\n' "$VERSION" "$SHA" >"$stage/qwen4/COMPLETE"; } || stage_die "could not write $stage"
+			printf '%s %s\n' "$VERSION" "$SHA" >"$stage/qwen4/COMPLETE" && list_files "$stage"; } || stage_die "could not write $stage"
 	fi
-	run rm -rf "$VDIR"
+	if [ -e "$VDIR" ]; then
+		put_aside "$VDIR"
+		say "install: the earlier folder was not complete; it is kept as $old"
+	fi
 	run mv "$stage" "$VDIR"
 	CLEAN=
+}
+
+# Whether $1 is a link to a version, as switch_to makes them.
+is_switch_link() {
+	[ -L "$1" ] || return 1
+	case "$(readlink "$1")" in versions/?*) ;; *) return 1 ;; esac
+}
+
+# Stops before anything changes when something else stands where switch_to puts its links.
+check_switch_links() {
+	for f in "$SHARE/current" "$SHARE/previous" "$SHARE/.current.tmp" "$SHARE/.previous.tmp"; do
+		if is_switch_link "$f" || { [ ! -e "$f" ] && [ ! -L "$f" ]; }; then continue; fi
+		die "$f was not made by this script; move it away, then run again"
+	done
 }
 
 # Points SHARE/current at VDIR (and SHARE/previous at the old current) with atomic renames.
@@ -715,11 +754,22 @@ ours_or_free() {
 }
 
 # Before any build, pull or switch: every link this install ($1: its kind) will make must be free, so a run never
-# stops half-switched.
+# stops half-switched. $2, for a rollback: the folder of the version it goes to, whose own commands count.
 check_bin_conflicts() {
 	taken=
 	if [ "$1" = container ]; then
 		ours_or_free "$BIN/dgxer" || taken=" $BIN/dgxer"
+	elif [ -n "${2:-}" ]; then
+		for m in $ALL_MODELS; do
+			[ -f "$2/$m/COMPLETE" ] || continue
+			names=$(ls "$2/$m/bin" 2>/dev/null) || names=
+			for n in $names; do
+				for f in "$n" "$n-$m"; do
+					case "$taken " in *" $BIN/$f "*) continue ;; esac
+					ours_or_free "$BIN/$f" || taken="$taken $BIN/$f"
+				done
+			done
+		done
 	else
 		names=$(bin_list | awk '{ print $4 }')
 		for n in $names; do
@@ -881,6 +931,232 @@ weights_folders() {
 	done
 }
 
+# What an uninstall takes away. It removes only what it has just shown to be this script's own, item by item, so that a
+# change made a moment ago counts too. In doubt it stays. GONE: what went or needs no word, one path a line.
+take() {
+	GONE="$GONE$1
+"
+	run rm -rf "$1"
+}
+
+# Removes those of the folders $@ that are empty now.
+drop_empty() {
+	[ "$DRY_RUN" = 0 ] || return 0
+	for folder in "$@"; do rmdir "$folder" 2>/dev/null || :; done
+}
+
+# Only looks: git may not write its index here, and nothing in the environment points it elsewhere.
+look() {
+	env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor \
+		GIT_CONFIG_VALUE_0=false git -C "$@" 2>/dev/null
+}
+
+# Whether cargo filled the folder $1, and no weights lie in it.
+is_build_output() {
+	[ -d "$1" ] && [ ! -L "$1" ] && { [ -f "$1/CACHEDIR.TAG" ] || [ -f "$1/.rustc_info.json" ]; } || return 1
+	weights=$(find "$1" \( -name weights.env -o -name '*.dgxw' -o -name '*.safetensors' -o -name prepare -type d \) -print) || return 1
+	[ -z "$weights" ]
+}
+
+# Whether the tree $1 is the clone of the tag $2 at the commit $3 and holds nothing else but build output: no change, also
+# none that git was told to overlook, no other file, and no branch, tag, stash or commit that was made here.
+is_release_clone() {
+	[ -n "$3" ] && [ -d "$1/.git" ] && [ ! -L "$1" ] && [ ! -L "$1/.git" ] && [ ! -e "$1/.git/worktrees" ] || return 1
+	[ "$(look "$1" rev-parse HEAD)" = "$3" ] || return 1
+	refs=$(look "$1" for-each-ref '--format=%(refname)') && past=$(look "$1" log -g --format=%H HEAD) && files=$(look "$1" ls-files -v) || return 1
+	[ -z "$(say "$refs" | grep -v '^refs/remotes/' | grep -vxF "refs/tags/$2")" ] || return 1
+	[ -z "$past" ] || [ -z "$(say "$past" | grep -vxF "$3")" ] || return 1
+	! say "$files" | grep -q '^[a-zS]' || return 1
+	found=$(look "$1" status --porcelain --ignored --untracked-files=normal) || return 1
+	[ -n "$found" ] || return 0
+	while read -r mark path; do
+		case "$mark $path" in
+		'!! target/' | '!! target-'*/) is_build_output "$1/${path%/}" || return 1 ;;
+		*) return 1 ;;
+		esac
+	done <<EOF
+$found
+EOF
+}
+
+# The text of the mark $1, which an install writes as a plain file. Nothing else is opened: a pipe would be waited for.
+mark() { [ -f "$1" ] && [ ! -L "$1" ] && cat "$1" 2>/dev/null; }
+
+# Whether the folder $1 holds the mark of a finished install or build of the release $2.
+has_mark() { case "$(mark "$1/COMPLETE")" in "$2 "*) ;; *) return 1 ;; esac; }
+
+# Whether $1 is $2 or a name that put_aside gives it: $2.old, $2.old-2, $2.old-3 ...
+is_aside() {
+	case "${1#"$2"}" in
+	'' | .old) ;;
+	.old-1 | .old-0* | .old-*[!0-9]* | .old-) return 1 ;;
+	.old-*) ;;
+	*) return 1 ;;
+	esac
+}
+
+# Whether the path $1 below the folder $2 is known not to exist: no folder on the way to it is closed to this user.
+is_gone() {
+	[ ! -e "$1" ] && [ ! -L "$1" ] || return 1
+	way=${1%/*}
+	while [ "$way" != "$2" ] && [ ! -d "$way" ]; do way=${way%/*}; done
+	[ -x "$way" ]
+}
+
+# Takes the files that the list of the folder $1 names and that are unchanged, and then the list. It stays as long as
+# one of its files does, or may: the next uninstall must know too that this one was changed.
+take_listed() {
+	# The x keeps a line break at the end of a name, which a shell drops there.
+	real=$(cd -P "$1" && printf '%sx' "$PWD") || return 0
+	real=${real%x}
+	count=0
+	stays=0
+	while IFS= read -r line; do
+		f=${line#*  }
+		in=${f%/*}
+		# Not through a link that somebody put in the place of a folder.
+		if [ "$(cd -P "$1/$in" 2>/dev/null && printf '%sx' "$PWD")" = "$real${in#.}x" ] && [ -f "$1/$f" ] && [ ! -L "$1/$f" ] &&
+			sum=$(sha256sum <"$1/$f") && [ "${sum%% *}" = "${line%%  *}" ] && { [ "$DRY_RUN" = 1 ] || rm -f "$1/$f"; }; then
+			GONE="$GONE$1/${f#./}
+"
+			count=$((count + 1))
+		elif ! is_gone "$1/${f#./}" "$1"; then
+			stays=1
+		fi
+	done <"$1/$LIST"
+	if [ "$DRY_RUN" = 1 ]; then say "would remove: $count files that $1/$LIST names"; else say "removed: $count files that $1/$LIST names"; fi
+	folders=$(sed 's/^[0-9a-f]*  //' "$1/$LIST" | awk -F/ '{ p = $1; for (i = 2; i < NF; i++) { p = p "/" $i; print p } }' | sort -ru)
+	if [ "$stays" = 0 ]; then
+		take "$1/$LIST"
+	else
+		# What is left is named by its files, so the list needs no line of its own.
+		GONE="$GONE$1/$LIST
+"
+	fi
+	while IFS= read -r sub; do drop_empty "$1/${sub#./}"; done <<EOF
+$folders
+EOF
+}
+
+# Takes the files $2... in the folder $1, which an installer without a list wrote.
+take_known() {
+	in=$1
+	shift
+	[ ! -L "$in/bin" ] || return 0
+	for f in "$@"; do
+		if [ -f "$in/$f" ] && [ ! -L "$in/$f" ]; then take "$in/$f"; fi
+	done
+	drop_empty "$in/bin" "$in"
+}
+
+# Whether the folder $1 has a name that this script gives to the folder of a version, and in it stands what an install
+# leaves: a list, the mark of a finished model, a container's two files, or the release's clone. Each release so far has
+# written these marks. Sets release, and container to 1 when the name is a container install's.
+is_install() {
+	release=${1##*/}
+	container=0
+	case "$release" in
+	.stage-*-container)
+		release=${release#.stage-}
+		release=${release%-container}
+		container=1
+		;;
+	*-container*)
+		is_aside "$release" "${release%%-container*}-container" || return 1
+		release=${release%%-container*}
+		container=1
+		;;
+	esac
+	case "$release" in
+	v[0-9]*) ;;
+	*) return 1 ;;
+	esac
+	case "${release#v}" in
+	*[!0-9.]*) return 1 ;;
+	esac
+	for list in "$1/$LIST" "$1"/*/"$LIST" "$1"/.stage-*/"$LIST"; do
+		if [ -f "$list" ] && [ ! -L "$list" ]; then return 0; fi
+	done
+	if [ "$(mark "$1/KIND")" = container ] && mark "$1/IMAGE" >/dev/null; then return 0; fi
+	for d in "$1"/* "$1"/.stage-*; do
+		! has_mark "$d" "$release" || return 0
+	done
+	commit=$(pinned_sha "$release") || return 1
+	for tree in "$1"/src "$1"/src.tmp "$1"/src.old*; do
+		! is_release_clone "$tree" "$release" "$commit" || return 0
+	done
+	return 1
+}
+
+# Takes the folder $1 of one model: by its list, or without one by the names that the earlier installers wrote, and then
+# only when it holds the mark of a finished build of the release $2.
+take_model() {
+	[ -d "$1" ] && [ ! -L "$1" ] || return 0
+	if [ -f "$1/$LIST" ] && [ ! -L "$1/$LIST" ]; then
+		take_listed "$1"
+	elif has_mark "$1" "$2"; then
+		take_known "$1" bin/dgx-serve bin/dgx-serve-cuda bin/dgx-weights bin/dgxer COMPLETE
+	fi
+	drop_empty "$1"
+}
+
+# Takes what this script wrote into the folder $1 of a version.
+take_version() {
+	is_install "$1" || return 0
+	if [ -f "$1/$LIST" ] && [ ! -L "$1/$LIST" ]; then
+		# It names the command below qwen4 too, so the rules for installs without a list have no place here.
+		take_listed "$1"
+		drop_empty "$1"
+		return 0
+	fi
+	if [ "$container" = 1 ]; then
+		[ ! -d "$1/src" ] || UNLISTED=1
+		take_known "$1" KIND IMAGE
+		take_model "$1/qwen4" "$release"
+		drop_empty "$1"
+		return 0
+	fi
+	commit=
+	for d in "$1"/* "$1"/.stage-*; do
+		if has_mark "$d" "$release"; then commit=$(mark "$d/COMPLETE" | awk 'NR == 1 { print $2 }') && break; fi
+	done
+	[ -n "$commit" ] || commit=$(pinned_sha "$release") || commit=
+	for tree in "$1"/src "$1"/src.tmp "$1"/src.old*; do
+		[ "$tree" = "$1/src.tmp" ] || is_aside "$tree" "$1/src" || continue
+		if is_release_clone "$tree" "$release" "$commit"; then take "$tree"; fi
+	done
+	for m in $ALL_MODELS; do
+		if is_build_output "$1/.target-$m"; then take "$1/.target-$m"; fi
+		take_model "$1/.stage-$m" "$release"
+		for d in "$1/$m" "$1/$m".old*; do
+			if is_aside "$d" "$1/$m"; then take_model "$d" "$release"; fi
+		done
+	done
+	drop_empty "$1"
+}
+
+# What is left below SHARE, one path a line: of the versions each folder in them, else what lies in SHARE itself. A line
+# break in a name is shown as a question mark. A folder that is closed to this user is named itself.
+left_over() {
+	{
+		printf '%s\n' "$GONE"
+		find "$SHARE/" -mindepth 1 \( ! -type d -o ! -readable -o ! -executable -o -empty \) -print0 2>/dev/null | tr '\n\000' '?\n'
+	} | TOP=$SHARE awk '
+		!files && $0 == "" { files = 1; next }
+		!files { gone[$0] = 1; next }
+		{
+			for (p = $0; length(p) > length(ENVIRON["TOP"]);) {
+				if (p in gone) next
+				if (!sub(/\/[^\/]*$/, "", p)) break
+			}
+			n = split(substr($0, length(ENVIRON["TOP"]) + 2), part, "/")
+			most = part[1] == "versions" ? 3 : 1
+			p = ENVIRON["TOP"]
+			for (i = 1; i <= n && i <= most; i++) p = p "/" part[i]
+			print p
+		}' | sort -u
+}
+
 do_uninstall() {
 	case "$SHARE" in
 	*/share/dgxer) ;;
@@ -890,7 +1166,7 @@ do_uninstall() {
 		say "nothing to uninstall: $SHARE does not exist"
 		return 0
 	fi
-	confirm "Remove $SHARE and its links in $BIN?" || die "not uninstalled"
+	confirm "Remove what this script installed in $SHARE, and its links in $BIN?" || die "not uninstalled"
 	images=$(installed_images)
 	for f in "$BIN"/*; do
 		[ -L "$f" ] || continue
@@ -898,14 +1174,20 @@ do_uninstall() {
 		"$SHARE"/*) run rm -f "$f" ;;
 		esac
 	done
-	# Only what this installer made: a folder with weights can lie in here too.
-	others=$(find "$SHARE" -mindepth 1 -maxdepth 1 ! -name versions ! -name current ! -name previous ! -name .current.tmp ! -name .previous.tmp)
-	if [ -z "$others" ]; then
-		run rm -rf "$SHARE"
-	else
-		run rm -rf "$SHARE/versions" "$SHARE/current" "$SHARE/previous" "$SHARE/.current.tmp" "$SHARE/.previous.tmp"
-		say "$SHARE stays: it holds what this installer did not make. Delete it when you no longer need it:"
+	GONE=''
+	UNLISTED=0
+	for f in "$SHARE/current" "$SHARE/previous" "$SHARE/.current.tmp" "$SHARE/.previous.tmp"; do
+		if is_switch_link "$f"; then take "$f"; fi
+	done
+	for f in "$SHARE"/versions/* "$SHARE"/versions/.stage-*; do
+		if [ -d "$f" ] && [ ! -L "$f" ] && [ ! -L "$SHARE/versions" ]; then take_version "$f"; fi
+	done
+	drop_empty "$SHARE/versions" "$SHARE"
+	if [ -d "$SHARE" ]; then others=$(left_over); else others=; fi
+	if [ -n "$others" ]; then
+		say "$SHARE stays: it holds what this script did not write, or what was changed since. Delete it when you no longer need it:"
 		say "$others"
+		[ "$UNLISTED" = 0 ] || say "The installers before v1.13.1 kept no list of the files in src, so a container install's src stays. It holds no weights unless you put them there."
 	fi
 	if [ -n "$images" ]; then
 		say "These container images stay; docker image ls --digests ${images%%@*} shows their names, and docker image rm removes them:"
@@ -924,6 +1206,7 @@ do_uninstall() {
 }
 
 do_rollback() {
+	check_switch_links
 	prev=$(readlink "$SHARE/previous" 2>/dev/null) || die "no previous version to roll back to"
 	[ -d "$SHARE/$prev" ] || die "the previous version $SHARE/$prev is gone"
 	# Everything that can be missing is checked before the switch.
@@ -938,6 +1221,7 @@ do_rollback() {
 		rel=${prev#versions/}
 		get_image "${rel%-container}"
 	fi
+	check_bin_conflicts "$kind" "$SHARE/$prev"
 	cur=$(readlink "$SHARE/current" 2>/dev/null || true)
 	run ln -sfn "$prev" "$SHARE/.current.tmp"
 	run mv -Tf "$SHARE/.current.tmp" "$SHARE/current"
@@ -970,6 +1254,7 @@ main() {
 	KIND=
 	YES=0
 	DRY_RUN=0
+	FETCH_ONLY=0
 	NO_SETUP=0
 	RECIPES=
 	NEW_GROUP=0
@@ -1004,6 +1289,7 @@ main() {
 		--no-setup) NO_SETUP=1 ;;
 		--yes | -y) YES=1 ;;
 		--dry-run) DRY_RUN=1 ;;
+		--fetch-only) FETCH_ONLY=1 ;;
 		--uninstall) ACTION=uninstall ;;
 		--rollback) ACTION=rollback ;;
 		-h | --help) usage "$0"; exit 0 ;;
@@ -1022,6 +1308,7 @@ main() {
 	BIN=$PREFIX/bin
 	SHARE=$PREFIX/share/dgxer
 	[ "$DRY_RUN" = 1 ] && say "dry run: nothing will be changed"
+	[ "$FETCH_ONLY" = 0 ] || [ "$ACTION" = install ] || die "--fetch-only does not go with --$ACTION"
 	[ -z "$KIND" ] || [ "$ACTION" = install ] || die "--$KIND chooses what to install; it does not go with --$ACTION"
 	case "$RECIPES" in
 	*[!A-Za-z0-9._\ -]*) die "--recipe takes a recipe's name (got '$RECIPES')" ;;
@@ -1061,8 +1348,9 @@ main() {
 	fi
 }
 
-# The release that runs already is not touched, so its servers may go on.
+# The release that runs already is not touched, so its servers may go on. Fetching touches no installed release.
 refuse_unless_current() {
+	[ "$FETCH_ONLY" = 0 ] || return 0
 	[ "$(readlink "$SHARE/current" 2>/dev/null)" = "versions/$name" ] && container_complete || refuse_if_running
 }
 
@@ -1077,6 +1365,7 @@ main_container() {
 	preflight_container
 	# Docker answers only now, so only now it shows the servers that run.
 	[ "$JOINED" = 0 ] || refuse_unless_current
+	check_switch_links
 	check_bin_conflicts container
 	say "This will: pull the image (under 1 GB), copy the dgxer command to $VDIR and link it in $BIN."
 	sudo_line="It uses no sudo."
@@ -1084,21 +1373,30 @@ main_container() {
 	say "$sudo_line Models come later, and only after dgxer setup has shown you what it will do."
 	get_image "$VERSION"
 	check_gpu_in_container
+	if fetched; then return 0; fi
 	install_container
 	switch_to "$name"
 	link_bins "$name" container
 	finish "$name" container
 }
 
+# With --fetch-only the run ends here.
+fetched() {
+	[ "$FETCH_ONLY" = 1 ] || return 1
+	say "install: $VERSION is fetched; nothing was installed"
+}
+
 main_source() {
 	VDIR=$SHARE/versions/$VERSION
-	refuse_if_running
+	[ "$FETCH_ONLY" = 1 ] || refuse_if_running
 	say "installing dgxer $VERSION ($MODELS) into $PREFIX"
 	preflight_source
 	ensure_rust
 	check_remote_tag
 	fetch_source
+	check_switch_links
 	check_bin_conflicts source
+	if fetched; then return 0; fi
 	for m in $MODELS; do
 		build_model "$m"
 	done

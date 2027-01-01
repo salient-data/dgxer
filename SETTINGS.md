@@ -28,7 +28,8 @@ Precedence, highest first:
 
 A server that `dgxer start` runs in a container reads only the recipe's settings, not the variables of your shell. The start
 names the variables that it leaves out. It stops when `DGX_API_KEY`, `DGX_API_KEY_FILE` or `DGX_HOST` asks for something else
-than the recipe, and names the setting to use.
+than the recipe, and names the setting to use. There is one exception: when the recipe has a key, another `DGX_API_KEY` is only named
+in a line, and the recipe's key counts.
 
 In a recipe, `api_key_file` names a file, or is `"unset"` for a server without a key.
 
@@ -47,19 +48,20 @@ These are errors, so a typo cannot pass silently:
 a config file line. Unset settings and the API key are printed as comment lines.
 
 `--check-memory` reads the settings, the packed weights' header and the checkpoint's headers, then exits without
-loading anything. It refuses a checkpoint of another model as a start does. With `vision` on it prints `memory_needed_bytes = N`: the start refuses when less than N bytes of
-memory are available. `memory_part_* = ` lines give that number by part, and
-`memory_pool_pages`, `memory_context_pages` and `memory_page_tokens` the pool's size. When less is available now, it also prints what the refusal would say, one `memory_refusal = ` line
-each: the sum, then the ways to get room, with the largest `kv_tokens` that fits at the other settings. With `vision` off
-a Qwen server prints nothing; a Muse server prints all of this with `vision` on and off. `dgxer doctor` uses it.
+loading anything. It refuses a checkpoint of another model as a start does. It prints `memory_needed_bytes = N`, the memory that
+the server takes and 8 GiB that stay free. `memory_part_* = ` lines give that number by part, and
+`memory_pool_pages`, `memory_context_pages` and `memory_page_tokens` the pool's size. When a start would refuse now, it also prints what the refusal would say, one `memory_refusal = ` line
+each: the sum, then the ways to get room, with the largest `kv_tokens` that fits at the other settings. With `vision` on, a
+start refuses when less than N bytes are available; a Muse server does so with `vision` off too. With `vision` off, a Qwen server refuses only when its weights and 8 GiB do not fit. When
+the rest does not fit, `memory_note = ` lines say the same as a refusal, and the start goes on; one such line says when less than 8 GiB stay free. With `--print-config` too, the settings come first. `dgxer start` and `dgxer doctor` use it.
 
 At startup the server prints one line before any other:
 
 ```text
-dgx-serve-cuda: config: 100 settings, M non-default: name=value ...
+dgx-serve-cuda: config: 102 settings, M non-default: name=value ...
 ```
 
-With no changes the line reads `config: 100 settings, 0 non-default`. The API key is shown as `<set>`. Every
+With no changes the line reads `config: 102 settings, 0 non-default`. The API key is shown as `<set>`. Every
 other startup line is unchanged at defaults, so scripts that match them keep working: the round
 config line, the prefill mode line, kv reservation, prompt-end snapshots and the http line. Since v1.7 a `kv renewal`
 line follows kv reservation: it names the renewal chunk and the 60 s backfill window (see `reserve_max_new`); a request
@@ -71,8 +73,8 @@ behind it stands `prefill quantum 500 ms per decode round (whole layers)`: the t
 
 ### Qwen4 reasoning effort names
 
-Qwen4's encoder has four effort levels: `off`, `low`, `high` and `xhigh`. On both routes (`reasoning_effort` on
-`/v1/chat/completions`, `output_config.effort` or `effort` on `/v1/messages`) a Qwen4 server also accepts the
+Qwen4's encoder has four effort levels: `off`, `low`, `high` and `xhigh`. On all three routes (`reasoning_effort` on
+`/v1/chat/completions`, `output_config.effort` or `effort` on `/v1/messages`, `reasoning.effort` on `/v1/responses`) a Qwen4 server also accepts the
 OpenAI names that agent clients send, and maps each to a level. No setting changes this table:
 
 | Requested | Level |
@@ -181,7 +183,7 @@ old readers of some existing variables only tested whether the variable was set,
 `DGX_MOE_RESIDUAL=0` or `DGX_TURN_CACHE=false` used to leave the feature on. The server now writes such a
 variable back as `1`, or `0`, or removes it, so that `0` and `false` mean off. A new variable set to an empty string
 counts as unset; an existing variable set to an empty string is refused, except `DGX_SNAP_RETENTION`,
-`DGX_MOE_W4A16` and `DGX_ROUND_SOFT_MS`, where empty means unset.
+`DGX_MOE_W4A16`, `DGX_ROUND_SOFT_MS`, `DGX_PF_TOPK`, `DGX_PLE_ROWS` and `DGX_CHECKPOINT`, where empty means unset.
 
 Values written into the environment take these forms:
 
@@ -297,8 +299,8 @@ Columns:
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
 | `lanes` | `--lanes` | `8` | binary | new | Concurrent sequences, 1 to 64 (MAX_LANES). With copy drafts at most `copy_max_lanes` (default 32). Muse Glimmer: at most 32 with `spec` on, and at most 8 with its drafter. | dgx-serve-cuda.rs |
-| `snapshots` | `--snapshots` | `16`; `32` (Muse) | binary | new | Prefix-cache snapshot slots, about 59 MB each on Qwen3.8, 33 MB on Qwen4 and 126 MB on Muse. | dgx-serve-cuda.rs |
-| `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. | dgx-serve-cuda.rs |
+| `snapshots` | `--snapshots` | `16`; `32` (Muse) | binary | new | Prefix-cache snapshot slots, about 59 MB each on Qwen3.8, 33 MB on Qwen4 and 126 MB on Muse. At most 65536; Muse Glimmer: at most 1024. | dgx-serve-cuda.rs |
+| `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. At most 68719476736; the memory ends far below. | dgx-serve-cuda.rs |
 | `pass_rows` | `--pass-rows` | `16384`; `2048` (Muse) | binary | new | Most prompt rows in one layer-major prefill pass, at least 2048. Muse Glimmer: at most 4096. | dgx-serve-cuda.rs |
 | `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8, Muse) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs |
 | `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4, Muse), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Muse interleaves by time, see `prefill_quantum_ms`. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs |

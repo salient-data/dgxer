@@ -5,7 +5,8 @@
 //! `const T* __restrict__` pointer may be compiled as a load of constant memory, which the compiler may move above the
 //! wait. The kernel then reads unfinished data now and then, and no test of its output shows it reliably. So this test
 //! reads the disassembly: a load of global memory above the wait is allowed only in the kernels that fetch weights early
-//! on purpose. It needs no GPU.
+//! on purpose. A wait behind a predicate counts as a fault, because the kernel may skip it. A branch that leads around the wait is not looked for.
+//! It needs no GPU.
 //!
 //! Muse Glimmer's module has its own form, tests/muse_wait_order.rs.
 #![cfg(not(dgx_muse))]
@@ -61,6 +62,8 @@ const TWO_WAITS: [&str; 1] = ["pf_moe_finalize_hc"];
 struct Kernel {
     name: String,
     waits: usize,
+    /// Waits behind a predicate: the kernel may skip them.
+    maybe: usize,
     early: Vec<String>,
 }
 
@@ -90,6 +93,7 @@ fn kernels(sass: &str) -> Vec<Kernel> {
         let Some(k) = list.last_mut() else { continue };
         if op.split(|c: char| c == '.' || c.is_whitespace()).next() == Some(WAIT) {
             k.waits += 1;
+            k.maybe += usize::from(text.trim().starts_with('@'));
         } else if k.waits == 0 && reads_global(op) {
             k.early.push(op.to_string());
         }
@@ -102,6 +106,9 @@ fn fault(k: &Kernel) -> Option<String> {
     if k.waits == 0 {
         let listed = NO_WAIT.iter().any(|n| k.name.starts_with(n));
         return (!listed).then(|| format!("{}: no wait, and not listed in NO_WAIT", k.name));
+    }
+    if k.maybe > 0 {
+        return Some(format!("{}: a wait behind a predicate, which the kernel may skip", k.name));
     }
     if EARLY.iter().any(|(n, _)| k.name.starts_with(n)) {
         return None;
@@ -154,6 +161,7 @@ fn a_load_moved_above_the_wait_is_found() {
     assert!(fault(&shared).unwrap().contains("the first: LDGSTS.E [R3]"), "a copy from global to shared memory reads too");
     assert!(fault(&one([HEAD, LOAD].concat())).unwrap().contains("no wait"), "a lost wait is found too");
     assert!(fault(&one([HEAD, ACQ, LOAD, ACQ].concat())).unwrap().contains("2 waits"));
+    assert!(fault(&one([HEAD, PARAM, &ACQ.replace("ACQBULK", "@P0 ACQBULK"), LOAD].concat())).unwrap().contains("may skip"));
     // Early by design, whatever stands above the wait.
-    assert_eq!(fault(&Kernel { name: "gdn_step_gs".into(), waits: 1, early: vec!["LDG R1".into()] }), None);
+    assert_eq!(fault(&Kernel { name: "gdn_step_gs".into(), waits: 1, maybe: 0, early: vec!["LDG R1".into()] }), None);
 }

@@ -19,7 +19,6 @@ would run: mkdir -p <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/
 would copy: /opt/dgxer/host of the image to <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/src
 would check: the dgxer command's sha256 is the one the image's label states
 would write: <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/KIND, <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/IMAGE and <W>/home/.local/share/dgxer/versions/.stage-v90.2-container/qwen4/COMPLETE
-would run: rm -rf <W>/home/.local/share/dgxer/versions/v90.2-container
 would run: mv <W>/home/.local/share/dgxer/versions/.stage-v90.2-container <W>/home/.local/share/dgxer/versions/v90.2-container
 would run: ln -sfn versions/v1.1 <W>/home/.local/share/dgxer/.previous.tmp
 would run: mv -Tf <W>/home/.local/share/dgxer/.previous.tmp <W>/home/.local/share/dgxer/previous

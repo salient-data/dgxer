@@ -24,6 +24,7 @@ use dgx_ple::{NUM_HEADS, NgramHasher, PleReader};
 
 use crate::depth::{CostModel, Reexplore};
 use crate::round::{self, DRAFT_RING, NextRound, RING_DEPTH, RoundBufs, RowTiers};
+use crate::sample::{STATUS_NONFINITE, STATUS_OK};
 
 /// Soft row cap: a host-side controller that keeps padded-body rounds under a 200 ms round-time limit. It keeps
 /// an EWMA (weight `alpha`) of the predicted 64-row-body time over padded-body rounds only: a 64-body round counts at its
@@ -200,6 +201,8 @@ pub struct RoundDriver {
     pub max_depth: u32,
     /// The next round whose results are awaited (1-based).
     pub next_round: u32,
+    /// The last lane op that the rounds collected so far have applied. A later round may have applied more.
+    pub applied: u32,
     /// Drafts proposed for the round now running, per sequence.
     drafts_in: Vec<usize>,
     /// Per sequence: those drafts were copied (round_copy), not MTP's.
@@ -230,8 +233,9 @@ pub struct RoundDriver {
     pub copy_accepted: u64,
     /// The device error bits of the last published round (round::ERR_*).
     pub error: u32,
-    /// Lanes whose round output was not finite (sample::STATUS_NONFINITE), not yet taken by the host.
-    pub nonfinite: Vec<usize>,
+    /// Running lanes that a round gave no token, with their error bits (`round::LERR_*`), not yet taken by the host. Each
+    /// lane once.
+    pub failed: Vec<(usize, u32)>,
     /// Per round, sequence 0: (position of the round's last sampled token,
     /// the drafts proposed after it). For draft-by-draft comparisons. Empty unless
     /// [`draft_log_cap`](Self::draft_log_cap) is set: the server stores nothing.
@@ -326,6 +330,7 @@ impl RoundDriver {
             model: CostModel::default(),
             max_depth,
             next_round: 1,
+            applied: 0,
             drafts_in: vec![0; n],
             copy_in: vec![false; n],
             output_done: false,
@@ -342,7 +347,7 @@ impl RoundDriver {
             copy_drafted: 0,
             copy_accepted: 0,
             error: 0,
-            nonfinite: Vec::new(),
+            failed: Vec::new(),
             draft_log: Vec::new(),
             draft_log_cap: 0,
             on: vec![true; n],
@@ -507,6 +512,50 @@ impl RoundDriver {
         }
     }
 
+    /// Takes what running lane `s` gave in round `t`: the sampler's `status` and the tokens. Counts them, and adds the PLE
+    /// rows of the last one to `rows`. False if the round gave the lane no token, whatever the status says. Then the host
+    /// fails that request alone ([`failed`](Self::failed)), and nothing is counted: the lane's history stays as it was.
+    ///
+    /// This cannot stop the device: the same round's draft step, and the rounds already queued, have used the lane's last
+    /// token before the host reads the status.
+    fn lane_output(&mut self, t: u32, s: usize, status: i32, toks: &[i32], rows: &mut Vec<i64>) -> bool {
+        if status != STATUS_OK || toks.is_empty() {
+            let bits = if status == STATUS_NONFINITE { round::LERR_NONFINITE } else { round::LERR_NO_TOKEN };
+            if !self.failed.iter().any(|&(lane, _)| lane == s) {
+                eprintln!("round {t}: lane {s} has no output: sampler status {status}, {} tokens", toks.len());
+                self.failed.push((s, bits));
+            }
+            return false;
+        }
+        self.fresh[s].extend_from_slice(toks);
+        self.drafted += self.drafts_in[s] as u64;
+        let (d, a) = (self.drafts_in[s], toks.len() - 1);
+        if self.stamp_log.is_some() {
+            self.lanes_seen.push((s as u8, self.history[s].len() as u32, d as u8, a as u8));
+        }
+        self.tally.record(self.copy_in[s], d, a);
+        self.copy_rounds = self.tally.copy.runs;
+        self.copy_drafted = self.tally.copy.proposed;
+        self.copy_accepted = self.tally.copy.accepted;
+        // Copied drafts are near-certain on verbatim text: kept out of
+        // MTP's acceptance, which sets its depth.
+        if !self.copy_in[s] {
+            self.model.observe_accept(d, a);
+            let h = &mut self.lane_acc[s];
+            h.push_back(a as u8);
+            if h.len() > lane_window() {
+                h.pop_front();
+            }
+            self.count_places(d, a);
+        }
+        self.history[s].extend_from_slice(toks);
+        // The last emitted token is the next round's row 0: read
+        // its rows while this round's draft loop runs.
+        let h = &self.history[s];
+        rows.extend(self.rows_after(&h[..h.len() - 1], h[h.len() - 1]));
+        true
+    }
+
     /// Handles whatever the rings show; returns the rounds that finished.
     pub fn poll(&mut self, b: &mut RoundBufs, mut reader: Option<&mut PleReader>) -> Vec<u32> {
         let mut done = Vec::new();
@@ -514,7 +563,7 @@ impl RoundDriver {
             let t = self.next_round;
             // 1. The round's emitted tokens.
             if !self.output_done {
-                if !(0..b.n_seqs).all(|s| b.emitted(t, s).is_some()) {
+                if !(0..b.n_seqs).all(|s| b.output(t, s).is_some()) {
                     break;
                 }
                 if b.lse_src != 0 && !(0..b.n_seqs).all(|s| b.logprobs(t, s).is_some()) {
@@ -525,47 +574,18 @@ impl RoundDriver {
                     if !self.on[s] {
                         continue;
                     }
-                    // A lane whose row was not finite emitted nothing. Report it once, for the host to fail
-                    // that request alone, and skip its accounting (no tokens; its history and state stay as they were).
-                    if b.status(t, s) == Some(crate::sample::STATUS_NONFINITE) {
-                        if !self.nonfinite.contains(&s) {
-                            self.nonfinite.push(s);
-                        }
+                    // The tags are current (checked above), so both entries are this round's.
+                    let out = b.output(t, s).unwrap();
+                    let toks = out.tokens();
+                    if !self.lane_output(t, s, out.status, toks, &mut rows) {
                         continue;
                     }
-                    let toks = b.emitted(t, s).unwrap().to_vec();
-                    self.fresh[s].extend_from_slice(&toks);
                     if b.lse_src != 0 {
                         let lp = b.logprobs(t, s).unwrap();
                         for i in 0..(lp.n as usize).min(toks.len()) {
                             self.fresh_lp[s].push((lp.logprob[i], (0..crate::round::TOP_LP).map(|k| (lp.top_id[i][k], lp.top_lp[i][k])).collect()));
                         }
                     }
-                    self.drafted += self.drafts_in[s] as u64;
-                    let (d, a) = (self.drafts_in[s], toks.len() - 1);
-                    if self.stamp_log.is_some() {
-                        self.lanes_seen.push((s as u8, self.history[s].len() as u32, d as u8, a as u8));
-                    }
-                    self.tally.record(self.copy_in[s], d, a);
-                    self.copy_rounds = self.tally.copy.runs;
-                    self.copy_drafted = self.tally.copy.proposed;
-                    self.copy_accepted = self.tally.copy.accepted;
-                    // Copied drafts are near-certain on verbatim text: kept out of
-                    // MTP's acceptance, which sets its depth.
-                    if !self.copy_in[s] {
-                        self.model.observe_accept(d, a);
-                        let h = &mut self.lane_acc[s];
-                        h.push_back(a as u8);
-                        if h.len() > lane_window() {
-                            h.pop_front();
-                        }
-                        self.count_places(d, a);
-                    }
-                    self.history[s].extend_from_slice(&toks);
-                    // The last emitted token is the next round's row 0: read
-                    // its rows while this round's draft loop runs.
-                    let h = &self.history[s];
-                    rows.extend(self.rows_after(&h[..h.len() - 1], h[h.len() - 1]));
                 }
                 if let Some(r) = reader.as_deref_mut() {
                     self.prefetched_rows += rows.len() as u64;
@@ -613,6 +633,9 @@ impl RoundDriver {
             // rounds do not wait for the host needs a slot for each round (`RoundBufs::rounds`): without it a round that ends before the host has
             // read the one before leaves this loop waiting for good.
             let Some(nr) = b.next_round(t) else { break };
+            // Taken here, before `flush` below lets round t + 1 go on. After that the block may hold round t + 1's `applied`
+            // under round t's tag, because the tag is written last.
+            self.applied = nr.applied;
             self.error |= nr.error;
             // Lanes the round after t runs: starts it applied join with their tokens.
             for s in 0..b.n_seqs {
@@ -747,6 +770,43 @@ mod tests {
         assert_eq!((d.reached.iter().sum::<u64>(), d.accepted.iter().sum::<u64>()), (widest as u64 + 4, widest as u64 + 3));
         assert_eq!((d.reached[widest - 1], d.accepted[widest - 1]), (1, 1));
         assert_eq!((d.reached[3], d.accepted[3]), (2, 1));
+    }
+
+    // A running lane without a token fails alone, whatever the sampler's status: nothing of it is counted, and the other
+    // lane's tokens are taken as in any round.
+    #[test]
+    fn a_running_lane_without_a_token_fails_alone_and_is_not_counted() {
+        use crate::sample::{STATUS_LANE_OFF, STATUS_NEED_FULL, STATUS_NO_TOKEN};
+        for (status, bits) in [
+            (STATUS_NO_TOKEN, round::LERR_NO_TOKEN),
+            (STATUS_NEED_FULL, round::LERR_NO_TOKEN),
+            (STATUS_LANE_OFF, round::LERR_NO_TOKEN),
+            (STATUS_OK, round::LERR_NO_TOKEN),
+            (STATUS_NONFINITE, round::LERR_NONFINITE),
+        ] {
+            // Two lanes in two rounds. `with_bad`: lane 0 runs in both without a token. Else only lane 1 runs, and its counts
+            // are the expected ones.
+            let run = |with_bad: bool| {
+                let mut d = RoundDriver::new(hasher(), vec![vec![5, 6], vec![8, 9]], 8);
+                d.drafts_in = vec![3, 3];
+                let mut rows = Vec::new();
+                for t in 1..=2 {
+                    if with_bad {
+                        assert!(!d.lane_output(t, 0, status, &[], &mut rows), "status {status}");
+                    }
+                    assert!(d.lane_output(t, 1, STATUS_OK, &[10, 11, 12], &mut rows));
+                }
+                (d, rows)
+            };
+            let ((mut bad, rows), (good, want)) = (run(true), run(false));
+            assert_eq!(std::mem::take(&mut bad.failed), [(0, bits)], "status {status}: once, for the lane alone");
+            assert!(good.failed.is_empty());
+            assert_eq!((&bad.history[0][..], bad.fresh[0].len(), bad.lane_acc[0].len()), (&[5, 6][..], 0, 0), "status {status}");
+            assert_eq!(rows, want, "status {status}");
+            let of = |d: &RoundDriver| (d.history[1].clone(), d.fresh[1].clone(), d.drafted, d.tally.mtp, d.reached.clone(), d.accepted.clone(), d.lane_acc[1].clone());
+            assert_eq!(of(&bad), of(&good), "status {status}: the other lane and all counts are as without the bad lane");
+            assert_eq!((good.drafted, good.fresh[1].len()), (6, 6));
+        }
     }
 
     // Service mode (the default) keeps no draft ids, however many rounds run.

@@ -21,6 +21,9 @@ pub(crate) const TRY_AGAIN: Duration = Duration::from_secs(1);
 /// for (an insert check's answer, a deadline, a closed connection, the PLE reader's state) is polled, not sent.
 pub(crate) const PARK: Duration = Duration::from_millis(1);
 
+/// How often [`gather`] says that it waits on purpose.
+const SIGN: Duration = Duration::from_secs(1);
+
 /// Everything that decides whether waiting requests can be admitted. Equal marks: the same answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mark {
@@ -98,11 +101,19 @@ pub(crate) fn park<T>(inbox: &Receiver<T>, limit: Duration) -> Option<T> {
 }
 
 /// Adds the messages of the next `limit` to `msgs`: the requests of a burst reach the channel a few ms apart, and those
-/// that are admitted together share one pass.
-pub(crate) fn gather<T>(inbox: &Receiver<T>, msgs: &mut Vec<T>, limit: Duration) {
+/// that are admitted together share one pass. False: the channel is closed. `beat` is called at least every [`SIGN`]: the
+/// wait is meant, and however long `admit_window_ms` makes it, the hang watch must not take it for a GPU that stands still.
+pub(crate) fn gather<T>(inbox: &Receiver<T>, msgs: &mut Vec<T>, limit: Duration, beat: impl Fn()) -> bool {
     let until = Instant::now() + limit;
-    while let Ok(m) = inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        msgs.push(m);
+    loop {
+        beat();
+        let left = until.saturating_duration_since(Instant::now());
+        match inbox.recv_timeout(left.min(SIGN)) {
+            Ok(m) => msgs.push(m),
+            Err(RecvTimeoutError::Timeout) if left > SIGN => {}
+            Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
     }
 }
 
@@ -113,6 +124,21 @@ mod tests {
     use dgx_sched::Mailbox;
 
     const BLOCK: usize = dgx_sched::BLOCK;
+
+    /// A long wait for the rest of a burst gives a sign each second, and ends at its limit or with the channel.
+    #[test]
+    fn a_long_wait_for_a_burst_gives_signs() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (beats, mut got) = (std::cell::Cell::new(0), Vec::new());
+        let t = Instant::now();
+        assert!(gather::<u32>(&rx, &mut got, Duration::from_millis(2500), || beats.set(beats.get() + 1)));
+        assert!(t.elapsed() >= Duration::from_millis(2500) && got.is_empty());
+        assert!(beats.get() >= 3, "{}", beats.get());
+        tx.send(7).unwrap();
+        drop(tx);
+        assert!(!gather(&rx, &mut got, Duration::from_secs(60), || {}));
+        assert_eq!(got, [7]);
+    }
 
     fn prompt(seed: u32, n: usize) -> Vec<u32> {
         (0..n as u32).map(|i| (i * 31 + seed * 1_000_003) % 50_000).collect()

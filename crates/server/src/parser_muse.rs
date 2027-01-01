@@ -24,7 +24,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::parser::{allowed_kinds, tool_properties, Delta, ParseOptions, Parsed, ParsedCall, NULL, STRING};
+use crate::parser::{allowed_kinds, by_schema, read_text, tool_properties, KindsOnce, Delta, ParseOptions, Parsed, ParsedCall, NULL, STRING};
 use crate::pyjson::{self, Py};
 use crate::tokenizer::Tokenizer;
 
@@ -209,7 +209,8 @@ impl StreamParser {
     }
 
     /// Adds `tail_text` and ends the input. The delta carries the rest of the text and all tool calls. Calls after this
-    /// one return empty deltas. A first header still waited for was cut: no end token came, and it is dropped.
+    /// one return empty deltas. A first header still waited for was cut: no end token came, and it is dropped, unless its
+    /// text is an answer ([`is_an_answer`](Self::is_an_answer)).
     pub fn finish(&mut self, _g: &MuseGrammar, tail_text: &str) -> Delta {
         if self.finished {
             return Delta::default();
@@ -218,6 +219,7 @@ impl StreamParser {
         match self.state {
             // Before any protocol token the held text can still be a header ([`may_be_header`]): [`feed`](Self::feed)
             // made any other text content.
+            State::Header if self.is_an_answer(&self.opt.tools) => self.end_header(),
             State::Header => self.header.clear(),
             State::Body(_) => self.end_message(false),
             State::Done => {}
@@ -237,6 +239,12 @@ impl StreamParser {
             content: some(&self.content),
             tool_calls: (!self.opt.suppress_tool_calls && !self.calls.is_empty()).then(|| self.calls.clone()),
         }
+    }
+
+    /// `content` of [`result`](Self::result), which keeps its spaces here.
+    #[cfg(dgx_muse)]
+    pub(crate) fn indented(&self, content: &str) -> String {
+        content.to_string()
     }
 
     /// [`push`](Self::push) without the tokenizer, which it does not read.
@@ -359,6 +367,16 @@ impl StreamParser {
             // A complete message without a readable call is text.
             self.content.push_str(&tool.text);
         }
+    }
+
+    /// The input ends here, and the first header still waited for is no header: the name in `to=NAME` has white space in
+    /// it, and no name in `tools`, the request's tools, begins like it. Only the end of the input asks this. Before it a
+    /// `<|message|>` can still come, and then any name counts. The reply's parser and the server's stop strings
+    /// (`Zones::tail`) both ask here, so that they agree on what the client reads.
+    pub(crate) fn is_an_answer(&self, tools: &[Value]) -> bool {
+        let name = self.header.split_once("to=").map_or("", |(_, name)| name.trim());
+        let known = |t: &Value| t.get("function").and_then(|f| f.get("name")?.as_str()).is_some_and(|n| n.starts_with(name));
+        self.first && name.contains(char::is_whitespace) && !tools.iter().any(known)
     }
 
     /// Ends a header that an end token cut off from its `<|message|>`. If it is the first, the answer has no header and
@@ -484,6 +502,9 @@ impl ToolBody {
     /// `calls`.
     fn read(&mut self, tools: &[Value], calls: &mut Vec<ParsedCall>) {
         loop {
+            if !crate::work::in_time() {
+                return;
+            }
             let rest = &self.text[self.at..];
             match self.expect {
                 Expect::Invoke | Expect::Parameter => {
@@ -590,13 +611,14 @@ impl ToolBody {
         }
         self.seen.clear();
         let name = tool_name(tools, &self.name);
-        let members: Vec<(String, Py)> = std::mem::take(&mut self.parameters)
-            .into_iter()
-            .map(|(key, text)| {
-                let value = typed(tools, &name, &key, text);
-                (key, value)
-            })
-            .collect();
+        let parameters = std::mem::take(&mut self.parameters);
+        let members = match tool_properties(tools, &name) {
+            Some((root, properties)) => {
+                let length = parameters.iter().map(|(_, text)| text.len()).sum();
+                by_schema(&name, length, |once| parameters.iter().map(|(key, text)| (key.clone(), typed(properties.get(key), root, text, once))).collect())
+            }
+            None => parameters.into_iter().map(|(key, text)| (key, Py::Str(text))).collect(),
+        };
         ParsedCall { arguments: Py::Dict(members).dumps(), name, cut }
     }
 }
@@ -630,16 +652,19 @@ fn tool_name(tools: &[Value], written: &str) -> String {
     written.to_string()
 }
 
-/// A parameter's text as a value. A schema that allows strings keeps the text, except `null` where it allows null too.
-/// Any other schema reads it as JSON, and keeps the text when that fails.
-fn typed(tools: &[Value], name: &str, key: &str, text: String) -> Py {
-    let kinds = tool_properties(tools, name).and_then(|(root, properties)| Some(allowed_kinds(properties.get(key)?, root))).unwrap_or(STRING);
-    let value = if kinds & STRING == 0 {
-        pyjson::loads(&text).filter(Py::is_finite)
-    } else {
-        (kinds & NULL != 0 && text == "null").then_some(Py::Null)
-    };
-    value.unwrap_or(Py::Str(text))
+/// A parameter's text as a value ([`read_text`]). A schema that allows any text keeps it, but `null` where it names null
+/// too: the chat template writes a string and null alike. A schema without strings reads the text as JSON, and keeps it
+/// when that fails. With `once` the kinds alone give the type, without a look at listed values.
+fn typed(schema: Option<&Value>, root: &Value, text: &str, once: Option<&KindsOnce>) -> Py {
+    let null = |text: &str, kinds: u8| (text == "null" && kinds & NULL != 0).then_some(Py::Null);
+    let value = schema.and_then(|schema| {
+        let kinds = once.map_or_else(|| allowed_kinds(schema, root), |o| o.of(schema, root));
+        if kinds & STRING == 0 {
+            return pyjson::loads(text).filter(Py::is_finite);
+        }
+        if once.is_some() { null(text, kinds) } else { read_text(text, schema, root, null) }
+    });
+    value.unwrap_or_else(|| Py::Str(text.to_string()))
 }
 
 // ------------------------------------------------------------------ tests
@@ -805,6 +830,27 @@ mod tests {
             }
             assert_eq!(every_split(&options(), text), (answer("", "", &[]), false), "{text:?}");
         }
+        // The longest first header that is waited for; one byte more is content.
+        let long = |n: usize| format!("to={}", "a".repeat(n - 3));
+        assert_eq!(every_split(&options(), &long(LONGEST_HEADER)), (answer("", "", &[]), false));
+        assert_eq!(every_split(&options(), &long(LONGEST_HEADER + 1)), (answer("", &long(LONGEST_HEADER + 1), &[]), false));
+        // A whole header may name anything, with white space at the name and in it.
+        assert_eq!(every_split(&options(), "assistant to= user \n<|message|>hi<|eot|>").0, answer("", "hi", &[]));
+        let spaced = [("my tool", "{\"a\": \"1\"}")];
+        assert_eq!(every_split(&options(), &call("my tool", &[("a", "1")])).0, answer("", "", &spaced));
+        // White space in the name: the end shows that it is no header.
+        for text in ["to=1\nhello world", " to=x and more", "assistant to=5 apples", "to=1\nhello", "assistant to=5 or", "to= 1 2"] {
+            assert_eq!(every_split(&options(), text), (answer("", text, &[]), false), "{text:?}");
+            for end in ["<|eot|>", "<|eom|>", "<|end_of_text|>"] {
+                assert_eq!(every_split(&options(), &format!("{text}{end}")).0, answer("", text, &[]), "{text:?} {end}");
+            }
+        }
+        // It is one if the request offers a tool whose name begins so, and with its token it always is.
+        let spaced = ParseOptions { tools: vec![tool("get weather now", json!({}))], ..ParseOptions::default() };
+        for text in [" to=get weather now", " to=get weather", " to=get "] {
+            assert_eq!(every_split(&spaced, text), (answer("", "", &[]), false), "{text:?}");
+        }
+        assert_eq!(every_split(&spaced, " to=get rain"), (answer("", " to=get rain", &[]), false));
         // It is given out as it arrives.
         let mut sp = StreamParser::new(options());
         assert_eq!(sp.push_token(&grammar(), TEXT, "Hel").content.as_deref(), Some("Hel"));
@@ -860,14 +906,15 @@ mod tests {
         let properties = json!({
             "s": {"type": "string"}, "i": {"type": "integer"}, "n": {"type": "number"}, "b": {"type": "boolean"},
             "z": {"type": "null"}, "l": {"type": "array"}, "o": {"type": "object"}, "si": {"type": ["integer", "string"]},
-            "bad": {"type": "integer"},
+            "bad": {"type": "integer"}, "sz": {"type": ["string", "null"]}, "zero": {"type": ["integer", "string"]},
+            "one": {"enum": ["1", 2]}, "two": {"enum": ["1", 2]},
         });
         let opt = ParseOptions { tools: vec![tool("t", properties)], ..Default::default() };
         let parameters = [
             ("s", "5"), ("i", "5"), ("n", "3.0"), ("b", "true"), ("z", "null"), ("l", "[1, \"a\"]"), ("o", "{\"k\":1}"),
-            ("si", "7"), ("bad", "seven"), ("x", "1"),
+            ("si", "7"), ("bad", "seven"), ("x", "1"), ("sz", "null"), ("zero", "007"), ("one", "1"), ("two", "2"),
         ];
-        let want = r#"{"s": "5", "i": 5, "n": 3.0, "b": true, "z": null, "l": [1, "a"], "o": {"k": 1}, "si": "7", "bad": "seven", "x": "1"}"#;
+        let want = r#"{"s": "5", "i": 5, "n": 3.0, "b": true, "z": null, "l": [1, "a"], "o": {"k": 1}, "si": "7", "bad": "seven", "x": "1", "sz": null, "zero": "007", "one": "1", "two": 2}"#;
         assert_eq!(every_split(&opt, &call("t", &parameters)).0, answer("", "", &[("t", want)]));
     }
 
@@ -885,6 +932,21 @@ mod tests {
         let parameters = [("a", "null"), ("b", "NULL"), ("c", " null"), ("d", "None"), ("e", "null"), ("f", "null"), ("g", "7"), ("h", "007"), ("i", "true")];
         let want = r#"{"a": null, "b": "NULL", "c": " null", "d": "None", "e": null, "f": "null", "g": "7", "h": "007", "i": "true"}"#;
         assert_eq!(every_split(&opt, &call("t", &parameters)).0, answer("", "", &[("t", want)]));
+    }
+
+    /// A schema that names no type allows null and does not name it: the word stays a text, as with the Qwen models.
+    #[test]
+    fn null_stays_a_text_where_the_schema_names_no_type() {
+        let any = json!({"description": "x"});
+        let properties = json!({
+            "a": any, "b": {"$ref": "#/$defs/Any"}, "c": {"anyOf": [any, {"const": 1}]}, "d": {"anyOf": [{"type": "integer"}, any]},
+            "e": {"type": "string", "nullable": true}, "f": {"allOf": [{"$ref": "#/$defs/Any"}], "nullable": true}, "g": {"type": ["string", "null"]},
+        });
+        let mut t = tool("t", properties);
+        t["function"]["parameters"]["$defs"] = json!({"Any": any});
+        let opt = ParseOptions { tools: vec![t], ..Default::default() };
+        let want = r#"{"a": "null", "b": "null", "c": "null", "d": "null", "e": null, "f": null, "g": null}"#;
+        assert_eq!(every_split(&opt, &call("t", &["a", "b", "c", "d", "e", "f", "g"].map(|k| (k, "null")))).0, answer("", "", &[("t", want)]));
     }
 
     #[test]

@@ -16,9 +16,10 @@
 //!
 //! A file whose magic, layout version, revision or hash differs is refused.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -257,15 +258,63 @@ fn host_pieces(
     zeros(at, file_bytes(m), &mut put)
 }
 
+/// Opens `part` for one writer at a time, empty. The lock ends with the file, also when the process is killed, so a
+/// file that a killed writer left behind is written again from the start. On a file system without locks nobody can tell
+/// such a file from one that is being written, so it is refused there.
+fn open_part(part: &Path) -> Result<File> {
+    open_part_with(part, File::try_lock)
+}
+
+/// [`open_part`] with the lock `try_lock`.
+fn open_part_with(part: &Path, try_lock: impl Fn(&File) -> std::result::Result<(), TryLockError>) -> Result<File> {
+    let io = |e| Error::Io(part.display().to_string(), e);
+    let refused = |why: &str| Err(Error::Format(part.display().to_string(), why.into()));
+    let busy = || refused("another process writes this file; wait for its end");
+    // Not emptied before the lock is held: it can be another writer's. `new`: this process made the file, and of several
+    // that try, only one does.
+    let (file, new) = match File::options().write(true).create_new(true).open(part) {
+        Ok(file) => (file, true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => match File::options().write(true).open(part) {
+            Ok(file) => (file, false),
+            // Its writer ended between the two steps.
+            Err(e) if e.kind() == ErrorKind::NotFound => return busy(),
+            Err(e) => return Err(io(e)),
+        },
+        Err(e) => return Err(io(e)),
+    };
+    match try_lock(&file) {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return busy(),
+        Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => {
+            if !new {
+                return refused(
+                    "this unfinished file is there already, and its file system has no locks that show whether another \
+                     packer still writes it. If no other packer runs, delete the file and start again",
+                );
+            }
+        }
+        Err(TryLockError::Error(e)) => return Err(io(e)),
+    }
+    // A writer that ended between the two steps has renamed or removed the file that is open here.
+    let own = file.metadata().map_err(io)?;
+    if !std::fs::metadata(part).is_ok_and(|now| (now.dev(), now.ino()) == (own.dev(), own.ino())) {
+        return busy();
+    }
+    file.set_len(0).map_err(io)?;
+    Ok(file)
+}
+
 /// Writes a packed weight file from host memory, without a device: `fill` gives each entry's bytes. The file gets its
-/// name when it is complete; until then, and after an error, there is none at `path` (or still the earlier one).
+/// name when it is complete; until then, and after an error, there is none at `path` (or still the earlier one). A
+/// second writer of the same file is refused and changes nothing.
 pub fn write_host(m: &Manifest, revision: &str, path: &Path, fill: impl FnMut(&Entry, &mut [u8]) -> Result<()>) -> Result<()> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = Path::new(&part);
     let io = |e| Error::Io(part.display().to_string(), e);
+    // The lock is held until the file has its name, or is removed.
+    let file = open_part(part)?;
     let write = || {
-        let file = File::create(part).map_err(io)?;
         host_pieces(m, revision, fill, |_, at, bytes| {
             file.write_all_at(bytes, at).map_err(io)?;
             // Entry by entry, so that few unwritten pages gather in memory.
@@ -332,6 +381,29 @@ mod length_tests {
             }
         }
         assert_eq!(file_bytes(&Manifest::from_parts(Vec::new(), [0; 4])), HEADER_BYTES);
+    }
+
+    /// Without locks an unfinished file is refused and stays as it is; once it is deleted the next writer starts. With locks
+    /// a file that nobody holds is emptied and written again.
+    #[test]
+    fn without_locks_an_unfinished_file_is_refused() {
+        let part = std::env::temp_dir().join(format!("dgxw-no-locks-{}.part", std::process::id()));
+        std::fs::remove_file(&part).ok();
+        let open = || open_part_with(&part, |_| Err(TryLockError::Error(ErrorKind::Unsupported.into())));
+        let first = open().unwrap();
+        first.write_all_at(&[7; 5000], 0).unwrap();
+        // While the first one writes, and after it was killed.
+        for first in [Some(first), None] {
+            let e = open().unwrap_err().to_string();
+            assert!(e.contains(&part.display().to_string()) && e.contains("If no other packer runs, delete the file"), "{e}");
+            assert_eq!(std::fs::read(&part).unwrap(), [7; 5000], "the first writer's bytes, held: {}", first.is_some());
+        }
+        std::fs::remove_file(&part).unwrap();
+        drop(open().unwrap());
+        std::fs::write(&part, [7; 5000]).unwrap();
+        let again = open_part(&part).unwrap();
+        assert_eq!(again.metadata().unwrap().len(), 0);
+        std::fs::remove_file(&part).unwrap();
     }
 
     /// The check before a server with image input allocates anything needs the header and nothing else.

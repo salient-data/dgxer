@@ -79,14 +79,22 @@ case "$1 $2" in
     # fake/silent: that many calls about a container that was started get no answer.
     n=$(cat $F/silent 2>/dev/null || echo 0)
     [[ ! -s $F/state || $n == 0 ]] || {{ echo $((n - 1)) > $F/silent; echo "Error response from daemon: timeout" >&2; exit 1; }}
-    [[ -s $F/state ]] && {{ cat $F/state; exit 0; }}; echo "Error: No such object: $last" >&2; exit 1 ;;
+    [[ -s $F/state ]] || {{ echo "Error: No such object: $last" >&2; exit 1; }}
+    # By its name, the question is only whether it runs and whose it is.
+    read -r runs _ label _ < $F/state; [[ $3 == *State.Pid* ]] && cat $F/state || echo "$runs $label"; exit 0 ;;
 esac
 case "$1" in
   logs) echo "a line of the server's output"; echo "Error: CUDA out of memory" >&2; exit 0 ;;
   stop) sed -i 's/^true /false /' $F/state; exit 0 ;;
+  # fake/waits: what each docker wait does. "cut": it ends and the container runs on. "asked N": code N, and dgxer stop
+  # has removed the record. "N": the container ends with code N.
+  wait) l=$(head -1 $F/waits); sed -i 1d $F/waits; [[ $l != cut ]] || {{ echo "unexpected EOF" >&2; exit 1; }}
+    [[ $l != asked* ]] || rm $F/../state/dgxer/run/qwen4.json; sed -i 's/^true /false /' $F/state; echo "${{l#asked }}"; exit 0 ;;
   rm) rm -f $F/state; exit 0 ;;
   run) [[ $2 != -d ]] || {{ [[ -s $F/ended ]] || echo "true sha256:aa qwen4 1" > $F/state; printf 'c%.0s' {{1..64}}; exit 0; }}
-    case "$last" in --settings-json) cat $F/settings.json; exit 0 ;; --print-config) echo 'port = 8000 # default'; exit 0 ;; esac ;;
+    case "$last" in --settings-json) cat $F/settings.json; exit 0 ;; --check-memory) cat $F/memory; exit 0 ;; --print-config) echo 'port = 8000 # default'
+      # fake/memory: what the server says of its memory, when it is asked.
+      [[ "$*" != *--check-memory* || ! -s $F/memory ]] || cat $F/memory; exit 0 ;; esac ;;
 esac
 echo "fake docker: unexpected: $*" >&2; exit 9"#
             ),
@@ -476,6 +484,109 @@ fn a_start_goes_on_when_docker_does_not_answer() {
     }
 }
 
+/// `start --foreground`, as the service unit runs it: it stays while the container runs, and its exit code says whether
+/// the unit has to start the server again.
+#[test]
+fn a_foreground_start_stays_with_its_container() {
+    let f = Fake::new("stays");
+    let out = f.weights();
+    let start = |how: &[&str], waits: &str| {
+        std::fs::write(f.d.join("fake/waits"), waits).unwrap();
+        let _ = std::fs::remove_file(f.d.join("log"));
+        let args = [&["start", "--recipe", "qwen4", "--wait", "1", "--set", &out, "--set", "api_key_file=unset"], how].concat();
+        let o = f.cmd(&f.prefix.join("bin/dgxer"), &args);
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), f.log().matches("docker run -d").count(), f.log().matches("docker wait").count())
+    };
+    let run = f.d.join("state/dgxer/run");
+    // The load takes longer than --wait, docker wait is cut twice, and the server ends with 70: the code is passed on, and
+    // the log's end is on stderr.
+    let (code, err, runs, waits) = start(&["--foreground"], "cut\ncut\n70\n");
+    assert_eq!((code, runs, waits), (Some(70), 1, 3), "{err}");
+    assert!(err.contains("this command stays") && err.contains("ended with exit code 70") && err.contains("Error: CUDA out of memory"), "{err}");
+    // The next start removes that container, and keeps its log for this user alone.
+    let (code, err, runs, _) = start(&["--foreground"], "143\n");
+    let kept = run.join("qwen4.previous.log");
+    assert!(std::fs::read_to_string(&kept).is_ok_and(|t| t.contains("Error: CUDA out of memory")) && err.contains("qwen4.previous.log"), "{err}");
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept).unwrap().permissions()) & 0o777, 0o600);
+    // It was stopped, but nobody ran dgxer stop: Docker was restarted. That is no clean end.
+    assert_eq!((code, runs), (Some(1), 1), "{err}");
+    assert!(err.contains("not by dgxer stop"), "{err}");
+    let (code, err, runs, _) = start(&["--foreground"], "asked 143\n");
+    assert_eq!((code, runs), (Some(143), 1), "{err}");
+    // A server that runs already: the unit's next process stays with it, and another start is refused.
+    let (code, err, runs, _) = start(&["--detach"], "");
+    assert!(code == Some(1) && runs == 1 && err.contains("it still runs"), "{err}");
+    // Not with one that has other settings: another port, or another file in the place of the same mount.
+    let template = f.d.join("other.jinja");
+    std::fs::write(&template, "").unwrap();
+    for other in ["port=8124".to_string(), format!("chat_template={}", template.display())] {
+        let (code, err, runs, waits) = start(&["--foreground", "--set", &other], "0\n");
+        assert_eq!((code, runs, waits), (Some(1), 0, 0), "{other}: {err}");
+        assert!(err.contains("already runs with other settings than this command's"), "{other}: {err}");
+    }
+    let (code, err, runs, waits) = start(&["--foreground"], "0\n");
+    assert_eq!((code, runs, waits), (Some(0), 0, 1), "{err}");
+    std::fs::write(f.d.join("fake/state"), "true sha256:aa qwen4 1\n").unwrap();
+    let (code, err, runs, waits) = start(&["--detach"], "");
+    assert!(code == Some(1) && (runs, waits) == (0, 0) && err.contains("already runs"), "{err}");
+}
+
+/// The unit names the options that its start needs, and no unit is printed whose start fails.
+#[test]
+fn a_unit_has_the_options_of_its_start() {
+    let f = Fake::new("unit");
+    let (ok, out, err) = f.dgxer(&["service", "--recipe", "qwen4", "--set", "port=8123", "--set", "model=my model"]);
+    assert!(ok && out.contains(" start --foreground --recipe qwen4 --set port=8123 --set \"model=my model\"\n"), "{out}{err}");
+    // The shell's state folder, where dgxer status looks for the record.
+    assert!(out.contains(&format!("Environment=XDG_STATE_HOME={}\n", f.d.join("state").display())), "{out}");
+    assert!(err.contains("dgxer service --recipe qwen4-nvfp4 --set port=8123 --set 'model=my model' > "), "{err}");
+    // Spaces around the name and the value change nothing: a start drops them.
+    for (set, says) in [
+        ("api_key=s3cret", "api_key_file=FILE"),
+        ("api_key =s3cret", "api_key_file=FILE"),
+        (" api_key=s3cret", "api_key_file=FILE"),
+        (" serve.api_key = s3cret", "api_key_file=FILE"),
+        ("\tapi_key\t=s3cret", "api_key_file=FILE"),
+        // Names that are no setting.
+        ("API_KEY=s3cret", "is not a setting name"),
+        ("Api_Key=s3cret", "is not a setting name"),
+        ("serve.\"api_key\"=s3cret", "is not a setting name"),
+        ("SERVE.api_key=s3cret", "is not a table --set can change"),
+        ("chat_template=my.jinja", "the whole path"),
+        ("chat_template =my.jinja", "the whole path"),
+        ("chat_template= my.jinja", "the whole path"),
+        ("prepare.out =w", "the whole path"),
+        ("checkpoint=/x", "--backend native"),
+    ] {
+        let (ok, out, err) = f.dgxer(&["service", "--recipe", "qwen4", "--set", set]);
+        assert!(!ok && out.is_empty() && err.contains(says) && !err.contains("s3cret"), "{set}: {out}{err}");
+    }
+    // A key in this shell reaches neither the unit nor what is said beside it.
+    let o = command(&f.prefix.join("bin/dgxer"))
+        .args(["service", "--recipe", "qwen4"])
+        .current_dir(&f.d)
+        .env("PATH", format!("{}:/usr/bin:/bin", f.d.join("bin").display()))
+        .env("HOME", &f.d)
+        .env("DGX_API_KEY", "s3cret")
+        .output()
+        .unwrap();
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success() && err.contains("DGX_API_KEY is set in this shell and not in the unit"), "{o:?}");
+    assert!(!out.contains("DGX_API_KEY") && !out.contains("s3cret") && !err.contains("s3cret"), "{o:?}");
+    // The files out of the image, without an install: the unit needs the image.
+    let files = f.d.join("files");
+    assert!(command("cp").arg("-r").arg(f.prefix.join("share/dgxer/versions/v1.10-container/src")).arg(&files).status().unwrap().success());
+    std::fs::write(files.join("Cargo.toml"), "").unwrap();
+    std::fs::create_dir_all(files.join("bin")).unwrap();
+    assert!(command("cp").args(["-L"]).arg(f.prefix.join("bin/dgxer")).arg(files.join("bin/dgxer")).status().unwrap().success());
+    let bin = files.join("bin/dgxer");
+    let o = f.cmd(&bin, &["service", "--recipe", "qwen4"]);
+    assert!(!o.status.success() && o.stdout.is_empty() && String::from_utf8_lossy(&o.stderr).contains("--backend container --image IMAGE"), "{o:?}");
+    let o = f.cmd(&bin, &["service", "--recipe", "qwen4", "--backend", "container", "--image", &image(D10)]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success() && out.contains(&format!(" --backend container --image {}\n", image(D10))), "{o:?}");
+}
+
 #[test]
 fn a_container_that_ends_while_it_starts_shows_its_errors() {
     let f = Fake::new("ended");
@@ -485,6 +596,83 @@ fn a_container_that_ends_while_it_starts_shows_its_errors() {
     assert!(!ok && err.contains("the container exited with code 1; docker logs dgxer-qwen4 --tail 20:"), "{err}");
     assert!(err.contains("Error: CUDA out of memory") && err.contains("a line of the server's output"), "{err}");
     assert_eq!(names_in(&f.d.join("state/dgxer/run")), ["qwen4.start-lock"]);
+}
+
+/// What the checks before a start say: nothing on a machine without trouble, a warning beside a start that goes on, and an
+/// error before any server runs when the driver is too old or the memory is too small.
+#[test]
+fn a_start_checks_the_machine_first() {
+    let gpu = |f: &Fake, driver: &str, programs: &str| {
+        let text = format!("case \"$1\" in\n  --query-gpu=*) echo 'NVIDIA GB10, 12.1, {driver}, [N/A], [N/A], [N/A]' ;;\n  --query-compute-apps=*) printf '{programs}' ;;\nesac");
+        sh(&f.d.join("bin/nvidia-smi"), &text);
+    };
+    // The driver, the programs on the GPU, what the server says of its memory; whether a server runs, and what is told.
+    let cases = [
+        ("healthy", "580.178.04", "", "memory_needed_bytes = 5\n", true, None),
+        ("beside", "580.178.04", "7, /usr/bin/python3, 2048\\n", "", true, Some("WARNING: GPU programs: python3 (pid 7)")),
+        ("tight", "580.178.04", "", "memory_needed_bytes = 5\nmemory_note = little is left\n", true, Some("WARNING: memory: little is left")),
+        ("short", "580.178.04", "", "memory_note = not enough memory\nmemory_note = close other programs\n", true, Some("WARNING: memory: not enough memory\nclose other programs\n")),
+        ("full", "580.178.04", "", "memory_refusal = not enough memory\nmemory_refusal = close other programs\n", false, Some("not enough memory\nclose other programs")),
+        ("old", "570.86.10", "", "", false, Some("driver: 570.86.10 is below 580")),
+    ];
+    for (name, driver, programs, memory, runs, says) in cases {
+        let f = Fake::new(&format!("before-{name}"));
+        gpu(&f, driver, programs);
+        std::fs::write(f.d.join("fake/memory"), memory).unwrap();
+        // A server that ends at once, so that a start does not wait for it.
+        std::fs::write(f.d.join("fake/ended"), "exited 1 false\n").unwrap();
+        let out = f.weights();
+        let (_, _, err) = f.dgxer(&["start", "--recipe", "qwen4", "--detach", "--wait", "1", "--set", &out, "--set", "api_key_file=unset"]);
+        assert_eq!(f.log().contains("docker run -d"), runs, "{name}: {err}");
+        match says {
+            Some(t) => assert!(err.contains(t), "{name}: {err}"),
+            // The machine of the test run may have a warning of its own: only what the stand-ins answer is judged.
+            None => assert!(!["WARNING: driver", "WARNING: gpu", "WARNING: GPU programs", "WARNING: memory"].iter().any(|w| err.contains(w)), "{name}: {err}"),
+        }
+    }
+}
+
+/// With image input off, doctor's line on memory is what a start would be told, a refusal or a warning, and the recipe's own
+/// number when a start would be told nothing.
+#[test]
+fn doctor_says_of_the_memory_what_a_start_would_say() {
+    for (name, memory, says) in [
+        ("fits", "memory_needed_bytes = 5\n", None),
+        ("short", "memory_needed_bytes = 5\nmemory_note = not enough memory\nmemory_note = close other programs\n", Some("not enough memory\n      close other programs")),
+        ("full", "memory_needed_bytes = 5\nmemory_refusal = not enough memory\nmemory_refusal = close other programs\n", Some("not enough memory\n      close other programs")),
+    ] {
+        let f = Fake::new(&format!("doctor-memory-{name}"));
+        std::fs::write(f.d.join("fake/memory"), memory).unwrap();
+        let out = f.weights();
+        let (_, said, err) = f.dgxer(&["doctor", "--recipe", "qwen4", "--set", &out, "--set", "vision=false"]);
+        assert!(f.log().contains("--check-memory"), "{name}: the server was not asked: {said}{err}");
+        match says {
+            Some(t) => assert!(said.contains(t), "{name}: {said}{err}"),
+            None => assert!(!said.contains("not enough memory") && said.contains(" memory "), "{name}: {said}{err}"),
+        }
+    }
+}
+
+/// The same holds for doctor, which asks the server in a container about the memory: it names the missing file instead.
+/// Without the API key file it asks all the same, and mounts none.
+#[test]
+fn doctor_runs_no_container_without_the_files_it_mounts() {
+    for (key, says) in [("chat_template", "serve.chat_template names "), ("api_key_file", " api key: ")] {
+        let f = Fake::new(&format!("doctor-gone-{key}"));
+        let out = f.weights();
+        let gone = f.d.join("gone");
+        let (ok, said, err) = f.dgxer(&["doctor", "--recipe", "qwen4", "--set", &out, "--set", &format!("{key}={}", gone.display())]);
+        let line = said.lines().find(|l| l.contains(says) && l.contains(&gone.display().to_string()));
+        assert!(!ok && line.is_some(), "{key}: {said}{err}");
+        assert!(!f.log().contains(&gone.display().to_string()), "{key}: {}", f.log());
+        assert_eq!(f.log().contains("--check-memory"), key == "api_key_file", "{key}: {}", f.log());
+    }
+    // A packed file that weights.env names and that is gone.
+    let f = Fake::new("doctor-gone-packed");
+    let out = f.weights();
+    std::fs::remove_file(f.d.join("w/p.dgxw")).unwrap();
+    f.dgxer(&["doctor", "--recipe", "qwen4", "--set", &out]);
+    assert!(f.log().contains("docker ") && !f.log().contains("--check-memory"), "{}", f.log());
 }
 
 /// Docker makes a folder in the place of a missing file or folder that it mounts, so the start looks first.

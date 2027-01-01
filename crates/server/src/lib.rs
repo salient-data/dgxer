@@ -34,6 +34,8 @@ mod vocab_env;
 pub mod vision;
 #[cfg(dgx_muse)]
 pub mod vision_muse;
+mod work;
+mod written_out;
 
 use std::path::Path;
 use std::sync::Arc;

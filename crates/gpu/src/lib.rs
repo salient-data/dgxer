@@ -681,6 +681,14 @@ impl<T: Copy> HostBuffer<T> {
         self.dev
     }
 
+    /// The address of element `i`, for an element that a kernel may write while the host looks at it. It comes from the
+    /// allocation and not from a reference, so an atomic may stand on it.
+    pub fn entry_ptr(&self, i: usize) -> *mut T {
+        assert!(i < self.len, "element {i} of {}", self.len);
+        // SAFETY: inside the allocation, as just checked.
+        unsafe { self.host.add(i) }
+    }
+
     /// The host view. Reading it while a kernel writes the same bytes is a
     /// data race at the hardware level; synchronise first.
     pub fn as_slice(&self) -> &[T] {

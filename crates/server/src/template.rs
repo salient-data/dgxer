@@ -115,7 +115,9 @@ pub fn messages_for_template(messages: &[Json]) -> Json {
                                     }
                                 }
                                 Some(Json::Object(o)) => Some(Json::Object(o.clone())),
-                                Some(Json::Null) | None => None,
+                                // The template takes no field and "" as no parameters, and fails on null.
+                                Some(Json::Null) => Some(Json::Object(Map::new())),
+                                None => None,
                                 Some(Json::String(_)) => None,
                                 Some(_) => Some(Json::Object(Map::new())),
                             };
@@ -264,6 +266,27 @@ mod tests {
         let msgs = [json!({"role": "assistant", "content": "", "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "f", "arguments": args}}]})];
         messages_for_template_qwen4(&msgs)[0]["tool_calls"][0]["function"]["arguments"].clone()
+    }
+
+    /// The passage of Qwen3.8's template that writes a call: null, "", blanks and no field are a call without parameters,
+    /// and a value that is no text is written as JSON.
+    #[test]
+    fn a_call_without_arguments_renders_in_each_form() {
+        let t = ChatTemplate::from_source(
+            "{% for m in messages %}{% for c in m.tool_calls %}{% set c = c.function %}<{{ c.name }}>\
+             {% if c.arguments is defined and c.arguments != '' %}{% for k, v in c.arguments|items %}\
+             {% set v = v | string if v is string else v | tojson | safe %}{{ k }}={{ v }};{% endfor %}{% endif %}{% endfor %}{% endfor %}".into(),
+        )
+        .unwrap();
+        let render = |f: Json| {
+            let m = messages_for_template(&[json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": f}]})]);
+            t.render(&m, None, &Map::new()).map_err(|e| e.0)
+        };
+        for f in [json!({"name": "f", "arguments": null}), json!({"name": "f", "arguments": ""}), json!({"name": "f", "arguments": "  "}), json!({"name": "f", "arguments": {}}), json!({"name": "f"})] {
+            assert_eq!(render(f.clone()).as_deref(), Ok("<f>"), "{f}");
+        }
+        let all = "{\"a\": false, \"b\": null, \"c\": 1e-05, \"d\": 1e16, \"e\": 1.0, \"f\": \"False\", \"g\": [true]}";
+        assert_eq!(render(json!({"name": "f", "arguments": all})).as_deref(), Ok("<f>a=false;b=null;c=1e-05;d=1e+16;e=1.0;f=False;g=[true];"));
     }
 
     #[test]

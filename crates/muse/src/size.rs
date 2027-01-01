@@ -22,7 +22,13 @@ pub const PROCESS_BYTES: u64 = 3 << 30;
 
 /// The global layers' pool, which the scheduler divides, with the page of nobody.
 pub fn pool_bytes(pages: usize) -> u64 {
-    (GLOBAL * (pages + 1) * PAGE_BYTES) as u64
+    layers_bytes(GLOBAL, pages)
+}
+
+/// `pages` pages and the page of nobody in `layers` layers. A sum beyond 64 bits stays at the largest number: it must never
+/// come out small.
+fn layers_bytes(layers: usize, pages: usize) -> u64 {
+    (pages as u64).saturating_add(1).saturating_mul((layers * PAGE_BYTES) as u64)
 }
 
 /// The pages of the window layers' pool, without the page of nobody: enough for the worst case, so no request waits for one. Prompt passes count with the
@@ -32,7 +38,7 @@ pub fn window_pages(opts: &Options) -> usize {
 }
 
 pub fn window_bytes(opts: &Options) -> u64 {
-    (WINDOWED * (window_pages(opts) + 1) * PAGE_BYTES) as u64
+    layers_bytes(WINDOWED, window_pages(opts))
 }
 
 /// The buffers of the decode path and of prompt passes of the longest kind, whatever `pass_rows` is.
@@ -45,7 +51,8 @@ pub fn buffer_bytes() -> u64 {
 /// The buffers of a server with a drafter: the blocks' pass, the rings of the lanes and of the snapshots, and the states of the rows of both paths.
 pub fn draft_bytes(opts: &Options) -> u64 {
     let row = 2 * (TAPPED + k::draft::TOKEN);
-    (Pass::BYTES + (opts.lanes.max(1) + opts.snapshots.max(1)) * RING_BYTES + (k::GEMM_ROWS + k::GEMV_ROWS) * row) as u64
+    let rings = (opts.lanes.max(1) as u64).saturating_add(opts.snapshots.max(1) as u64).saturating_mul(RING_BYTES as u64);
+    rings.saturating_add((Pass::BYTES + (k::GEMM_ROWS + k::GEMV_ROWS) * row) as u64)
 }
 
 /// The pages of a pool, as [`crate::Engine::new`] takes them.
@@ -103,7 +110,7 @@ pub fn refusal(weights: u64, extra: Extra, opts: &Options, avail: u64) -> Option
         gib(need),
         gib(weights),
         gib(pool_bytes(pages)),
-        pages * PAGE,
+        pages.saturating_mul(PAGE),
         gib(window_bytes(opts)),
         opts.lanes.max(1),
         opts.snapshots,
@@ -140,7 +147,7 @@ impl Examined {
     }
 
     pub fn needed(&self) -> u64 {
-        self.parts.iter().map(|(_, bytes)| bytes).sum()
+        self.parts.iter().fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
     }
 }
 
@@ -154,7 +161,7 @@ pub fn examine(dir: &Path, packed: &Path, drafter: Option<(&Path, &Path)>, opts:
     let manifest = head(dir, packed)?;
     let weights = dgx_loader::dgxw::load_bytes(&manifest);
     // Its weights go through the same staging memory, once the big model's have left it.
-    let own = drafter.map(|(dir, packed)| Ok::<_, anyhow::Error>(head(dir, packed)?.total_bytes() + draft_bytes(opts))).transpose()?;
+    let own = drafter.map(|(dir, packed)| Ok::<_, anyhow::Error>(head(dir, packed)?.total_bytes().saturating_add(draft_bytes(opts)))).transpose()?;
     let pages = pages(opts);
     let extra = Extra { drafter: own.unwrap_or(0), images: image_bytes(opts, sight), reading: sight.map_or(0, |s| s.reading) };
     let refusal = refusal(weights, extra, opts, dgx_loader::mem_available()?);
@@ -282,6 +289,26 @@ mod tests {
         assert_eq!(window_bytes(&more), window_bytes(&opts));
         let gib = |b: u64| b as f64 / GIB as f64;
         println!("1,000,000 tokens: {:.2} GiB for the conversations, {:.2} for the windows; one pool took {:.2}", gib(pool_bytes(15_625)), gib(window_bytes(&opts)), gib((LAYERS * 15_626 * PAGE_BYTES) as u64));
+    }
+
+    /// A pool, or saved states, of any size: the sum never falls when they grow, and a start that cannot fit is refused. The
+    /// first number of tokens is one whose bytes come out as 851,968 in 64 bits.
+    #[test]
+    fn a_sum_beyond_64_bits_does_not_fit() {
+        let avail = 121 * GIB;
+        for tokens in [18_014_398_509_481_984, 1_385_722_962_267_840, 1 << 36, usize::MAX] {
+            let text = refusal(PACK, NO, &options(262_144, tokens), avail).unwrap_or_else(|| panic!("{tokens} tokens fit"));
+            assert!(text.contains("Set kv_tokens to "), "{text}");
+        }
+        for snapshots in [1 << 16, 281_474_976_710_688, usize::MAX] {
+            let opts = Options { snapshots, ..options(262_144, 1_000_000) };
+            assert!(refusal(PACK, NO, &opts, avail).is_some(), "{snapshots} saved states fit");
+            assert!(draft_bytes(&opts) > avail);
+        }
+        let sizes: Vec<usize> = (0..usize::BITS).map(|b| 1 << b).chain([usize::MAX]).collect();
+        assert!(sizes.is_sorted_by_key(|p| pool_bytes(*p)));
+        assert!(sizes.is_sorted_by_key(|s| window_bytes(&Options { snapshots: *s, ..options(4096, 4096) })));
+        assert_eq!(pool_bytes(1 << 30), 13 * ((1 << 30) + 1) * 65_536, "the largest pool that the settings allow");
     }
 
     #[test]

@@ -155,9 +155,9 @@ fn no_room() -> ApiError {
 }
 
 fn unavailable(message: &str) -> ApiError {
-    ApiError { status: StatusCode::SERVICE_UNAVAILABLE, message: message.into(), param: None }
+    ApiError { status: StatusCode::SERVICE_UNAVAILABLE, message: message.into(), param: None, code: None }
 }
 
 fn internal(message: impl Into<String>) -> ApiError {
-    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: message.into(), param: None }
+    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: message.into(), param: None, code: None }
 }

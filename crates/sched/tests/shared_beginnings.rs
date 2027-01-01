@@ -8,6 +8,10 @@
 use dgx_sched::sched::Retention;
 use dgx_sched::{Config, LaneParams, Mailbox, Scheduler};
 
+/// What version 1.12.2 restores behind other sessions, and the accepted cases that restore less.
+#[path = "tables/filled.rs"]
+mod filled;
+
 /// Tokens that all prompts of a case begin with; `usize::MAX`: all but the last 100.
 const SHARED: [usize; 5] = [0, 2_048, 10_000, 20_000, usize::MAX];
 /// Tokens of a prompt, about. A shared beginning that is not shorter is left out.
@@ -29,6 +33,22 @@ struct Mode {
     echo: bool,
 }
 
+/// Sessions of other clients that have ended before a case begins. Their snapshots are protected.
+#[derive(Clone, Copy)]
+struct Start {
+    name: &'static str,
+    sessions: u32,
+    prompt: usize,
+    turns: u32,
+}
+
+const STARTS: [Start; 2] = [
+    // One snapshot each: three slots are free.
+    Start { name: "13 short sessions", sessions: 13, prompt: 400, turns: 1 },
+    // Two snapshots each and what is left of their older ones: no slot is free, and four can be had.
+    Start { name: "6 long sessions", sessions: 6, prompt: 9_000, turns: 2 },
+];
+
 /// Text of its own for each seed: two texts never have an equal block.
 fn tokens(seed: u32, n: usize) -> Vec<u32> {
     (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) ^ seed.wrapping_mul(40_503)) % 50_000).collect()
@@ -45,6 +65,28 @@ impl Lab {
         let mut s = Scheduler::with_lanes(Config { pages: 1_000_000 / 64, pages_per_lane: 4097, snapshots: 16 }, 8);
         s.retention = Retention::Recent2;
         Self { s, mb: Box::default(), id: 0 }
+    }
+
+    /// `start`'s cache: its sessions have ended, one after the other in each of their turns.
+    fn behind(start: Start) -> Self {
+        let mut lab = Self::new();
+        let mut said: Vec<Vec<u32>> = (0..start.sessions).map(|k| tokens(3000 + k, start.prompt)).collect();
+        for turn in 0..start.turns {
+            for (k, text) in said.iter_mut().enumerate() {
+                if turn > 0 {
+                    text.extend(tokens(4000 + 100 * turn + k as u32, 700));
+                }
+                let answer = tokens(5000 + 100 * turn + k as u32, 100);
+                let lane = lab.admit(text).expect("room").0;
+                lab.finish(lane, text, &answer);
+                text.extend(&answer[..99]);
+            }
+        }
+        lab
+    }
+
+    fn copy(&self) -> Self {
+        Self { s: self.s.clone(), mb: Box::default(), id: self.id + 100 }
     }
 
     /// (lane, restored tokens), or None while no lane or no page is free.
@@ -96,14 +138,14 @@ impl Lab {
 
 /// Tokens that the second turns restore, in thousands of the sum over all sessions, and tokens that a new session with the
 /// same beginning restores behind the first turns.
-fn case(shared: usize, prompt: usize, sessions: usize, mode: Mode) -> (usize, usize) {
+fn case(start: &Lab, shared: usize, prompt: usize, sessions: usize, mode: Mode) -> (usize, usize) {
     let front = tokens(1, shared);
     let first: Vec<Vec<u32>> = (0..sessions as u32).map(|i| [&front[..], &tokens(100 + i, prompt - shared + i as usize)].concat()).collect();
     let answers = |seed: u32| (0..sessions as u32).map(|i| tokens(seed + i, 40)).collect::<Vec<_>>();
     let (said, next_said) = (answers(500), answers(800));
-    let mut lab = Lab::new();
+    let mut lab = start.copy();
     lab.run(&first, &said, mode.together);
-    let new = Lab { s: lab.s.clone(), mb: Box::default(), id: 99 }.admit(&[&front[..], &tokens(77, 3000)].concat()).expect("room").1;
+    let new = lab.copy().admit(&[&front[..], &tokens(77, 3000)].concat()).expect("room").1;
     let next: Vec<Vec<u32>> = (0..sessions).map(|i| [&first[i][..], if mode.echo { &said[i][..] } else { &[] }, &tokens(700 + i as u32, 60)].concat()).collect();
     let second: usize = lab.run(&next, &next_said, mode.together).iter().sum();
     (second.div_ceil(1000), new)
@@ -125,8 +167,8 @@ fn grid() -> Vec<(Mode, usize, usize)> {
     out
 }
 
-fn row(m: Mode, shared: usize, prompt: usize) -> Vec<(usize, usize)> {
-    SESSIONS.iter().map(|&n| case(shared, prompt, n, m)).collect()
+fn row(start: &Lab, m: Mode, shared: usize, prompt: usize) -> Vec<(usize, usize)> {
+    SESSIONS.iter().map(|&n| case(start, shared, prompt, n, m)).collect()
 }
 
 type Row = (&'static str, usize, usize, [(usize, usize); 8]);
@@ -219,9 +261,10 @@ const WORSE: [Case; 3] = [
 #[test]
 fn no_case_is_worse_than_in_version_1_12_2_without_a_name() {
     let (mut unknown, mut gone) = (Vec::new(), Vec::new());
+    let empty = Lab::new();
     for ((m, s, p), old) in grid().into_iter().zip(V1_12_2) {
         assert_eq!((m.name, s, p), (old.0, old.1, old.2), "the grid and the stored table");
-        for ((n, now), old) in SESSIONS.into_iter().zip(row(m, s, p)).zip(old.3) {
+        for ((n, now), old) in SESSIONS.into_iter().zip(row(&empty, m, s, p)).zip(old.3) {
             let named = WORSE.iter().find(|w| (w.0, w.1, w.2, w.3) == (m.name, s, p, n));
             let worse = now.0 < old.0 || now.1 < old.1;
             if worse && named.is_none_or(|w| now.0 < w.4.0 || now.1 < w.4.1) {
@@ -241,10 +284,36 @@ fn no_case_is_worse_than_in_version_1_12_2_without_a_name() {
     assert!(gone.is_empty(), "no longer worse, so take them out of WORSE: {gone:?}");
 }
 
+/// The same grid behind other sessions ([`STARTS`]). The cases that restore less than version 1.12.2 are exactly those of
+/// [`filled::WORSE`], with what they give: a case more, a case fewer or another value fails, so that a change of the rule
+/// shows its whole effect here.
 #[test]
-#[ignore = "prints the table, checks nothing"]
+fn behind_other_sessions_the_worse_cases_are_the_named_ones() {
+    let mut worse = Vec::new();
+    for (start, table) in STARTS.into_iter().zip(filled::V1_12_2) {
+        let lab = Lab::behind(start);
+        for ((m, s, p), old) in grid().into_iter().zip(table) {
+            assert_eq!((m.name, s, p), (old.0, old.1, old.2), "the grid and the stored table");
+            for ((n, now), old) in SESSIONS.into_iter().zip(row(&lab, m, s, p)).zip(old.3) {
+                if now.0 < old.0 || now.1 < old.1 {
+                    worse.push((start.name, m.name, s, p, n, now, old));
+                }
+            }
+        }
+    }
+    let lines = |w: &[filled::Case]| w.iter().map(|c| format!("    {c:?},")).collect::<Vec<_>>();
+    let (now, named) = (lines(&worse), lines(&filled::WORSE));
+    let only = |a: &[String], b: &[String]| a.iter().filter(|l| !b.contains(l)).cloned().collect::<Vec<_>>().join("\n");
+    assert!(now == named, "{} cases, named {}. Not named:\n{}\nNamed, but not so now:\n{}", now.len(), named.len(), only(&now, &named), only(&named, &now));
+}
+
+#[test]
+#[ignore = "prints the tables, checks nothing"]
 fn table() {
-    for (m, s, p) in grid() {
-        println!("    ({:?}, {s}, {p}, {:?}),", m.name, row(m, s, p));
+    for (name, lab) in std::iter::once(("empty", Lab::new())).chain(STARTS.map(|s| (s.name, Lab::behind(s)))) {
+        println!("    // {name}");
+        for (m, s, p) in grid() {
+            println!("    ({:?}, {s}, {p}, {:?}),", m.name, row(&lab, m, s, p));
+        }
     }
 }

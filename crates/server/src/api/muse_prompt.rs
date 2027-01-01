@@ -181,7 +181,9 @@ fn answer_schema(request: &Py) -> Option<&Py> {
     if !matches!(member(format, "type"), Some(Py::Str(t)) if t == "json_schema") {
         return None;
     }
-    member(member(format, "json_schema")?, "schema")
+    // Where the server's own `response_schema` finds it.
+    let within = member(format, "json_schema").filter(|j| !matches!(j, Py::Null)).unwrap_or(format);
+    member(within, "schema").filter(|s| !matches!(s, Py::Null))
 }
 
 /// With image input on: the pictures of the user and tool messages are read and checked, and every part list gets the form
@@ -237,7 +239,7 @@ pub(super) fn prompt(st: &AppState, body: &Value, raw: Option<&[u8]>, limit: usi
         return Err(ApiError::bad_param("messages is required", "messages"));
     };
     let encoded = encode(messages, Some(&tools), &settings).map_err(|r| refusal_error(r, &mut std::io::stderr()))?;
-    let server_fault = |message: String| ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message, param: None };
+    let server_fault = |message: String| ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message, param: None, code: None };
     // The results of parallel calls can stand in another order than the request's: the pictures follow them.
     let mut read: Vec<Option<PlacedPicture>> = read.unwrap_or_default().into_iter().map(Some).collect();
     let (mut media, mut places, mut segments) = (Vec::new(), Vec::new(), Vec::new());

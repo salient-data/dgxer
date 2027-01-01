@@ -654,6 +654,13 @@ pub struct MultiRound {
     /// Census (debug-poison builds only): armed by the worker's poison hook.
     #[cfg(feature = "debug-poison")]
     pub census: Option<Census>,
+    /// Test builds only: [`poll`](Self::poll) waits up to this long between taking a round's tokens and reading `applied`,
+    /// until the next round in flight has published, as if the host thread stood still there.
+    #[cfg(feature = "debug-poison")]
+    pub hold_poll: Option<std::time::Duration>,
+    /// Test builds only: polls in which the next round published during that wait.
+    #[cfg(feature = "debug-poison")]
+    pub held_polls: u32,
 }
 
 /// Census (feature `debug-poison`): what the round graph computed for one lane, with no host sync. After each
@@ -985,6 +992,10 @@ impl MultiRound {
         Ok(Self { bufs, head, driver, copy, exec, _streams: streams, lanes, in_flight: 0, launched: 0, applied: 0, error_logged: 0, running: vec![false; lanes], constrained: vec![false; lanes], queue: rounds_queued(), _scratch: (xtmp, commit_in),
             #[cfg(feature = "debug-poison")]
             census: None,
+            #[cfg(feature = "debug-poison")]
+            hold_poll: None,
+            #[cfg(feature = "debug-poison")]
+            held_polls: 0,
         })
     }
 
@@ -1009,6 +1020,7 @@ impl MultiRound {
         // with no MTP pairs yet; the catch-up after the first round writes them (RC47 item 3).
         assert!(lane < self.lanes && !tokens.is_empty());
         let n = tokens.len();
+        let last_token = first_round_token(tokens)?;
         let mut caps: Vec<u32> = self.bufs.caps.as_slice()[..self.lanes].to_vec();
         caps[lane] = cap.min(self.driver.max_depth);
         self.bufs.set_caps(&caps);
@@ -1022,7 +1034,7 @@ impl MultiRound {
             ple_slot: lane as u32,
             page_row: lane as u32,
             len: (n - 1) as u32,
-            last_token: tokens[n - 1] as i32,
+            last_token,
             cap,
             top_k: params.top_k,
             temperature: params.temperature,
@@ -1216,10 +1228,10 @@ impl MultiRound {
                 if c.left > 0 {
                     let l = c.lane;
                     eprintln!(
-                        "debug-poison ring: round {t} lane {l}: status {:?}; tokens {:?}; driver nonfinite {:?}; on {}",
+                        "debug-poison ring: round {t} lane {l}: status {:?}; tokens {:?}; driver failed {:?}; on {}",
                         self.bufs.status(t, l),
                         self.bufs.emitted(t, l),
-                        self.driver.nonfinite,
+                        self.driver.failed,
                         self.driver.on.get(l).copied().unwrap_or(false)
                     );
                 }
@@ -1232,13 +1244,22 @@ impl MultiRound {
                 self.census = None;
             }
         }
-        if let Some(&t) = done.last()
-            && let Some(nr) = self.bufs.next_round(t)
+        #[cfg(feature = "debug-poison")]
+        if let (Some(limit), Some(&t)) = (self.hold_poll, done.last())
+            && self.in_flight > 0
         {
-            self.applied = nr.applied;
-        } else if !done.is_empty() {
-            // The next round has already overwritten the published block; it applied at least as much.
-            self.applied = self.applied.max(unsafe { std::ptr::read_volatile(&(*self.bufs.next.as_slice().as_ptr()).applied) });
+            let t0 = std::time::Instant::now();
+            while self.bufs.next_round(t + 1).is_none() && t0.elapsed() < limit {
+                std::hint::spin_loop();
+            }
+            self.held_polls += u32::from(self.bufs.next_round(t + 1).is_some());
+        }
+        // `applied` goes with the tokens of the rounds in `done`: a caller frees a lane once its STOP is applied, and no
+        // later poll may then bring tokens of that lane. So the value is the one the driver read with each round, never the
+        // published block as it stands now: the next round may have written it already. No lane waits for ever: each round
+        // brings its own value, and while an op is open `busy` keeps rounds coming.
+        if !done.is_empty() {
+            self.applied = self.driver.applied;
         }
         let tokens = self.driver.fresh.iter_mut().map(|f| f.drain(..).map(|t| t as u32).collect()).collect();
         let logprobs = self.driver.fresh_lp.iter_mut().map(|f| f.drain(..).map(|(l, top)| (l, top.into_iter().map(|(i, p)| (i as u32, p)).collect())).collect()).collect();
@@ -1248,16 +1269,15 @@ impl MultiRound {
             self.error_logged = error;
             eprintln!("MultiRound: device error bits {error:#x} (round rows outside the captured graph); the rounds' output is invalid");
         }
-        // Lanes whose sampled row was not finite (the sampler's STATUS_NONFINITE, which the driver collects once per
-        // lane); there is no per-lane catch-up word on the device, so a catch-up overflow is always a global error.
-        let lane_error = std::mem::take(&mut self.driver.nonfinite).into_iter().map(|s| (s, dgx_spec::round::LERR_NONFINITE)).collect();
+        // Lanes that a round gave no token (the driver collects each once, with the reason); there is no per-lane catch-up word on the device, so a catch-up overflow is always a global error.
+        let lane_error = std::mem::take(&mut self.driver.failed);
         LaneEvents { tokens, applied: self.applied, rounds: done, logprobs, error, lane_error }
     }
 
     /// Host hook: the worker calls this after it has failed every request and drained
     /// the rounds following an error with no lane attribution. It re-zeroes the round state's
     /// sticky error word (RoundState::error, RND_ERR_*), stream-ordered after the drained rounds,
-    /// and forgets any non-finite lanes not yet taken. The host's copy (`driver.error`) is the
+    /// and forgets any failed lanes not yet taken. The host's copy (`driver.error`) is the
     /// caller's to clear. An `Err` is a CUDA API error: the process exits (no in-process re-init).
     pub fn reset_round_errors(&mut self, eng: &mut Engine) -> Result<()> {
         use dgx_gpu::sys::{CUresult::CUDA_SUCCESS, cuMemsetD32Async};
@@ -1269,7 +1289,7 @@ impl MultiRound {
         }
         // Bounded: a hung stream ends in the worker's reset-failed exit, never a hang.
         eng.sync_bounded(std::time::Duration::from_secs(30))?;
-        self.driver.nonfinite.clear();
+        self.driver.failed.clear();
         self.driver.error = 0;
         self.error_logged = 0;
         Ok(())
@@ -1314,6 +1334,16 @@ impl MultiRound {
     }
 }
 
+/// The token that a lane's first round runs. The rows before it go through a prefill pass; this one goes to the
+/// kernels as it is, so an id outside the table of embeddings is refused here, before the lane changes.
+fn first_round_token(tokens: &[u32]) -> Result<i32> {
+    match tokens.last() {
+        Some(&t) if (t as usize) < crate::VOCAB => Ok(t as i32),
+        Some(t) => Err(Error::Other(format!("token {t} of {}", crate::VOCAB))),
+        None => Err(Error::Other("a lane starts without a token".into())),
+    }
+}
+
 /// Sets the engine's mode for a layer-major prefill pass between rounds: the
 /// pass must wait for its own PLE round (spec off); the round graph's spec
 /// mode was fixed at capture.
@@ -1326,4 +1356,20 @@ pub fn set_prefill_mode(eng: &mut Engine, prefill: bool) {
 pub fn target_kv(eng: &Engine, qi: usize) -> (u64, u64, usize) {
     let (kv, _, _, table, tw) = eng.qsa_ptrs(qi);
     (kv, table, tw as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_round_token;
+    use crate::VOCAB;
+
+    #[test]
+    fn a_first_token_outside_the_table_is_refused() {
+        assert_eq!(first_round_token(&[7, VOCAB as u32 - 1]).unwrap(), VOCAB as i32 - 1);
+        assert_eq!(first_round_token(&[0]).unwrap(), 0);
+        for t in [VOCAB as u32, i32::MAX as u32, u32::MAX] {
+            assert_eq!(first_round_token(&[7, t]).unwrap_err().to_string(), format!("token {t} of {VOCAB}"));
+        }
+        assert!(first_round_token(&[]).is_err());
+    }
 }

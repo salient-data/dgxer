@@ -321,16 +321,8 @@ impl Pass {
 
     /// For the test programs: these blocks, {lane, position of the first place, last accepted token} each, as `muse_draft_blocks` would write them.
     /// Waits for the stream.
-    pub fn put(&mut self, s: &Stream, blocks: &[(usize, usize, u32)]) -> Result<()> {
-        assert!((1..=k::LANES).contains(&blocks.len()));
-        let mut list = vec![0i32; 4 * k::LANES];
-        let mut tokens = vec![k::MASK; PLACES];
-        list.chunks_exact_mut(4).for_each(|d| d[0] = -1);
-        for (i, &(lane, pos, last)) in blocks.iter().enumerate() {
-            assert!(pos + k::BLOCK <= dgx_shapes::MAX_CTX && (last as usize) < VOCAB, "block {i} at {pos}, token {last}");
-            list[4 * i..][..3].copy_from_slice(&[c(lane), c(pos), last as i32]);
-            tokens[i * k::BLOCK] = last as i32;
-        }
+    pub fn put(&mut self, s: &Stream, blocks: &[(usize, usize, u32)], rings: usize) -> Result<()> {
+        let (list, tokens) = listed(blocks, rings);
         s.synchronize()?;
         self.list.copy_from_host(&list)?;
         self.tokens.copy_from_host(&tokens)?;
@@ -338,9 +330,31 @@ impl Pass {
     }
 }
 
+/// The two lists of [`Pass::put`]: {lane, position, last token} of each block, and the tokens of all places. `rings`: how many lanes have a ring.
+fn listed(blocks: &[(usize, usize, u32)], rings: usize) -> (Vec<i32>, Vec<i32>) {
+    assert!((1..=k::LANES).contains(&blocks.len()));
+    let mut list = vec![0i32; 4 * k::LANES];
+    let mut tokens = vec![k::MASK; PLACES];
+    list.chunks_exact_mut(4).for_each(|d| d[0] = -1);
+    for (i, &(lane, pos, last)) in blocks.iter().enumerate() {
+        assert!(lane < rings, "block {i}: lane {lane} of {rings}");
+        assert!(pos + k::BLOCK <= dgx_shapes::MAX_CTX && (last as usize) < VOCAB, "block {i} at {pos}, token {last}");
+        list[4 * i..][..3].copy_from_slice(&[c(lane), c(pos), last as i32]);
+        tokens[i * k::BLOCK] = last as i32;
+    }
+    (list, tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_names_a_lane_that_has_a_ring() {
+        let (list, tokens) = listed(&[(1, 40, 7), (0, 50, 8)], 2);
+        assert_eq!((&list[..12], tokens[0], tokens[k::BLOCK]), (&[1, 40, 7, 0, 0, 50, 8, 0, -1, 0, 0, 0][..], 7, 8));
+        assert!(std::panic::catch_unwind(|| listed(&[(2, 40, 7)], 2)).is_err(), "an engine of two lanes has two rings");
+    }
     use crate::pack::draft::{plan_draft, tests::{Z, made_up}};
     use crate::pack::tests::save;
 

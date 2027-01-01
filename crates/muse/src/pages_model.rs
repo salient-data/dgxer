@@ -660,7 +660,8 @@ fn run(seed: u64, steps: usize, fault: Fault) -> Result<Seen, String> {
 #[test]
 fn every_session_keeps_its_own_rows_through_random_turns() {
     let mut sum = [0usize; 14];
-    for seed in 1..=48 {
+    // 48 runs took the rarest path 200 times, without room for a change of the cache.
+    for seed in 1..=64 {
         let s = run(seed, 1500, Fault::None).unwrap();
         let window = [s.let_go, s.boundaries, s.aborted, s.aborted_shared, s.rejected_across];
         for (a, b) in sum.iter_mut().zip([s.admitted, s.hits, s.copies, s.refused, s.cached_turns, s.cancelled, s.late, s.evicted, s.crossed].into_iter().chain(window)) {

@@ -309,6 +309,54 @@ async fn tool_use_then_tool_result_round_trip() {
     }
 }
 
+/// A whole number that 64 bits do not hold reaches the client with every digit, on all three routes. The replies are read
+/// as text, because a JSON value of this test would round the number too.
+#[tokio::test]
+async fn a_long_whole_number_in_a_call_keeps_every_digit() {
+    // The second one is beyond every floating-point number.
+    for long in ["123456789012345678901234567".to_string(), "1234567890".repeat(32)] {
+        a_whole_number_keeps_every_digit(&long).await;
+    }
+}
+
+async fn a_whole_number_keeps_every_digit(long: &str) {
+    let call = bare_call().replace("20", long);
+    assert!(call.contains(long), "{call}");
+    let Some(f) = fixture(&call) else { return eprintln!("no checkpoint; skipped") };
+    let schema = json!({"type": "object", "properties": {"path": {"type": "string"}, "max_lines": {"type": "integer"}}, "required": ["path"]});
+    let user = json!([{"role": "user", "content": "x"}]);
+    for stream in [false, true] {
+        let messages = json!({"model": "m", "max_tokens": 600, "stream": stream, "tools": tools(), "messages": user});
+        let chat = json!({"model": "m", "max_tokens": 600, "stream": stream, "messages": user,
+                          "tools": [{"type": "function", "function": {"name": "read_file", "parameters": schema}}]});
+        let responses = json!({"model": "m", "max_output_tokens": 600, "stream": stream, "input": "x",
+                               "tools": [{"type": "function", "name": "read_file", "parameters": schema}]});
+        for (path, body) in [("/v1/messages", messages), ("/v1/chat/completions", chat), ("/v1/responses", responses)] {
+            let (s, raw) = post_raw(&f.app, path, body.to_string()).await;
+            assert_eq!(s, StatusCode::OK, "{path}: {raw}");
+            // A stream may cut the arguments in parts: join them. In a string, the quotes of the arguments are escaped.
+            let text = if stream {
+                let events = raw.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok());
+                events.filter_map(|e| {
+                    let chat = &e["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"];
+                    let response = if e["type"] == "response.function_call_arguments.delta" { &e["delta"] } else { &Value::Null };
+                    [&e["delta"]["partial_json"], chat, response].into_iter().find_map(Value::as_str).map(str::to_string)
+                }).collect::<String>()
+            } else {
+                raw.replace("\\\"", "\"")
+            };
+            assert!(text.contains(&format!("\"max_lines\": {long}}}")), "{path}, stream {stream}: {text}");
+        }
+        if !stream {
+            // A JSON value of this test cannot hold a number beyond every floating-point number: a short one takes its place.
+            let (_, raw) = post_raw(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 600, "tools": tools(), "messages": user}).to_string()).await;
+            let r: Value = serde_json::from_str(&raw.replace(long, "20")).unwrap();
+            let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+            assert_eq!((keys.len(), &r["stop_reason"], &r["content"][0]["input"]["path"]), (8, &json!("tool_use"), &json!("src/main.py")), "{r}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn stream_emits_the_event_sequence() {
     let reply = if cfg!(dgx_muse) {
@@ -472,19 +520,14 @@ async fn effort_levels_are_accepted_on_both_apis() {
     let (s, _) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(s, StatusCode::OK);
     assert!(f.last_prompt().ends_with(thinking_off_tail()));
-    // Qwen3.8: an effort alone does not turn thinking on, and thinking disabled stays off. Qwen4: an effort with no
-    // thinking field asks for thinking, and one beside thinking disabled is a conflict.
+    // Qwen3.8: an effort alone does not turn thinking on. Qwen4: an effort with no thinking field asks for thinking.
+    // Thinking disabled stays off on both, and the effort beside it is ignored.
     for thinking in [Value::Null, json!({"type": "disabled"})] {
         let body = json!({"model": "m", "max_tokens": 8, "thinking": thinking, "output_config": {"effort": "high"},
                           "messages": [{"role": "user", "content": "hi"}]});
         let (s, r) = post(&f.app, "/v1/messages", body).await;
-        if qwen4() && !thinking.is_null() {
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-            assert_eq!(r["error"]["type"], "invalid_request_error");
-            continue;
-        }
         assert_eq!(s, StatusCode::OK, "{r}");
-        let tail = if qwen4() { thinking_on_tail() } else { thinking_off_tail() };
+        let tail = if qwen4() && thinking.is_null() { thinking_on_tail() } else { thinking_off_tail() };
         assert!(f.last_prompt().ends_with(tail), "{thinking}");
     }
     let body = json!({"model": "m", "max_tokens": 8, "output_config": {"effort": "extreme"}, "messages": [{"role": "user", "content": "hi"}]});
@@ -601,6 +644,11 @@ async fn context_overflow_uses_the_wording_claude_code_knows() {
     let (s, r) = post(&f.app, "/v1/chat/completions", json!({"messages": [{"role": "user", "content": long}]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(r["error"]["message"].as_str().unwrap().contains(&format!("maximum context length is {limit} tokens")), "{r}");
+    assert_eq!(r["error"]["code"], 400, "{r}");
+    // Clients of the Responses API look for this code.
+    let (s, r) = post(&f.app, "/v1/responses", json!({"input": long})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(r["error"]["code"], "context_length_exceeded", "{r}");
     // A short prompt with a large max_tokens is served, cut to the room left.
     let (s, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
@@ -713,6 +761,39 @@ async fn output_format_json_schema_is_enforced() {
     let body = json!({"model": "m", "max_tokens": 40, "output_config": {"format": {"type": "xml"}}, "messages": [{"role": "user", "content": "x"}]});
     let (s, _) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// Blocks that only the hosted API writes become notes, in their place, and a server tool without a name is left out.
+#[tokio::test]
+async fn blocks_of_a_conversation_that_began_elsewhere_are_noted() {
+    let Some(f) = fixture("ok") else { return };
+    let messages = json!([
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "secret query"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [{"type": "web_search_result", "title": "secret title"}]},
+            {"type": "text", "text": "found"}]},
+        {"role": "user", "content": [{"type": "container_upload", "file_id": "secret file"}, {"type": "text", "text": "second"}]}]);
+    let tools = json!([{"type": "mcp_toolset", "mcp_server_name": "x"}]);
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (s, r) = post(&f.app, path, json!({"model": "m", "max_tokens": 5, "tools": tools, "messages": messages})).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {r}");
+    }
+    let p = f.last_prompt();
+    let at = |what: &str| p.find(what).unwrap_or_else(|| panic!("no {what} in {p}"));
+    let order = ["first", "[server_tool_use block omitted]", "[web_search_tool_result block omitted]", "found", "[container_upload block omitted]", "second"].map(at);
+    assert!(order.is_sorted(), "{order:?} {p}");
+    assert!(!p.contains("secret"), "{p}");
+    // A type that no API writes, and a function without a name, are still mistakes to report.
+    for (tools, messages, needle) in [
+        (json!([]), json!([{"role": "user", "content": [{"type": "txet", "text": "x"}]}]), "txet"),
+        (json!([{"type": "custom", "input_schema": {"type": "object"}}]), json!([{"role": "user", "content": "x"}]), "tools.0.name"),
+        (json!([{"input_schema": {"type": "object"}}]), json!([{"role": "user", "content": "x"}]), "tools.0.name"),
+    ] {
+        let (s, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 5, "tools": tools, "messages": messages})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(needle), "{r}");
+    }
 }
 
 #[tokio::test]

@@ -47,7 +47,7 @@ impl Host {
         if let Some(c) = &self.commands {
             return c.get(&argv.join(" ")).cloned();
         }
-        let o = std::process::Command::new(argv[0]).args(&argv[1..]).output().ok()?;
+        let o = crate::native::ask(argv)?;
         Some((o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned()))
     }
 
@@ -172,6 +172,17 @@ fn mem_gib(meminfo: &str, key: &str) -> Option<f64> {
     Some(kib / 1048576.0)
 }
 
+/// The versions that this release was tested with, for the lines that show them beside the ones found. They change with a
+/// release's tests. Another version is no fault: advice against one needs a known fault and its source.
+pub const TESTED_DRIVER: &str = "580.196.11";
+pub const TESTED_FIRMWARE: &str = "5.36_0ACUM028";
+pub const TESTED_DGX_OS: &str = "7.6.0";
+
+/// `shown` with the version that this release was tested with, unless it is that one.
+fn beside(shown: String, same: bool, tested: &str) -> String {
+    if same { format!("{shown}, as in this release's tests") } else { format!("{shown} (this release was tested with {tested})") }
+}
+
 /// The memory that a machine must have: a DGX Spark shows about 121 GiB (install.sh's MEM_MIN_GIB).
 pub const MEMORY_MIN_GIB: f64 = 100.0;
 
@@ -211,9 +222,15 @@ pub fn look_each(h: &Host, docker: bool, disk_of: &Path, seen: &mut dyn FnMut(&F
     (facts, v)
 }
 
+/// DGX OS's version. Each update adds its own DGX_OTA_VERSION line to the file, so the last one counts.
+fn dgx_os(h: &Host) -> Option<String> {
+    let t = h.read("/etc/dgx-release")?;
+    t.lines().rev().find_map(|l| assigned(l, "DGX_OTA_VERSION")).or_else(|| assigned(&t, "DGX_SWBUILD_VERSION"))
+}
+
 /// DGX OS's release from /etc/dgx-release, else the distribution's name; and the kernel.
 fn system(h: &Host) -> String {
-    let dgx = h.read("/etc/dgx-release").and_then(|t| assigned(&t, "DGX_OTA_VERSION").or_else(|| assigned(&t, "DGX_SWBUILD_VERSION")));
+    let dgx = dgx_os(h);
     let os = h.read("/etc/os-release").and_then(|t| assigned(&t, "PRETTY_NAME")).unwrap_or_else(|| "unknown".into());
     let kernel = h.read("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into());
     match dgx {
@@ -229,15 +246,81 @@ fn platform(h: &Host, g: Option<&Gpu>, v: &mut Vec<Finding>) {
         Some(g) => Finding::new("gpu", State::Fine, g.name.clone()),
     });
     if let Some(g) = g {
-        let major: Option<u32> = g.driver.split('.').next().and_then(|m| m.parse().ok());
-        v.push(match major {
-            Some(m) if m >= DRIVER_MIN => Finding::new("driver", State::Fine, g.driver.clone()),
-            _ => Finding::new("driver", State::Must, g.driver.clone()).why("dgxer needs driver 580 or newer.").next("Update DGX OS, or install a newer NVIDIA driver."),
+        v.push(driver(&g.driver));
+    }
+    let bios = h.read("/sys/class/dmi/id/bios_version").filter(|b| !b.is_empty());
+    v.push(Finding::new("firmware", State::Shown, beside(bios.clone().unwrap_or_else(|| "unknown".into()), bios.as_deref() == Some(TESTED_FIRMWARE), TESTED_FIRMWARE)));
+    let same = dgx_os(h).as_deref() == Some(TESTED_DGX_OS);
+    v.push(Finding::new("system", State::Shown, beside(system(h), same, &format!("DGX OS {TESTED_DGX_OS}"))));
+}
+
+/// The driver's version against [`DRIVER_MIN`]. A version that cannot be read is no reason to stop a start.
+pub fn driver(found: &str) -> Finding {
+    const NEXT: &str = "Update DGX OS, or install a newer NVIDIA driver.";
+    match found.split('.').next().and_then(|m| m.parse::<u32>().ok()) {
+        Some(m) if m >= DRIVER_MIN => Finding::new("driver", State::Fine, beside(found.into(), found == TESTED_DRIVER, TESTED_DRIVER)),
+        Some(_) => Finding::new("driver", State::Must, format!("{found} is below {DRIVER_MIN}")).why("dgxer needs driver 580 or newer.").next(NEXT),
+        None => Finding::new("driver", State::Better, format!("cannot read the version {found:?}")).why("dgxer needs driver 580 or newer.").next("Check it with nvidia-smi."),
+    }
+}
+
+/// Free memory in blocks of 2 MiB or more and all free memory, in GiB, from /proc/buddyinfo: after a zone's name, how many
+/// blocks of 1, 2, 4 ... pages are free. Memory that holds files counts as available, and not here.
+fn blocks_gib(buddyinfo: &str, page: u64) -> Option<(f64, f64)> {
+    let mut total = None;
+    for l in buddyinfo.lines() {
+        let Some((_, zone)) = l.split_once("zone") else { continue };
+        for (order, n) in zone.split_whitespace().skip(1).enumerate() {
+            let size = page << order;
+            let n: u64 = n.parse().ok()?;
+            let (large, free) = total.get_or_insert((0, 0));
+            *large += if size >= 2 << 20 { n * size } else { 0 };
+            *free += n * size;
+        }
+    }
+    let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
+    total.map(|(large, free)| (gib(large), gib(free)))
+}
+
+/// The free memory in large blocks and its share of all free memory, which tells two causes of a low number apart: memory
+/// that holds files lowers the free memory and leaves the share high, and memory that is broken up lowers the share. It is
+/// shown without advice: no measurement says yet below which number a server gets slower.
+pub fn memory_blocks(h: &Host) -> Finding {
+    // SAFETY: sysconf has no memory-safety preconditions.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+    let value = match h.read("/proc/buddyinfo").and_then(|t| blocks_gib(&t, page)) {
+        Some((gib, free)) => {
+            let share = if free > 0.0 { 100.0 * gib / free } else { 0.0 };
+            format!("{gib:.0} GiB are free in blocks of 2 MiB or more, {share:.0} % of the free memory")
+        }
+        None => "not reported".into(),
+    };
+    Finding::new("memory blocks", State::Shown, value)
+}
+
+/// The least free space, in GiB, in a folder that a start writes to: room for the settings files and the server's log.
+const START_DISK_GIB: f64 = 1.0;
+
+/// What `dgxer start` looks at before it runs a server: the checks of [`look`] that take milliseconds and that can stop or
+/// slow this start. `folders`: where the start writes, each with its free bytes.
+pub fn at_start(h: &Host, folders: &[(&Path, Option<u64>)]) -> Vec<Finding> {
+    let mut v = Vec::new();
+    match gpu(h) {
+        Some(g) => {
+            v.push(driver(&g.driver));
+            gpu_clocks(h, Some(&g), &mut v);
+        }
+        None => v.push(Finding::new("gpu", State::Better, "nvidia-smi names no GPU").why("So the driver and other GPU programs were not checked.").next("Run dgxer doctor.")),
+    }
+    for (folder, free) in folders {
+        let Some(gib) = free.map(|b| b as f64 / f64::from(1u32 << 30)) else { continue };
+        v.push(if gib < START_DISK_GIB {
+            Finding::new("disk", State::Better, format!("{:.0} MiB are free for {}", gib * 1024.0, folder.display())).why("A start writes its settings and its log there.").next("Free some space.")
+        } else {
+            Finding::new("disk", State::Fine, format!("{gib:.0} GiB are free for {}", folder.display()))
         });
     }
-    let bios = h.read("/sys/class/dmi/id/bios_version").unwrap_or_else(|| "unknown".into());
-    v.push(Finding::new("firmware", State::Shown, bios));
-    v.push(Finding::new("system", State::Shown, system(h)));
+    v
 }
 
 /// Docker, its NVIDIA runtime and the Container Toolkit. Returns the fact's text.
@@ -280,6 +363,7 @@ fn memory(h: &Host, v: &mut Vec<Finding>) -> String {
     } else {
         Finding::new("memory in total", State::Fine, format!("{total:.0} GiB, {avail:.0} GiB available now"))
     });
+    v.push(memory_blocks(h));
     let swaps: Vec<String> = h.read("/proc/swaps").unwrap_or_default().lines().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect();
     v.push(Finding::new("swap", State::Shown, if swaps.is_empty() { "none".into() } else { swaps.join(", ") }));
     let thp = h.read("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
@@ -539,9 +623,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let mut f = Fake { dir, commands: BTreeMap::new() };
             f.file("/etc/os-release", "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\n");
-            f.file("/etc/dgx-release", "DGX_NAME=\"DGX Spark\"\nDGX_OTA_VERSION=\"7.2.3\"\n");
+            f.file("/etc/dgx-release", "DGX_NAME=\"DGX Spark\"\nDGX_SWBUILD_VERSION=\"7.1.0\"\n\nDGX_OTA_VERSION=\"7.2.0\"\n\nDGX_OTA_VERSION=\"7.2.3\"\n");
             f.file("/proc/sys/kernel/osrelease", "6.11.0-1016-nvidia\n");
             f.file("/proc/meminfo", "MemTotal:       127535188 kB\nMemAvailable:   121634816 kB\n");
+            f.file("/proc/buddyinfo", "Node 0, zone      DMA      5     10      5      8      6     10      9      8     11      7      9      8      3     15 \nNode 0, zone   Normal  74195  33736   8804   4515   3106   1562   1102    456    257    150    143     16      7    966 \n");
             f.file("/proc/swaps", "Filename Type Size Used Priority\n/swap.img file 16777212 0 -2\n");
             f.file("/sys/block/nvme0n1/queue/read_ahead_kb", "128\n");
             f.policy(0, "performance", 2_800_000, 2_800_000);
@@ -632,6 +717,71 @@ mod tests {
         assert_eq!(held(&f), Some(40.0));
         f.run(q, "9, /opt/dgxer/qwen4/dgx-serve-cuda, [N/A]\n");
         assert_eq!(held(&f), None);
+    }
+
+    #[test]
+    fn free_blocks_are_counted_from_2_mib_on_for_every_page_size() {
+        // 4 KiB pages: 2 MiB is the tenth column. The first zone's 512 blocks of 2 MiB and the second's 3 of 4 MiB count.
+        let two = "Node 0, zone DMA 9 9 9 9 9 9 9 9 9 512 0\nNode 0, zone Normal 1 0 0 0 0 0 0 0 0 0 3 \n";
+        let small = |pages: u32, size: u32| f64::from(pages * size) / f64::from(1u32 << 30);
+        let large = 1.0 + 12.0 / 1024.0;
+        assert_eq!(blocks_gib(two, 4096), Some((large, large + small(9 * 511 + 1, 4096))));
+        // 64 KiB pages: 2 MiB is the sixth.
+        assert_eq!(blocks_gib("Node 0, zone Normal 7 7 7 7 7 512", 65536), Some((1.0, 1.0 + small(7 * 31, 65536))));
+        assert_eq!(blocks_gib("Node 0, zone Normal 7 7 7", 4096), Some((0.0, small(7 * 7, 4096))));
+        assert_eq!((blocks_gib("", 4096), blocks_gib("Node 0, zone Normal 7 x", 4096)), (None, None));
+    }
+
+    #[test]
+    fn memory_blocks_are_shown_and_never_advice() {
+        let f = Fake::new("blocks");
+        let h = Host::stand_in(&f.dir, f.commands.clone());
+        let shown = memory_blocks(&h);
+        assert!(shown.state == State::Shown && shown.value.ends_with(" % of the free memory"), "{shown:?}");
+        std::fs::remove_file(f.dir.join("proc/buddyinfo")).unwrap();
+        assert_eq!((memory_blocks(&h).state, memory_blocks(&h).value.as_str()), (State::Shown, "not reported"));
+    }
+
+    /// Each version found stands beside the tested one, and neither a newer nor an older one is advice by itself.
+    #[test]
+    fn the_tested_versions_stand_beside_the_found_ones() {
+        let mut f = Fake::new("tested");
+        let value = |f: &Fake, n: &str| f.look().1.into_iter().find(|x| x.name == n).unwrap().value;
+        assert_eq!(value(&f, "driver"), format!("580.178.04 (this release was tested with {TESTED_DRIVER})"));
+        assert!(value(&f, "system").ends_with(&format!(" (this release was tested with DGX OS {TESTED_DGX_OS})")), "{}", value(&f, "system"));
+        assert_eq!(value(&f, "firmware"), format!("unknown (this release was tested with {TESTED_FIRMWARE})"));
+        f.file("/etc/dgx-release", &format!("DGX_OTA_VERSION=\"1.0\"\nDGX_OTA_VERSION=\"{TESTED_DGX_OS}\"\n"));
+        f.file("/sys/class/dmi/id/bios_version", &format!("{TESTED_FIRMWARE}\n"));
+        for n in ["system", "firmware"] {
+            assert!(value(&f, n).ends_with(", as in this release's tests"), "{}", value(&f, n));
+        }
+        f.run(&format!("nvidia-smi {GPU_QUERY} --format=csv,noheader,nounits"), "NVIDIA GB10, 12.1, 999.1, [N/A], [N/A], [N/A]\n");
+        assert_eq!(to_change(&f.look().1), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_start_on_a_healthy_machine_says_nothing_and_each_trouble_is_named() {
+        let at = |f: &Fake, free: u64| at_start(&Host::stand_in(&f.dir, f.commands.clone()), &[(Path::new("/w"), Some(free)), (Path::new("/s"), None)]);
+        let mut f = Fake::new("start");
+        assert_eq!(to_change(&at(&f, 5 << 30)), Vec::<&str>::new());
+        assert_eq!(to_change(&at(&f, 5 << 20)), ["disk"]);
+        let apps = "nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits";
+        f.run(apps, "7, /usr/bin/python3, 2048\n9, /opt/dgxer/qwen4/dgx-serve-cuda, 40960\n");
+        f.file("/etc/systemd/system/gpu-clock.service", "[Service]\nExecStart=/usr/bin/nvidia-smi -lgc 2418\n");
+        f.run("systemctl is-enabled gpu-clock.service", "enabled\n");
+        let v = at(&f, 5 << 30);
+        assert_eq!(to_change(&v), ["GPU clock lock", "GPU programs"]);
+        // Each has one next step.
+        assert!(v.iter().filter(|x| x.state == State::Better).all(|x| x.fix.is_some() || !x.next.is_empty()), "{v:?}");
+        // Only a driver that is known to be too old stops a start.
+        let q = format!("nvidia-smi {GPU_QUERY} --format=csv,noheader,nounits");
+        for (says, state) in [("570.1", State::Must), ("580.1", State::Fine), ("[N/A]", State::Better)] {
+            f.run(&q, &format!("NVIDIA GB10, 12.1, {says}, [N/A], [N/A], [N/A]\n"));
+            assert_eq!(at(&f, 5 << 30).iter().find(|x| x.name == "driver").unwrap().state, state, "{says}");
+        }
+        f.commands.remove(&q);
+        let v = at(&f, 5 << 30);
+        assert!(v.iter().all(|x| x.state != State::Must) && to_change(&v) == ["gpu"], "{v:?}");
     }
 
     #[test]

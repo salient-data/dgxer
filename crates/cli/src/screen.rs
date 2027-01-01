@@ -57,7 +57,7 @@ pub fn symbol(word: &str, utf8: bool) -> &'static str {
 pub const GROUPS: &[(&str, &[&str])] = &[
     ("Hardware", &["gpu", "firmware"]),
     ("Software", &["driver", "system", "cuda", "docker", "toolkit", "start target", "clock"]),
-    ("Memory", &["memory in total", "swap", "huge pages", "kernel memory settings", "memory daemon", "display memory"]),
+    ("Memory", &["memory in total", "memory blocks", "swap", "huge pages", "kernel memory settings", "memory daemon", "display memory"]),
     ("Speed settings", &["GPU clock lock", "GPU clock", "GPU programs", "CPU governor", "CPU frequency"]),
     ("Disk", &["disk read-ahead"]),
 ];

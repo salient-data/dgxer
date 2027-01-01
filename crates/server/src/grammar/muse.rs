@@ -14,7 +14,7 @@ use anyhow::{Context, bail};
 use llguidance::toktrie::SimpleVob;
 use serde_json::Value as Json;
 
-use super::{GrammarCompiler, GrammarMatcher, GrammarSpec, Thinking, bounded_blanks, lark_string, limits, schema_types};
+use super::{GrammarCompiler, GrammarMatcher, GrammarSpec, Thinking, lark_string, value_rule};
 use crate::encoder_muse::{esc_attr, esc_header};
 use crate::tokenizer::{MODEL_VOCAB, Tokenizer};
 
@@ -128,16 +128,28 @@ impl GrammarCompiler {
         }
     }
 
+    /// The parameters that the reader finds in a written call of `name` with these parameters, all of them as texts.
+    pub(super) fn read_call(&self, reader: &crate::parser_muse::MuseGrammar, name: &str, call: &[(&str, &str)], known: &[&str]) -> Option<Vec<(String, String)>> {
+        let mut p = crate::parser_muse::StreamParser::new(super::text_tool(name, known));
+        let body: String = call.iter().map(|(k, v)| format!("<atem:parameter name=\"{}\">{v}</atem:parameter>\n", esc_attr(k))).collect();
+        p.push_text(reader, &format!(" to={}", esc_header(name)));
+        p.push_token(reader, self.muse.message, "");
+        p.push_text(reader, &format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n{body}</atem:invoke>\n</atem:function_calls>", esc_attr(name)));
+        p.push_token(reader, self.muse.eom, "");
+        p.finish(reader, "");
+        super::texts_of(p.result())
+    }
+
     /// The Lark of forced calls, the first of which has the header `first_prefix` and its name.
     fn compile_calls(&self, spec: &GrammarSpec, tools: &[(String, Json)], many: bool, first_prefix: &str) -> anyhow::Result<GrammarMatcher> {
         // The limits are those of the tools' schemas, which the Lark below is made from.
-        limits::check(spec).map_err(|e| anyhow::anyhow!(e))?;
-        if tools.is_empty() {
-            bail!("tool_choice required with no tools");
-        }
-        let marks = [self.muse.start, self.muse.message, self.muse.eom];
-        let lark = calls_lark(tools, many, first_prefix, marks);
-        self.compile_unchecked(&GrammarSpec::Lark(lark), false)
+        self.checked(spec, || {
+            if tools.is_empty() {
+                bail!("tool_choice required with no tools");
+            }
+            let marks = [self.muse.start, self.muse.message, self.muse.eom];
+            self.grammar(&GrammarSpec::Lark(calls_lark(tools, many, first_prefix, marks)), false)
+        })
     }
 
     /// A constrained reply of a chat request (see the module's head). `budget` is the thinking cap; `no_end` are the
@@ -181,8 +193,8 @@ impl GrammarCompiler {
 /// </atem:invoke>\n</atem:function_calls>`, and with `many`, `<|eom|><|start|>` and the next message. The first header is
 /// `first_prefix` and the name, a later one `assistant to=` and the name; `marks` are the ids of start, message and eom.
 /// Names are escaped as the encoder writes them. Parameters are in schema order, required ones mandatory. String values
-/// are any text without `</atem:parameter>` (string enums: one of the values); other types use llguidance's `%json` for
-/// that property's schema, which the parser reads back.
+/// are any text without `</atem:parameter>`, a list of values one of them, and other types llguidance's `%json`
+/// ([`super::ValueForm`]), which the parser reads back.
 fn calls_lark(tools: &[(String, Json)], many: bool, first_prefix: &str, marks: [u32; 3]) -> String {
     let [start, message, eom] = marks;
     let alternatives = |prefix: &str| {
@@ -196,23 +208,12 @@ fn calls_lark(tools: &[(String, Json)], many: bool, first_prefix: &str, marks: [
     }
     let closer = lark_string("</atem:parameter>\n");
     for (ti, (name, params)) in tools.iter().enumerate() {
-        let props = params.get("properties").and_then(Json::as_object).cloned().unwrap_or_default();
-        let required: Vec<&str> = params.get("required").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
+        let required = crate::parser::required_names(params);
         let mut seq = Vec::new();
-        for (pi, (k, schema)) in props.iter().enumerate() {
-            // A string value and its closing tag are one lexeme, so the lexer cannot end the value early or swallow
-            // the closer.
-            let enum_strs: Option<Vec<&str>> = schema.get("enum").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_str).collect());
-            let all_str_enum = enum_strs.as_ref().is_some_and(|e| !e.is_empty() && e.len() == schema["enum"].as_array().map_or(0, Vec::len));
-            let types = schema_types(schema);
-            let value = if all_str_enum {
-                let alts: Vec<String> = enum_strs.unwrap_or_default().iter().map(|e| lark_string(e)).collect();
-                format!("({}) {closer}", alts.join(" | "))
-            } else if types.is_empty() || types.iter().any(|t| t == "string") {
-                "STRBODY".to_string()
-            } else {
-                format!("%json {} {closer}", serde_json::to_string(&bounded_blanks(schema)).unwrap_or_else(|_| "{}".into()))
-            };
+        for (pi, (k, schema)) in super::own(params).enumerate() {
+            // A string value and its closing tag are one lexeme, so the lexer cannot end the value early or swallow the
+            // closer.
+            let value = value_rule(schema, params, &format!("{ti}_{pi}"), &closer);
             let rule = format!("p{ti}_{pi}");
             rules.push(format!("{rule}: {} {value}", lark_string(&format!("<atem:parameter name=\"{}\">", esc_attr(k)))));
             seq.push(if required.contains(&k.as_str()) { rule } else { format!("{rule}?") });

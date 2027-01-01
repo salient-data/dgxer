@@ -4,6 +4,136 @@ What changed for the people who run dgxer, newest first. The full notes of a rel
 [release page](https://github.com/salient-data/dgxer/releases). Prepared weights stay valid across releases unless an entry
 says otherwise.
 
+## v1.13.1
+
+A release with fixes, most of them for coding clients and for servers that run as a service. Restart running servers after the
+update: `dgxer update --restart`. Some requests with a wrong field, which used to be answered, now get HTTP 400 (see "Changed").
+
+**Update if several people share one server.** Qwen3.8 and Qwen4: an answer could begin with a few tokens that belonged to another
+request's answer. Such an answer could also end too early or fail. This is repaired. v1.13, v1.12.2 and probably all earlier versions
+are affected; Muse Glimmer is not. It was found in a code review, and we know of no report from a user.
+
+**Coding clients and requests**
+
+- **Codex can use the tools of MCP servers.** Before, `/v1/responses` left them out of the prompt, so the model never saw them. The
+  model gets each one under a joined name such as `mcp__jira__search`, and the call goes back in the two fields that Codex expects.
+  The names of all these functions, each counted with its namespace, may come to 128 KiB; beyond that the request gets HTTP 400.
+- **A conversation that began on a hosted API goes on here.** Calls and results of tools that ran there, such as a web search, become
+  a short note. Before, every later turn got HTTP 400.
+- **Changed: a field for structured output is applied or refused.** With a wrong type or an unknown name you got free text; now you
+  get HTTP 400, and the message names the field.
+- **Changed: `temperature` or `top_p` sent as text gets HTTP 400, and so does a `temperature` below 0.** Before, the server used its
+  own default for a text and did not say so.
+- **Fixed, on Qwen4: thinking can be turned off on `/v1/messages` by a client that also sends an effort.** The request got HTTP 400.
+- Fixed, on Qwen4: `/v1/responses` takes Qwen4's own effort names, `off` among them.
+- Fixed, on Qwen4: a tool sent without its `function` object works in full: its numbers arrive as numbers, and `tool_choice` can name it.
+- **Fixed, with the Qwen models: an answer that the model writes after a call inside its thinking is no longer lost.** The reply holds
+  it beside the call.
+- Fixed: on `/v1/messages` a whole number of more than 19 digits in a tool call is no longer rounded.
+- **Fixed: a forced call holds only values from the list that the schema gives.** This now covers lists behind a `$ref`, in an
+  option of `anyOf` or `oneOf`, `const`, OpenAPI's `nullable`, and lists that hold null or numbers beside texts. The program gets
+  each value with its own type.
+- **Changed: OpenAPI's `nullable: true` is read, also in calls that are not forced.** When the model writes `null` for a parameter
+  that allows text, the program gets `null`. In version 1.13 it got the text `"null"`. A program with a test such as `x == "null"`
+  has to test for null too. With the Qwen models the same holds for `NULL`.
+- Changed, also in calls that are not forced: when a parameter allows only listed values, a listed text arrives as this text. With
+  `{"enum": ["007", 7]}` the written `007` is now the text `"007"`; in version 1.13 it was the number 7. The README's known limits
+  name the lists for which this does not hold.
+- Changed: when a parameter's schema lists two values that are written alike, such as `"1"` and `1`, or `"null"` and null, the
+  program gets the first of them, and a listed `1` goes before true. A program with such a schema has to take both types.
+- **Fixed: a forced call takes `Optional[Class]`, `list[Class]` and `dict[str, Class]`, as Pydantic writes them.** The request got
+  HTTP 400.
+- Changed: tools whose lists and class definitions come to more than 1 MiB, counted once for each parameter that uses them, get
+  HTTP 400 in a forced call.
+- Changed: a forced call also gets HTTP 400 when a listed text holds the model's own call markup. The message names the text.
+- A forced call of a tool whose parameters do not stand in `properties` at the top of its schema still comes without parameters, as in
+  version 1.13. Now the server's log names the tool (see the README, "Known limits").
+- Changed, on Muse Glimmer: a function with the name `self`, `commentary`, `user` or `developer` gets HTTP 400, and the message names
+  it. These names are the model's own: a call of such a function did not arrive as a call.
+- Changed: a forced call gets HTTP 400 when the options and references in the schemas of its tools, inside one another, stand for more
+  work than the server allows for one request. Many thousand listed texts with `<` or `&` beside very long names count too.
+  Ordinary tools are far below this limit (see the README, "Known limits").
+- Fixed, with the Qwen models: thinking that goes on behind a tool call is no longer in the `logprobs` of a request with
+  `include_reasoning: false`, and a stop string in it no longer ends the reply.
+- Fixed, on Qwen3.8: an earlier tool call sent back with `"arguments": null` is a call without parameters. The request got HTTP 400.
+- Fixed: on `/v1/messages` and `/v1/responses` the first line of an answer keeps its indentation.
+- Fixed: a prompt that is too long gets the error code `context_length_exceeded` on `/v1/responses`, so a client can shorten the
+  conversation. A body that is too large gets Anthropic's form of error on `/v1/messages`.
+- **Several new sessions with one beginning, such as a system prompt, keep it in the prefix cache in most cases.** In version 1.13
+  they could push it out when a few other long sessions were in the cache, and each later session read it again. It can still
+  happen with about 7 or more other long sessions, most often when each new session starts after the end of the one before (see
+  the README, "Sessions in the prefix cache").
+- Fixed: with `admit_window_ms` at a minute or more, `/health` no longer says that the GPU stands still while the server waits.
+- `/metrics` shows the counters of drafted tokens from the start of the server, not only after the first round.
+
+**The `dgxer` command**
+
+- **`dgxer update --restart` stops your servers only after the download.** If the download fails, they go on. If the update is cut off
+  later, `dgxer status` names the servers that it stopped and did not begin to start again. An install from source still downloads and
+  builds while they are stopped, and `--rollback` stops them without a download first.
+- `dgxer update` no longer goes back to an older release unless you name it with `--version`.
+- Fixed: `dgxer update --restart` stops nothing when the other release does not have a running server's recipe, such as `muse-nvfp4`
+  on the way back to v1.12.2. In v1.13 that server stopped and did not start again.
+- Fixed: `dgxer update --restart` and a `dgxer start` of the same recipe at the same moment no longer cross each other
+  while the server stops. Do not start a server yourself while the other release is being installed.
+- **`dgxer prepare` checks the prepared weights that are there and writes a damaged file again.** Before, it looked at their size only.
+  The check reads the whole file, about a minute per 20 GB.
+- Fixed: `dgxer connect` names the API key file of the server that runs, also when `dgxer start --set api_key_file=FILE` named it.
+- `dgxer update --restart` also stops nothing if the path of a server's API key file needs an environment variable that the shell does
+  not have. Fixed: it refused although `DGX_API_KEY_FILE` named the same file as the recipe.
+- **Changed: `dgxer start` checks the machine before it loads anything.** An NVIDIA driver below version 580 stops the start, and so
+  does too little memory where the server refused before. Other programs on the GPU, a locked GPU clock and a full disk are warnings,
+  each with what to do.
+- With image input off, a Qwen server warns before it loads when its key-value cache does not fit into memory, and names the ways to
+  get room. The start goes on as before.
+- Changed: `kv_tokens` and `snapshots` have an upper limit. A number far beyond any machine's memory was accepted, and the server
+  then started without room for a request.
+- `dgxer start` waits while another model is still loading, so that the two do not run out of memory together. After 30 minutes
+  (`--wait SECONDS` changes that) it stops and says what to do.
+- **`dgxer service` takes `--backend`, `--image` and `--set`.** The unit starts its server again after an upgrade of Docker and
+  keeps the log of one that failed. Once the unit has ended, it no longer stops a server that you start after that. If you started
+  the same server by hand before, in a container, the unit takes it over and also stops it; a server without a container keeps the unit
+  from starting. It knows the folders that your shell names in `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and
+  `XDG_CACHE_HOME`. A unit that you have goes on working; make it again to get all of this.
+- **Changed: `dgxer start --foreground` ends with 1, not with 143, when Docker stopped the server's container.** The service unit then
+  starts it again.
+- `dgxer report` and `dgxer doctor` end also when Docker or the NVIDIA driver does not answer. `dgxer stop` does so when Docker is
+  silent before the stop begins.
+- `dgxer doctor` and `dgxer setup` show the driver, the firmware and DGX OS beside the versions that the release was tested with, and
+  the free memory in large blocks. Fixed: after an update of DGX OS they showed an older version.
+- Fixed: `dgxer doctor`, with image input on, no longer leaves an empty folder where a missing API key file or packed file should be.
+- Fixed: a `chat_template` or `tokenizer` file that a recipe names reaches the server in a container.
+- **Changed: in a container install, `dgxer start` refuses a recipe that names weight files by their path on your machine.** The server
+  cannot see them there. The message says what to do.
+- Fixed: `dgxer recipe validate` left its settings file, which can hold an API key, in the folder for temporary files when it was
+  stopped.
+- `install.sh --rollback` checks first that the commands of the older version can be linked. Before, it could stop between two
+  versions.
+- **Fixed: uninstalling removes only what the installer wrote.** Before, it deleted the folder of the installed versions with all that
+  was in it, also source trees that you had changed and weights that you had prepared there. Now these stay, and it names them. From a
+  container install the folder `src` stays too when an installer before v1.13.1 made it, because those kept no list of its files.
+- Changed: installing again over an incomplete version moves the version's folder, a model's folder or a changed source tree aside,
+  under a name with `.old` at its end or before a number, and no longer deletes it. The temporary folders of an install that
+  stopped (`src.tmp`, and names that begin with `.stage-` or `.target-`) are still deleted. Only these count as incomplete: a
+  container install without its `dgxer` command, its `qwen4/COMPLETE` or the right `IMAGE`, and a built model without its
+  `COMPLETE`. When another file is missing, uninstall first and then install again.
+- New: installing, updating and rolling back stop with a message when `current` or `previous` in `~/.local/share/dgxer` is
+  something else than a link into `versions/`. Before, it was replaced.
+
+**For those who run the scripts themselves**
+
+- **Changed: `tools/serve-engine.sh` needs `ENGINE=cuda` or `ENGINE=mock`.** Without it, the script started a server for tests that only
+  repeats the prompt.
+- **Changed: the server's `--check-memory` also answers with image input off,** and can be asked together with `--print-config`.
+- Fixed: `tools/build-image.sh` works on a machine that never pulled the base image.
+- Changed: `tools/prepare-weights.sh` takes a whole number in `MIN_MEM_GIB` and refuses anything else.
+- Fixed, on Muse Glimmer: two runs of the packing program for the same file no longer write into each other; the second one is refused.
+  `tools/prepare-weights.sh` already allowed only one run.
+- Changed: preparing weights by hand on a file system without locks stops when an unfinished file is there, and says so.
+- Changed, on Muse Glimmer: `snapshots` above 1024 is refused at the start, with the reason.
+- Fixed: a dot in the `NAME` of `tools/serve-engine.sh` stands for a dot, not for any character.
+- Fixed: a build of a release image, or of its sources image, stops when the commit or its files change on the way.
+
 ## v1.13
 
 dgxer now runs a third model, Muse Glimmer 1.5 30B. Restart running servers after the update: `dgxer update --restart`.

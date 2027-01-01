@@ -58,7 +58,7 @@
 //!   to an engine that takes pictures ([`Engine::pictures`]) with their
 //!   resized pixels; without such an engine it gets 501.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -173,12 +173,17 @@ pub fn max_body_bytes_from_env() -> usize {
 }
 
 /// Rewrites axum's plain-text 413 (body over the limit) into a JSON error that names the limit.
-async fn json_413(limit: usize, r: Response) -> Response {
+/// `anthropic`: in the form of the Messages API.
+async fn json_413(limit: usize, anthropic: bool, r: Response) -> Response {
     if r.status() != StatusCode::PAYLOAD_TOO_LARGE {
         return r;
     }
     let msg = format!("request body is larger than the server's limit of {limit} bytes (set DGX_MAX_BODY_BYTES to change it)");
-    let body = json!({"error": {"message": msg, "type": "RequestTooLargeError", "param": null, "code": 413}});
+    let body = if anthropic {
+        json!({"type": "error", "error": {"type": "request_too_large", "message": msg}})
+    } else {
+        json!({"error": {"message": msg, "type": "RequestTooLargeError", "param": null, "code": 413}})
+    };
     (StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response()
 }
 
@@ -255,6 +260,7 @@ impl AppState {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "too many very large requests at the same time; retry later".into(),
             param: None,
+            code: None,
         };
         let _place = self.large_places.clone().try_acquire_owned().map_err(|_| busy())?;
         let _turn = self.large_prep.clone().acquire_owned().await.map_err(|_| busy())?;
@@ -277,6 +283,34 @@ pub(crate) fn check_prompt_ids(ids: impl IntoIterator<Item = u64>, real_vocab: u
     match ids.into_iter().find(|&i| i >= real_vocab as u64) {
         Some(i) => Err(ApiError::bad_param(format!("prompt token id {i} is outside the vocabulary (ids are below {real_vocab})"), "prompt")),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod request_fields {
+    use super::*;
+
+    /// `structured_outputs.json_object` beside a `response_format` does not loosen it.
+    #[test]
+    fn a_schema_wins_over_any_object() {
+        let schema = json!({"type": "object", "required": ["a"]});
+        let any = json!({"json_object": true});
+        let of = |format: Value| structured_output(&json!({"structured_outputs": any, "response_format": format})).ok().unwrap();
+        assert!(matches!(of(json!({"type": "json_schema", "json_schema": {"schema": schema}})), Some(GrammarSpec::JsonSchema(s)) if s == schema));
+        for format in [json!({"type": "json_object"}), json!({"type": "text"}), Value::Null] {
+            assert!(matches!(of(format), Some(GrammarSpec::JsonObject)));
+        }
+    }
+
+    /// A default outside the range, from a changed checkpoint file, is an error, as the same value in a request is.
+    #[test]
+    fn the_default_top_p_is_checked() {
+        assert_eq!(top_p(None, 0.5).ok(), Some(0.5));
+        assert_eq!(top_p(Some(0.25), 7.0).ok(), Some(0.25));
+        assert_eq!(top_p(Some(0.0), 1.0).ok(), Some(1e-6));
+        for default in [1.5, -0.1, f32::NAN] {
+            assert!(top_p(None, default).is_err(), "{default}");
+        }
     }
 }
 
@@ -356,7 +390,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/responses", post(crate::responses::create))
         .fallback(crate::anthropic::fallback)
         .layer(DefaultBodyLimit::max(limit))
-        .layer(axum::middleware::map_response(move |r: Response| json_413(limit, r)))
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let anthropic = req.uri().path().starts_with("/v1/messages");
+            async move { json_413(limit, anthropic, next.run(req).await).await }
+        }))
         .with_state(state)
 }
 
@@ -365,11 +402,16 @@ pub struct ApiError {
     pub(crate) status: StatusCode,
     pub(crate) message: String,
     pub(crate) param: Option<String>,
+    /// The error's `code` when it is a name that clients look for; else `code` is the status.
+    pub(crate) code: Option<&'static str>,
 }
+
+/// The `code` of a prompt that is longer than the context: clients of `/v1/responses` shorten the conversation on it.
+pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 impl ApiError {
     pub(crate) fn bad(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, message: message.into(), param: None }
+        Self { status: StatusCode::BAD_REQUEST, message: message.into(), param: None, code: None }
     }
     /// A grammar that did not compile: 400 (a limit, a syntax error), or 500 when the compiler itself panicked
     /// (test: grammar_error_status below)
@@ -382,16 +424,16 @@ impl ApiError {
         } else {
             StatusCode::BAD_REQUEST
         };
-        Self { status, message: format!("structured output: {e}"), param: None }
+        Self { status, message: format!("structured output: {e}"), param: None, code: None }
     }
     pub(crate) fn bad_param(message: impl Into<String>, param: &str) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, message: message.into(), param: Some(param.into()) }
+        Self { status: StatusCode::BAD_REQUEST, message: message.into(), param: Some(param.into()), code: None }
     }
     /// A failed [`Engine::submit`](crate::engine::Engine::submit): 429 when the
     /// engine's wait queue is full ([`Overloaded`]), else 500.
     pub(crate) fn submit(e: anyhow::Error) -> Self {
         let status = if e.is::<Overloaded>() { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::INTERNAL_SERVER_ERROR };
-        Self { status, message: e.to_string(), param: None }
+        Self { status, message: e.to_string(), param: None, code: None }
     }
 }
 
@@ -439,12 +481,12 @@ fn refusal_error(r: crate::encoder_qwen4::Refusal, log: &mut impl std::io::Write
     }
     // A log that cannot be written to does not change the answer.
     let _ = writeln!(log, "dgx-server: error: {}", r.message);
-    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: r.message, param: None }
+    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: r.message, param: None, code: None }
 }
 
 /// A failed [`tokio::task::spawn_blocking`] of request preparation (a panic in it): 500.
 pub(crate) fn prep_join_error(e: tokio::task::JoinError) -> ApiError {
-    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("request preparation failed: {e}"), param: None }
+    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("request preparation failed: {e}"), param: None, code: None }
 }
 
 /// The tokens of a completion prompt, encoded on a blocking thread (a long prompt takes seconds of CPU, which on a
@@ -478,7 +520,7 @@ impl IntoResponse for ApiError {
             StatusCode::UNSUPPORTED_MEDIA_TYPE => "UnsupportedMediaTypeError",
             _ => "InternalServerError",
         };
-        let body = json!({"error": {"message": self.message, "type": ty, "param": self.param, "code": self.status.as_u16()}});
+        let body = json!({"error": {"message": self.message, "type": ty, "param": self.param, "code": self.code.map_or(json!(self.status.as_u16()), |c| json!(c))}});
         with_retry_after(self.status, (self.status, Json(body)).into_response())
     }
 }
@@ -764,6 +806,18 @@ pub fn qwen4_effort_accepted() -> String {
     let same: Vec<&str> = same.iter().map(|(name, _)| *name).collect();
     let mapped: Vec<String> = mapped.iter().map(|(name, level)| format!("{name} -> {level}")).collect();
     format!("{}; mapped: {}", same.join(", "), mapped.join(", "))
+}
+
+/// The effort name that a chat request carries for the name `e` of another route's request: Qwen4's level, or Qwen3.8's
+/// name as sent. Err: the names this model accepts.
+pub(crate) fn request_effort(format: ChatFormat, e: &Value) -> Result<String, String> {
+    let qwen4 = format == ChatFormat::Qwen4;
+    let level = match e {
+        Value::String(s) if qwen4 => qwen4_effort(s).map(str::to_string),
+        Value::String(s) => template_effort(s).is_some().then(|| s.clone()),
+        _ => None,
+    };
+    level.ok_or_else(|| if qwen4 { qwen4_effort_accepted() } else { format!("{REASONING_EFFORTS:?}") })
 }
 
 /// Qwen4: a chat request's encoder segments. Messages and tools are read from `raw` with Python's
@@ -1070,6 +1124,11 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, l
     };
     if st.cfg.chat_format == ChatFormat::Qwen4 {
         validate_qwen4_tools(&tools)?;
+        // The encoder shows a tool without a `function` object to the model as a function ([`crate::encoder_qwen4`]). The
+        // parser, a named choice and `required` read this list, so it says the same.
+        for t in tools.iter_mut().filter(|t| t.is_object() && t.get("function").is_none()) {
+            *t = json!({"type": "function", "function": t.take()});
+        }
     }
     // Qwen4 reads the messages from the request as received, and marks the cut calls there.
     let marked = if st.cfg.chat_format == ChatFormat::Qwen38 { with_unfinished_calls(messages) } else { None };
@@ -1149,6 +1208,7 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, l
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("encoding the prompt segments failed: {e}"),
             param: None,
+            code: None,
         })?;
         let (mut media, media_places): (Vec<MediaSpan>, Vec<(usize, usize)>) = placed.into_iter().map(|(_, picture)| picture).unzip();
         for (m, o) in media.iter_mut().zip(offsets) {
@@ -1216,6 +1276,7 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, l
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("encoding the prompt failed: {e}"),
         param: None,
+        code: None,
     };
     let prompt = match &st.vision {
         // A request with images renders with the sentinel template; every other
@@ -1227,6 +1288,7 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, l
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("placing the request's images in the prompt failed: {e}"),
                 param: None,
+                code: None,
             })?;
             for (m, o) in media.iter_mut().zip(offsets) {
                 m.offset = o;
@@ -1280,6 +1342,29 @@ pub(crate) fn check_no_audio_or_video(content: Option<&Value>, at: &str, images:
     match listed(content).enumerate().find_map(|(j, p)| audio_or_video(p).map(|kind| (j, kind))) {
         Some((j, kind)) => Err(format!("{at}.{j}: {kind} is not accepted; this server accepts {}", accepted(images))),
         None => Ok(()),
+    }
+}
+
+/// Drops the line breaks at the start of a text across stream pieces: the model writes two after `</think>`. Spaces stay,
+/// because an answer can begin with an indented line. For `/v1/messages` and `/v1/responses`.
+#[derive(Default)]
+pub(crate) struct LeadBreaks {
+    started: bool,
+}
+
+impl LeadBreaks {
+    pub(crate) fn apply(&mut self, s: &str) -> Option<String> {
+        // Muse's text goes through as written: it starts with no blank lines of the format's.
+        #[cfg(dgx_muse)]
+        {
+            self.started = true;
+        }
+        let s = if self.started { s } else { s.trim_start_matches('\n') };
+        if s.is_empty() {
+            return None;
+        }
+        self.started = true;
+        Some(s.to_string())
     }
 }
 
@@ -1519,7 +1604,7 @@ pub(crate) fn check_placed_pictures(tok: &Tokenizer, prompt: &[u32], media: &[Me
             && at(m.offset + m.tokens) == end;
         if !placed || start.is_none() || pad.is_none() || end.is_none() {
             eprintln!("dgx-server: error: picture {} of the request ({} tokens) is not at id {} of the prompt of {} ids", k + 1, m.tokens, m.offset, prompt.len());
-            return Err(ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "placing the request's images in the prompt failed".into(), param: None });
+            return Err(ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "placing the request's images in the prompt failed".into(), param: None, code: None });
         }
     }
     Ok(())
@@ -1574,7 +1659,13 @@ fn int_param(body: &Value, name: &str, lo: i128, hi: i128, accepted: &str) -> Re
 /// rejected.
 fn sampling(st: &AppState, body: &Value, prompt_len: usize, clamp_max_tokens: bool) -> Result<SamplingParams, ApiError> {
     reject_unsupported(body)?;
-    let f = |k: &str| body.get(k).and_then(Value::as_f64);
+    let number = |k: &str, ok: fn(f64) -> bool, range: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(x) if ok(x) => Ok(Some(x)),
+            _ => Err(ApiError::bad_param(format!("{k} must be a number {range}, got {v}"), k)),
+        },
+    };
     if let Some(v) = body.get("n").filter(|v| !v.is_null())
         && v.as_u64() != Some(1)
     {
@@ -1619,13 +1710,7 @@ fn sampling(st: &AppState, body: &Value, prompt_len: usize, clamp_max_tokens: bo
         Some(Value::Number(_)) => int_param(body, "logprobs", 0, 20, "from 0 to 20")?.map(|k| k as u32), // completions API: an int
         Some(v) => return Err(ApiError::bad_param(format!("logprobs must be a boolean, or an integer from 0 to 20, got {v}"), "logprobs")),
     };
-    let min_p = match body.get("min_p") {
-        None | Some(Value::Null) => 0.0,
-        Some(v) => match v.as_f64() {
-            Some(x) if (0.0..=1.0).contains(&x) => x as f32,
-            _ => return Err(ApiError::bad_param(format!("min_p must be a number from 0 to 1, got {v}"), "min_p")),
-        },
-    };
+    let min_p = number("min_p", |x| (0.0..=1.0).contains(&x), "from 0 to 1")?.unwrap_or(0.0) as f32;
     let min_tokens = match body.get("min_tokens") {
         None | Some(Value::Null) => 0,
         Some(v) => match v.as_u64() {
@@ -1634,16 +1719,12 @@ fn sampling(st: &AppState, body: &Value, prompt_len: usize, clamp_max_tokens: bo
             None => return Err(ApiError::bad_param(format!("min_tokens must be a non-negative integer, got {v}"), "min_tokens")),
         },
     };
-    let top_p = match f("top_p").unwrap_or(st.cfg.default_top_p as f64) {
-        // 0 keeps the best token alone, as many clients mean it. The least value that the sampler gets stands for it: it is
-        // far below the share of any token that is the best of the vocabulary.
-        p if (0.0..=1.0).contains(&p) => p.max(1e-6) as f32,
-        p => return Err(ApiError::bad_param(format!("top_p must be a number from 0 to 1, got {p}"), "top_p")),
-    };
+    let top_p = top_p(number("top_p", |x| (0.0..=1.0).contains(&x), "from 0 to 1")?, st.cfg.default_top_p)?;
+    let temperature = number("temperature", |x| x >= 0.0 && x <= f32::MAX as f64, "of at least 0")?.unwrap_or(st.cfg.default_temperature as f64) as f32;
     let top_k = int_param(body, "top_k", -1, i32::MAX as i128, "from -1 (off) to 2147483647")?;
     let seed = int_param(body, "seed", 0, u64::MAX as i128, "from 0 to 18446744073709551615")?;
     Ok(SamplingParams {
-        temperature: f("temperature").unwrap_or(st.cfg.default_temperature as f64) as f32,
+        temperature,
         top_p,
         top_k: top_k.map_or(st.cfg.default_top_k, |k| k as i32),
         seed: seed.map(|s| s as u64),
@@ -1748,13 +1829,13 @@ fn grammar_spec(body: &Value, prep: Option<&ChatPrep>) -> Result<Option<GrammarS
         match &p.tool_choice {
             ToolChoice::Named(n) => return Ok(Some(GrammarSpec::NamedTool { name: n.clone(), parameters: params_of(n) })),
             ToolChoice::Required => {
-                let all = p
-                    .tools
-                    .iter()
-                    .filter_map(|t| t.get("function")?.get("name")?.as_str().map(str::to_string))
-                    .map(|n| {
-                        let params = params_of(&n);
-                        (n, params)
+                // Of two functions with one name the first counts, as for the reader of a call.
+                let mut seen = HashSet::new();
+                let functions = p.tools.iter().filter_map(|t| t.get("function"));
+                let all = functions
+                    .filter_map(|f| {
+                        let name = f.get("name")?.as_str().filter(|n| seen.insert(*n))?;
+                        Some((name.to_string(), f.get("parameters").cloned().unwrap_or(json!({}))))
                     })
                     .collect();
                 return Ok(Some(if one_tool_call(body, p) { GrammarSpec::OneOfTools(all) } else { GrammarSpec::AnyTools(all) }));
@@ -1762,30 +1843,91 @@ fn grammar_spec(body: &Value, prep: Option<&ChatPrep>) -> Result<Option<GrammarS
             _ => {}
         }
     }
-    let so = body.get("structured_outputs").cloned().unwrap_or(Value::Null);
-    let pick = |k: &str| so.get(k).or_else(|| body.get(format!("guided_{k}"))).filter(|v| !v.is_null()).cloned();
-    if let Some(j) = pick("json") {
-        let schema = if let Value::String(s) = &j { serde_json::from_str(s).map_err(|e| ApiError::bad(format!("json schema: {e}")))? } else { j };
+    structured_output(body)
+}
+
+/// The fields of `structured_outputs` that are read, and wishes that change nothing about which answers are allowed: about
+/// blank space, and about the program that builds the grammar.
+const STRUCTURED_FIELDS: [&str; 8] = ["json", "json_object", "regex", "choice", "grammar", "disable_any_whitespace", "disable_fallback", "whitespace_pattern"];
+
+/// The constraint of `structured_outputs`, the `guided_*` fields or `response_format`. A field with a wrong type, a wrong
+/// place or an unknown name is a 400: else the client gets free text and takes it for a constrained answer.
+fn structured_output(body: &Value) -> Result<Option<GrammarSpec>, ApiError> {
+    let set = |k: &str| body.get(k).filter(|v| !v.is_null());
+    let so = match set("structured_outputs") {
+        None => None,
+        Some(Value::Object(o)) => Some(o),
+        Some(v) => return Err(ApiError::bad_param(format!("structured_outputs must be an object, got {v}"), "structured_outputs")),
+    };
+    for (k, v) in so.into_iter().flatten().filter(|(_, v)| !matches!(v, Value::Null | Value::Bool(false))) {
+        if !STRUCTURED_FIELDS.contains(&k.as_str()) {
+            return Err(ApiError::bad_param(
+                format!("structured_outputs.{k} is not supported, got {v}; this server takes json, json_object, regex, choice and grammar"),
+                "structured_outputs",
+            ));
+        }
+    }
+    // The field's name as the client sent it, for an error, and its value.
+    let pick = |k: &str| {
+        let own = so.and_then(|o| o.get(k)).filter(|v| !v.is_null()).map(|v| (format!("structured_outputs.{k}"), v));
+        own.or_else(|| set(&format!("guided_{k}")).map(|v| (format!("guided_{k}"), v)))
+    };
+    let wrong = |at: &str, want: &str, v: &Value| ApiError::bad_param(format!("{at} must be {want}, got {v}"), at);
+    if let Some((at, j)) = pick("json") {
+        let schema = match j {
+            Value::String(s) => serde_json::from_str(s).map_err(|e| ApiError::bad(format!("json schema: {e}")))?,
+            j => j.clone(),
+        };
+        if !(schema.is_object() || schema.is_boolean()) {
+            return Err(wrong(&at, "a JSON schema (an object, or a string that holds one)", j));
+        }
         return Ok(Some(GrammarSpec::JsonSchema(schema)));
     }
-    if let Some(Value::String(r)) = pick("regex") {
-        return Ok(Some(GrammarSpec::Regex(r)));
+    if let Some((at, r)) = pick("regex") {
+        return Ok(Some(GrammarSpec::Regex(r.as_str().ok_or_else(|| wrong(&at, "a string", r))?.to_string())));
     }
-    if let Some(Value::Array(c)) = pick("choice") {
-        return Ok(Some(GrammarSpec::Choice(c.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())));
+    if let Some((at, c)) = pick("choice") {
+        let all: Option<Vec<String>> = c.as_array().filter(|a| !a.is_empty()).and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
+        return Ok(Some(GrammarSpec::Choice(all.ok_or_else(|| wrong(&at, "a list of strings, at least one", c))?)));
     }
-    if let Some(Value::String(g)) = pick("grammar") {
-        return Ok(Some(GrammarSpec::Lark(g)));
+    if let Some((at, g)) = pick("grammar") {
+        return Ok(Some(GrammarSpec::Lark(g.as_str().ok_or_else(|| wrong(&at, "a string", g))?.to_string())));
     }
-    match body.get("response_format").and_then(|r| r.get("type")).and_then(Value::as_str) {
+    // "Any JSON object" gives way to a `response_format` beside it, which can name a schema.
+    let object = match so.and_then(|o| o.get("json_object")) {
+        None | Some(Value::Null | Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(GrammarSpec::JsonObject),
+        Some(v) => return Err(wrong("structured_outputs.json_object", "true or false", v)),
+    };
+    let Some(format) = set("response_format") else { return Ok(object) };
+    match format.get("type").and_then(Value::as_str) {
         Some("json_object") => Ok(Some(GrammarSpec::JsonObject)),
-        Some("json_schema") => {
-            let schema = body["response_format"].get("json_schema").and_then(|j| j.get("schema")).cloned().unwrap_or(json!({}));
-            Ok(Some(GrammarSpec::JsonSchema(schema)))
-        }
-        Some("text") | None => Ok(None),
+        Some("json_schema") => match response_schema(format) {
+            Some(schema @ (Value::Object(_) | Value::Bool(_))) => Ok(Some(GrammarSpec::JsonSchema(schema.clone()))),
+            // A named format without a schema: any JSON, as the API that defines it says.
+            None if format.get("json_schema").is_some_and(Value::is_object) => Ok(Some(GrammarSpec::JsonSchema(json!({})))),
+            _ => Err(ApiError::bad_param("response_format.json_schema.schema must be a JSON schema object", "response_format")),
+        },
+        Some("text") => Ok(object),
         Some(other) => Err(ApiError::bad_param(format!("unsupported response_format type {other}"), "response_format")),
+        None => Err(wrong("response_format", "an object with the type text, json_object or json_schema", format)),
     }
+}
+
+/// The request's `top_p`, or the checkpoint's `default`, which nothing has checked before. 0 keeps the best token alone, as
+/// many clients mean it. The least value that the sampler gets stands for it: it is far below the share of any token that is
+/// the best of the vocabulary.
+fn top_p(sent: Option<f64>, default: f32) -> Result<f32, ApiError> {
+    match sent.unwrap_or(default as f64) {
+        p if (0.0..=1.0).contains(&p) => Ok(p.max(1e-6) as f32),
+        p => Err(ApiError::bad_param(format!("top_p must be a number from 0 to 1, got {p}"), "top_p")),
+    }
+}
+
+/// The schema of a `response_format` of type `json_schema`: in its `json_schema` object, or on the format itself, the form of
+/// `/v1/responses` that some clients send here too.
+fn response_schema(format: &Value) -> Option<&Value> {
+    format.get("json_schema").filter(|j| !j.is_null()).unwrap_or(format).get("schema").filter(|s| !s.is_null())
 }
 
 // ── generation driver ────────────────────────────────────────────────────────
@@ -1831,7 +1973,7 @@ impl Outcome {
 
     /// The error response of a non-streaming request whose generation failed.
     pub(crate) fn api_error(&self) -> Option<ApiError> {
-        self.error.as_ref().map(|e| ApiError { status: self.error_status(), message: e.clone(), param: None })
+        self.error.as_ref().map(|e| ApiError { status: self.error_status(), message: e.clone(), param: None, code: None })
     }
 }
 
@@ -1845,10 +1987,13 @@ pub(crate) struct Stops {
     /// The request offers no tools: a `<tool_call>` is text ([`ParseOptions::no_tools`]) and does not end the thinking.
     #[cfg_attr(dgx_muse, allow(dead_code))]
     pub(crate) no_tools: bool,
+    /// The reply reports no calls ([`ParseOptions::suppress_tool_calls`]): the text behind one is the answer.
+    #[cfg_attr(dgx_muse, allow(dead_code))]
+    pub(crate) no_calls: bool,
     /// Muse, a chat request: its stop strings, logprobs and one-call limit go by where each token stands in the answer
-    /// ([`crate::muse_server::Zones`]). None: raw text.
+    /// ([`crate::muse_server::Zones`]). With the request's tools. None: raw text.
     #[cfg(dgx_muse)]
-    pub(crate) muse: Option<crate::muse_server::Chat>,
+    pub(crate) muse: Option<(crate::muse_server::Chat, Vec<Value>)>,
 }
 
 /// Drives one engine request: applies stop strings, feeds released pieces to
@@ -1976,11 +2121,14 @@ async fn drive_inner(
     let mut det = Detokenizer::new();
     #[cfg(not(dgx_muse))]
     let mut thinking = stops.after_thinking;
+    // A call stands in the thinking, which goes on behind it.
+    #[cfg(not(dgx_muse))]
+    let mut thought_calls = false;
     #[cfg(dgx_muse)]
-    let mut zones = stops.muse.map(crate::muse_server::Zones::new);
+    let mut zones = stops.muse.map(|(chat, tools)| crate::muse_server::Zones::new(chat, tools));
     // Muse: whether thinking came before the answer is known only from the output ([`StopFilter::thought`]).
     #[cfg(dgx_muse)]
-    let stops = Stops { after_thinking: false, ..stops };
+    let stops = Stops { after_thinking: false, muse: None, ..stops };
     let mut filter = StopFilter::new(stops.strings, stops.after_thinking);
     let mut out = Outcome { completion_tokens: 0, token_ids: Vec::new(), logprobs: Vec::new(), finish: FinishReason::Length, stop_reason: None, error: None, unavailable: false, bad_grammar: false, cached_tokens: 0 };
     // For each token not yet released, in order, its id and logprobs (None for a token without): a released
@@ -2013,13 +2161,14 @@ async fn drive_inner(
                 unreleased.push_back(logprobs.map(|l| (id, l)));
                 let text = det.push(&st.tok, id);
                 let piece = Piece { id: Some(id), text };
-                // `</think>` is still thinking; a `<tool_call>` without it is already the answer.
+                // `</think>` is still thinking; a `<tool_call>` without it is not. Behind that call the model thinks on
+                // until `</think>`, by the parser's rule ([`StreamParser::in_hidden_text`]).
                 #[cfg(not(dgx_muse))]
-                {
-                    thinking &= stops.no_tools || !st.qwen3.is_call_open(id);
+                if thinking && !stops.no_tools && st.qwen3.is_call_open(id) {
+                    (thinking, thought_calls) = (false, !stops.no_calls);
                 }
                 #[cfg(not(dgx_muse))]
-                let released = if thinking {
+                let mut released = if thinking {
                     vec![piece]
                 } else if out.completion_tokens < min_tokens as usize {
                     filter.pass(piece)
@@ -2049,7 +2198,17 @@ async fn drive_inner(
                 };
                 #[cfg(not(dgx_muse))]
                 {
-                    thinking &= !st.qwen3.is_think_close(id);
+                    if st.qwen3.is_think_close(id) {
+                        // The answer begins here, also when a call stood in the thinking.
+                        if thinking {
+                            filter.thought();
+                        }
+                        (thinking, thought_calls) = (false, false);
+                    } else if thought_calls && st.qwen3.is_call_close(id) {
+                        // What the filter holds comes before the thinking that follows.
+                        released.extend(filter.end_message());
+                        thinking = true;
+                    }
                 }
                 let mut alive = true;
                 for p in released {
@@ -2277,11 +2436,15 @@ pub(crate) fn submit_chat(
         strings: stop_strings(body)?,
         after_thinking: prep.thinking,
         no_tools: prep.tools.is_empty(),
+        no_calls: matches!(prep.tool_choice, ToolChoice::None),
         #[cfg(dgx_muse)]
-        muse: Some(crate::muse_server::Chat {
-            hide_before_answer: !prep.include_reasoning,
-            one_call: matches!(prep.tool_choice, ToolChoice::Auto) && one_tool_call(body, &prep),
-        }),
+        muse: Some((
+            crate::muse_server::Chat {
+                hide_before_answer: !prep.include_reasoning,
+                one_call: matches!(prep.tool_choice, ToolChoice::Auto) && one_tool_call(body, &prep),
+            },
+            prep.tools.clone(),
+        )),
     };
     // A constrained request with thinking on thinks first, then answers: the
     // grammar applies from `</think>`. Thinking is capped by think_cap.
@@ -2314,7 +2477,7 @@ pub(crate) fn submit_chat(
             crate::intake::pictures(st, &prep.media, &prep.media_places, &index, left)?
         }
         (false, None) => {
-            return Err(ApiError { status: StatusCode::NOT_IMPLEMENTED, message: crate::vision::no_tower_message(&prep.media), param: None });
+            return Err(ApiError { status: StatusCode::NOT_IMPLEMENTED, message: crate::vision::no_tower_message(&prep.media), param: None, code: None });
         }
     };
     // The encoded pictures are not read again, and the answer may take long.
@@ -2342,6 +2505,7 @@ pub(crate) fn require_json(headers: &axum::http::HeaderMap) -> Result<(), ApiErr
         status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
         message: "Expected request with `Content-Type: application/json`".into(),
         param: None,
+        code: None,
     })
 }
 
@@ -2352,13 +2516,13 @@ pub(crate) struct JsonRaw(pub(crate) Value, pub(crate) axum::body::Bytes);
 
 impl From<axum::extract::rejection::JsonRejection> for ApiError {
     fn from(r: axum::extract::rejection::JsonRejection) -> Self {
-        ApiError { status: r.status(), message: r.body_text(), param: None }
+        ApiError { status: r.status(), message: r.body_text(), param: None, code: None }
     }
 }
 
 impl From<axum::extract::rejection::BytesRejection> for ApiError {
     fn from(r: axum::extract::rejection::BytesRejection) -> Self {
-        ApiError { status: r.status(), message: r.body_text(), param: None }
+        ApiError { status: r.status(), message: r.body_text(), param: None, code: None }
     }
 }
 
@@ -2406,7 +2570,7 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         let mut kept_lp: Vec<(u32, TokenLogprobs)> = Vec::new();
         let out = drive_stream(&st, handle, stops, min_tokens, |p, lp| {
             #[cfg(not(dgx_muse))]
-            let hidden = !prep.include_reasoning && sp.in_reasoning();
+            let hidden = !prep.include_reasoning && sp.in_hidden_text();
             // Muse: the driver gives no entry for a token before the answer, and every one after it counts.
             #[cfg(dgx_muse)]
             let hidden = false;
@@ -2521,7 +2685,7 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
             // text. (The non-streaming response sends no logprobs at all for such a request.) This covers the
             // `</think>` token, sampled at a reasoning position, and tokens whose text the parser holds back.
             #[cfg(not(dgx_muse))]
-            let hidden = !include_reasoning && sp.in_reasoning();
+            let hidden = !include_reasoning && sp.in_hidden_text();
             // Muse: as in the non-streaming reply.
             #[cfg(dgx_muse)]
             let hidden = false;
@@ -2662,6 +2826,7 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
         strings: stop_strings(&body)?,
         after_thinking: false,
         no_tools: true,
+        no_calls: true,
         #[cfg(dgx_muse)]
         muse: None,
     };

@@ -107,6 +107,25 @@ fn planted(name: &str) -> Host {
     h
 }
 
+/// A driver or a Docker that hangs is a case for `dgxer report`: the report is written all the same.
+#[test]
+fn a_report_is_written_while_the_driver_and_docker_hang() {
+    let h = planted("hang");
+    for t in ["nvidia-smi", "docker"] {
+        h.tool(t, "exec sleep 600");
+    }
+    let out = h.d.join("hang.txt");
+    let t0 = std::time::Instant::now();
+    let o = h.run(&["report", "--recipe", PRIVATE, "--backend", "native", "--out", out.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && std::fs::read_to_string(&out).is_ok_and(|t| t.len() > 500), "{err}");
+    // Each is asked once for all questions of the report, and Docker once more for the recorded server.
+    assert!(t0.elapsed() < std::time::Duration::from_secs(100), "{:?}: {err}", t0.elapsed());
+    for t in ["nvidia-smi", "docker"] {
+        assert_eq!(err.matches(&format!("{t} did not answer within 20 s")).count(), 1, "{err}");
+    }
+}
+
 #[test]
 fn a_report_holds_none_of_the_planted_text() {
     let h = planted("report");

@@ -27,7 +27,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/dgxer-install-test.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 RESULTS=$WORK/results
 : >"$RESULTS"
-REAL_TOOLS="sh awk sed grep find head dirname mkdir ln mv rm cat cp chmod readlink ls env tr sort tar sha256sum du date"
+REAL_TOOLS="sh awk sed grep find head dirname mkdir ln mv rm cat cp chmod readlink ls env tr sort tar sha256sum du date rmdir"
 # The commands a dry run may call: the read-only host checks, git ls-remote, git rev-parse/status on an existing
 # clone, and Docker's read-only queries. Anything else fails the case.
 ALLOWED='^(uname|nvidia-smi|nvcc|df) |^git ls-remote |^git -C [^ ]* (rev-parse HEAD|status --porcelain)$|^docker (info|ps|image inspect) '
@@ -266,6 +266,7 @@ check help 0 --help
 (STUB_DRIVER=575.51.03 check refuse-driver-low 1 --dry-run --from-source)
 (STUB_NVCC=12.8 check refuse-nvcc-low 1 --dry-run --from-source)
 (NO_STUBS=nvcc check refuse-no-nvcc 1 --dry-run --from-source)
+(STUB_NVCC=13.1 check dry-nvcc-newer 0 --dry-run --from-source)
 (STUB_DISK_KB=10485760 check refuse-disk-low 1 --dry-run --from-source)
 (STUB_DISK_KB=23068672 check dry-disk-22g-one-model 0 --dry-run --from-source)
 (STUB_DISK_KB=23068672 check refuse-disk-22g-both 1 --dry-run --from-source --model both)
@@ -330,7 +331,7 @@ real_stubs() {
 #!/bin/sh
 echo "git $*" >> "$STUB_LOG"
 case "$1" in
--C) case "$3" in rev-parse) cat "$2/.git/HEAD_SHA" 2>/dev/null ;; esac ;;
+-C) case "$3" in rev-parse) cat "$2/.git/HEAD_SHA" 2>/dev/null ;; status) cat "$2/.git/CHANGES" 2>/dev/null || : ;; esac ;;
 clone)
 	for a; do dest=$a; done
 	tag=; prev=
@@ -352,6 +353,7 @@ echo "cargo $* DGX_MODEL=$DGX_MODEL" >> "$STUB_LOG"
 kind=; tgt=; prev=
 for a; do case "$prev" in --bin) kind=bin tgt=$a ;; --example) kind=example tgt=$a ;; esac; prev=$a; done
 [ "$tgt" != "${STUB_CARGO_FAIL:-}" ] || [ "$DGX_MODEL" != "${STUB_CARGO_FAIL_MODEL:-$DGX_MODEL}" ] || { echo "error: build of $tgt failed" >&2; exit 101; }
+mkdir -p "$CARGO_TARGET_DIR" && : > "$CARGO_TARGET_DIR/CACHEDIR.TAG"
 d=$CARGO_TARGET_DIR/release; [ "$kind" = example ] && d=$d/examples
 mkdir -p "$d" && printf '#!/bin/sh\necho "%s model=%s tag=%s"\n' "$tgt" "$DGX_MODEL" "$(cat TAG)" > "$d/$tgt" && chmod +x "$d/$tgt"
 STUB
@@ -443,6 +445,17 @@ if real real-rollback 0 --rollback; then
 	expect real-rollback-relinks-qwen38 runs_as "$B/dgx-serve-cuda-qwen38" "dgx-serve-cuda model=qwen38 tag=v1.1"
 	expect real-rollback-no-build cargo_calls 0
 fi
+# A file of somebody else in the place of a command: the rollback names it and changes nothing.
+theirs=$B/dgx-serve-cuda-qwen4 link=$(readlink "$B/dgx-serve-cuda-qwen4")
+rm "$theirs" && echo theirs >"$theirs"
+links_before=$(snapshot "$B")
+if real real-rollback-conflict 1 --rollback; then
+	expect real-rollback-conflict-message grep -qF "were not installed by this script; move them away, then run again: $theirs" "$R/out"
+	expect real-rollback-conflict-current is_link_to "$S/current" versions/v1.1
+	expect real-rollback-conflict-previous is_link_to "$S/previous" versions/v1.1.1
+	expect real-rollback-conflict-bin test "$(snapshot "$B")" = "$links_before"
+fi
+ln -sfn "$link" "$theirs"
 bin_before=$(snapshot "$B")
 if (STUB_CARGO_FAIL=dgx-serve-cuda STUB_CARGO_FAIL_MODEL=qwen38 real real-build-fails 1 --yes --version v1.1.1 --model both); then
 	expect real-build-fails-current-unchanged is_link_to "$S/current" versions/v1.1
@@ -454,6 +467,34 @@ fi
 if real real-uninstall-no-tty 1 --uninstall; then
 	expect real-uninstall-no-tty-kept test -d "$S"
 fi
+# Somebody's own work among the versions stays, and the uninstall names it. What this script wrote goes.
+V1=$(find "$S/versions" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+cp -a "$R/home/.local" "$WORK/local-before"
+mkdir -p "$V1/src.old" "$V1/mine" "$S/versions/v0/src/.git"
+touch "$V1/mine/weights.env"
+echo " M README.md" >"$S/versions/v0/src/.git/CHANGES"
+if real real-uninstall-own-work 0 --yes --uninstall; then
+	for d in "$V1/src.old" "$V1/mine" "$S/versions/v0/src"; do expect "real-uninstall-own-work-names-${d##*/}" grep -qxF "$d" "$R/out"; done
+	expect real-uninstall-own-work-stays test -f "$V1/mine/weights.env" -a -f "$S/versions/v0/src/.git/CHANGES" -a -d "$V1/src.old"
+	expect real-uninstall-own-work-rest-gone test "$(find "$S" ! -type d | sort)" = "$(printf '%s\n' "$V1/mine/weights.env" "$S/versions/v0/src/.git/CHANGES" | sort)"
+fi
+# A program that somebody changed stays, also when the uninstall runs a second time.
+rm -rf "$R/home/.local"
+cp -a "$WORK/local-before" "$R/home/.local"
+theirs=$(find "$S/versions" -path '*/bin/dgx-serve' -type f | sort | head -n 1)
+expect real-uninstall-changed-has-one test -n "$theirs"
+echo mine >>"$theirs"
+changed_sum=$(sha256sum "$theirs")
+for n in once twice; do
+	if real "real-uninstall-changed-$n" 0 --yes --uninstall; then
+		expect "real-uninstall-changed-$n-stays" test "$(sha256sum "$theirs" 2>/dev/null)" = "$changed_sum"
+		expect "real-uninstall-changed-$n-rest-gone" test "$(find "$S" ! -type d ! -name INSTALLED.sha256)" = "$theirs"
+		expect "real-uninstall-changed-$n-named" grep -qxF "${theirs%/bin/*}" "$R/out"
+		expect "real-uninstall-changed-$n-not-the-list" test -z "$(grep "^$S.*INSTALLED.sha256" "$R/out")"
+	fi
+done
+rm -rf "$R/home/.local"
+mv "$WORK/local-before" "$R/home/.local"
 if real real-uninstall 0 --yes --uninstall; then
 	expect real-uninstall-share-gone no_dir "$S"
 	expect real-uninstall-links-gone test -z "$(find "$B" -type l -lname "$S/*")"
@@ -490,6 +531,11 @@ echo pack >"$S/weights/packed/w.dgxw"
 echo MODEL_REV=x >"$S/weights/weights.env"
 echo MODEL_REV=x >"$R/home/.local/share/dgxer-weights-qwen4/weights.env"
 echo mine >"$R/home/.config/dgxer/recipes/mine.toml"
+cp -a "$R/home/.local" "$WORK/local-before"
+real real-uninstall-keeps-old-tree 0 --yes --uninstall && expect real-uninstall-keeps-old-tree-there test -f "$src.old/mine"
+rm -rf "$R/home/.local"
+mv "$WORK/local-before" "$R/home/.local"
+rm -r "$src.old"
 kept_before=$(snapshot "$S/weights"; snapshot "$R/home/.local/share/dgxer-weights-qwen4"; snapshot "$R/home/.config")
 if real real-uninstall-weights 0 --yes --uninstall; then
 	expect real-uninstall-weights-stay test "$(snapshot "$S/weights"; snapshot "$R/home/.local/share/dgxer-weights-qwen4"; snapshot "$R/home/.config")" = "$kept_before"
@@ -644,6 +690,13 @@ broken_off ctr-term-in-copy 143 TERM
 (RUN="/bin/bash --posix" broken_off ctr-term-in-copy-bash-posix 143 TERM)
 echo "$IMG1 dgxer-qwen4" >"$R/ps"
 if real ctr-running 1; then fails ctr-running "container dgxer-qwen4: $IMG1"; fi
+# Fetching goes on beside the running server, and installs nothing.
+if real ctr-running-fetch 0 --fetch-only; then
+	fails ctr-running-fetch "$T2 is fetched; nothing was installed"
+	expect ctr-running-fetch-image grep -qxF "$IMG2" "$R/images"
+fi
+if (STUB_CTR_GPU="Failed to initialize NVML" real ctr-running-fetch-fails 1 --fetch-only); then fails ctr-running-fetch-fails "does not see the GPU"; fi
+if real ctr-fetch-rollback 1 --fetch-only --rollback; then fails ctr-fetch-rollback "--fetch-only does not go with --rollback"; fi
 if real ctr-running-rollback 1 --rollback; then fails ctr-running-rollback "stop the dgxer servers of this install first"; fi
 if real ctr-running-uninstall 1 --yes --uninstall; then fails ctr-running-uninstall "stop the dgxer servers of this install first"; fi
 # A container of another install's image does not stop anything.
@@ -819,6 +872,277 @@ if (SCRIPT=$OLD real mix-v1.9-rollback-to-source 0 --rollback); then
 	expect mix-v1.9-rollback-to-source-runs runs_as "$B/dgx-serve-cuda" "dgx-serve-cuda model=qwen38 tag=v1.1.1"
 fi
 SCRIPT=
+# Uninstall, item by item: what goes is shown to be the installer's, all else stays and is named. Source trees here are
+# real clones, read by the real git.
+SCRIPT=$SCRIPT_C
+R=$WORK/uni
+C=$R
+setup_stubs "$R"
+ln -sf "$(command -v git)" "$R/path/git"
+S=$R/home/.local/share/dgxer
+B=$R/home/.local/bin
+V1=$S/versions/v1.1 VC=$S/versions/$T1-container
+mkdir -p "$V1/qwen4/bin" "$V1/muse/bin" "$B"
+g() { (cd "$R" && env -i HOME="$R/home" PATH="$PATH" git -c user.name=t -c user.email=t@example.com "$@") >/dev/null 2>&1; }
+mkdir "$R/origin"
+printf 'target/\ntarget-*/\n' >"$R/origin/.gitignore"
+echo one >"$R/origin/README.md"
+g init -q "$R/origin" && g -C "$R/origin" add . && g -C "$R/origin" commit -qm one && g -C "$R/origin" tag v1.1
+g clone --depth 1 --branch v1.1 "file://$R/origin" "$V1/src"
+REL=$(git -C "$V1/src" rev-parse HEAD)
+for m in qwen4 muse; do
+	for n in dgx-serve dgx-serve-cuda dgx-weights dgxer; do echo "$n" >"$V1/$m/bin/$n"; done
+	echo "v1.1 $REL" >"$V1/$m/COMPLETE"
+done
+ln -s versions/v1.1 "$S/current"
+ln -s "$S/current/qwen4/bin/dgxer" "$B/dgxer"
+real uni-container 0 --container --version $T1 || :
+expect uni-container-has-a-list grep -q '  ./src/install.sh$' "$VC/INSTALLED.sha256"
+cp -a "$R/home/.local" "$WORK/uni-before"
+again() { rm -rf "$R/home/.local" && cp -a "$WORK/uni-before" "$R/home/.local"; }
+named() { grep -qxF "$1" "$R/out"; }
+
+if real uni-all-gone 0 --yes --uninstall; then expect uni-all-gone-share no_dir "$S"; expect uni-all-gone-link test ! -L "$B/dgxer"; fi
+# Build output in the tree goes with it.
+again
+mkdir -p "$V1/src/target/release" "$V1/src/target-muse" "$V1/.target-qwen4"
+for d in src/target src/target-muse .target-qwen4; do echo x >"$V1/$d/CACHEDIR.TAG"; done
+if real uni-build-output 0 --yes --uninstall; then expect uni-build-output-gone no_dir "$S"; fi
+
+# Each way to have something of one's own in the tree keeps it, and the rest goes.
+keeps() { # NAME COMMAND...: the change, made in the tree
+	what=uni-keeps-$1
+	shift
+	again
+	(cd "$V1/src" && "$@") || bad "$what" "the change failed: $*"
+	kept=$(snapshot "$V1/src" | grep -v '^\./\.git/')
+	if real "$what" 0 --yes --uninstall; then
+		expect "$what-stays" test "$(snapshot "$V1/src" 2>/dev/null | grep -v '^\./\.git/')" = "$kept"
+		expect "$what-named" named "$V1/src"
+		expect "$what-rest-gone" test "$(ls -A "$S" "$S/versions" "$V1" | tr '\n' ' ')" = "$S: versions  $S/versions: v1.1  $V1: src "
+	fi
+}
+changed() { echo two >README.md; }
+untracked() { echo mine >notes; }
+ignored() { echo notes >>.git/info/exclude; echo mine >notes; }
+overlooked() { git update-index --assume-unchanged README.md; echo two >README.md; }
+skipped() { git update-index --skip-worktree README.md; echo two >README.md; }
+staged() { echo two >README.md; g -C "$V1/src" add README.md; g -C "$V1/src" stash; }
+branched() { g -C "$V1/src" branch mine; }
+committed() { echo two >README.md; g -C "$V1/src" commit -qam two; g -C "$V1/src" checkout -q v1.1; }
+moved() { echo two >README.md; g -C "$V1/src" commit -qam two; }
+weights() { mkdir -p target/w; echo x >target/CACHEDIR.TAG; echo w >target/w/my.dgxw; }
+unmarked() { mkdir target; echo mine >target/notes; }
+worktree() { g -C "$V1/src" worktree add --detach "$R/beside"; }
+no_git() { rm -rf .git; }
+keeps change changed
+keeps untracked-file untracked
+keeps ignored-file ignored
+keeps assume-unchanged overlooked
+keeps skip-worktree skipped
+keeps stash staged
+keeps branch branched
+keeps earlier-commit committed
+keeps commit moved
+keeps weights-in-target weights
+keeps target-of-ones-own unmarked
+keeps worktree worktree
+keeps tree-without-git no_git
+
+# What git is told in the environment does not point it elsewhere, and looking writes nothing into the tree.
+again
+touch -d '2001-01-01' "$V1/src/README.md"
+index=$(sha256sum "$V1/src/.git/index")
+if real uni-dry 0 --dry-run --uninstall; then
+	expect uni-dry-index test "$(sha256sum "$V1/src/.git/index")" = "$index"
+	expect uni-dry-says grep -qxF "would run: rm -rf $V1/src" "$R/out"
+	expect uni-dry-nothing-named test -z "$(grep 'stays: it holds' "$R/out")"
+fi
+git -C "$V1/src" status >/dev/null
+expect uni-dry-control test "$(sha256sum "$V1/src/.git/index")" != "$index"
+
+# The files of a container install: an unchanged one goes by its sum, a changed or foreign one stays, and nothing goes
+# through a link that somebody put in the place of a folder.
+again
+echo mine >>"$VC/src/install.sh"
+echo mine >"$VC/src/notes"
+mkdir "$VC/prepare" && echo w >"$VC/prepare/w.dgxw"
+mkdir "$R/elsewhere" && cp "$VC/src/bin/dgxer" "$R/elsewhere/dgxer" && rm -r "$VC/src/bin" && ln -s "$R/elsewhere" "$VC/src/bin"
+if real uni-list 0 --yes --uninstall; then
+	expect uni-list-left test "$(cd "$S" && find . ! -type d | sort | tr '\n' ' ')" = "./versions/$T1-container/INSTALLED.sha256 ./versions/$T1-container/prepare/w.dgxw ./versions/$T1-container/src/bin ./versions/$T1-container/src/install.sh ./versions/$T1-container/src/notes "
+	expect uni-list-not-through-a-link test -f "$R/elsewhere/dgxer"
+	expect uni-list-names-src named "$VC/src"
+	expect uni-list-names-prepare named "$VC/prepare"
+	expect uni-list-no-word-on-old silent "kept no list"
+fi
+# A changed command stays, also the second time. The list names it, so the rule for installs without one does not count.
+again
+echo mine >>"$VC/qwen4/bin/dgxer"
+for n in once twice; do
+	if real "uni-changed-command-$n" 0 --yes --uninstall; then
+		expect "uni-changed-command-$n-stays" test "$(tail -n 1 "$VC/qwen4/bin/dgxer" 2>/dev/null)" = mine
+		expect "uni-changed-command-$n-rest-gone" test "$(cd "$S" && find . ! -type d | sort | tr '\n' ' ')" = "./versions/$T1-container/INSTALLED.sha256 ./versions/$T1-container/qwen4/bin/dgxer "
+		expect "uni-changed-command-$n-named" named "$VC/qwen4"
+	fi
+done
+# Folders that are no install: another name, or a release's name without anything that an install leaves.
+again
+mkdir -p "$S/versions/archive" "$S/versions/v1.2/qwen4/bin" "$S/versions/v1.1-mine" && cp -a "$V1/qwen4" "$S/versions/archive/" && cp -a "$V1/qwen4" "$S/versions/v1.1-mine/"
+echo mine >"$S/versions/v1.2/qwen4/bin/dgxer"
+others=$(cd "$S/versions" && find archive v1.2 v1.1-mine ! -type d | sort)
+if real uni-no-install 0 --yes --uninstall; then
+	expect uni-no-install-stays test "$(cd "$S/versions" && find . ! -type d | sed 's#^\./##' | sort)" = "$others"
+	for d in archive v1.2 v1.1-mine; do expect "uni-no-install-names-$d" named "$S/versions/$d/qwen4"; done
+fi
+# A copy under a name that this script does not give stays whole. Its own second name for a folder moved aside goes.
+again
+for d in "$VC.old-archive" "$VC.old-1" "$VC.old-2"; do cp -a "$VC" "$d"; done
+cp -a "$V1/src" "$V1/src.old-archive"
+if real uni-copies 0 --yes --uninstall; then
+	for d in "$VC.old-archive" "$VC.old-1"; do expect "uni-copies-stay-${d##*.}" test -f "$d/INSTALLED.sha256" -a -f "$d/qwen4/bin/dgxer" -a -f "$d/src/install.sh"; done
+	expect uni-copies-tree-stays test -f "$V1/src.old-archive/README.md"
+	expect uni-copies-own-name-gone no_dir "$VC.old-2"
+	expect uni-copies-named named "$VC.old-archive/INSTALLED.sha256"
+fi
+# In the folder of an install that kept no list, a model's folder without the mark of a finished build is somebody's own.
+again
+mkdir -p "$V1/qwen4.old/bin" && echo mine >"$V1/qwen4.old/bin/dgxer"
+if real uni-unfinished-model 0 --yes --uninstall; then
+	expect uni-unfinished-model-stays test "$(cat "$V1/qwen4.old/bin/dgxer" 2>/dev/null)" = mine
+	expect uni-unfinished-model-named named "$V1/qwen4.old"
+	expect uni-unfinished-model-rest-gone test "$(find "$S" ! -type d)" = "$V1/qwen4.old/bin/dgxer"
+fi
+# A container install was never built here, so what looks like build output in it is somebody's own.
+again
+mkdir "$VC/.target-archive" && echo x >"$VC/.target-archive/CACHEDIR.TAG" && echo mine >"$VC/.target-archive/notes"
+cp -a "$VC/.target-archive" "$V1/.target-archive"
+if real uni-container-target 0 --yes --uninstall; then
+	for d in "$VC" "$V1"; do
+		expect "uni-container-target-stays-${d##*/}" test "$(cat "$d/.target-archive/notes" 2>/dev/null)" = mine
+		expect "uni-container-target-named-${d##*/}" named "$d/.target-archive"
+	done
+fi
+# A folder that nobody may look into: what is in it is not known to be gone, so the list stays until it is.
+if [ "$(id -u)" != 0 ]; then
+	again
+	echo mine >>"$VC/qwen4/bin/dgxer"
+	chmod 600 "$VC/qwen4/bin"
+	if real uni-closed-folder 0 --yes --uninstall; then
+		expect uni-closed-folder-keeps-the-list test -f "$VC/INSTALLED.sha256"
+		expect uni-closed-folder-named named "$VC/qwen4"
+	fi
+	chmod 755 "$VC/qwen4/bin"
+	if real uni-closed-folder-opened 0 --yes --uninstall; then
+		expect uni-closed-folder-opened-stays test "$(tail -n 1 "$VC/qwen4/bin/dgxer" 2>/dev/null)" = mine
+	fi
+	# The same in a source install, where a second list still marks the version as an install.
+	again
+	for m in qwen4 muse; do
+		(cd "$V1/$m" && find . -type f -exec sha256sum {} + >"$WORK/list" && mv "$WORK/list" INSTALLED.sha256)
+		echo mine >>"$V1/$m/bin/dgx-serve"
+	done
+	chmod 600 "$V1/qwen4/bin"
+	real uni-closed-model 0 --yes --uninstall || :
+	chmod 755 "$V1/qwen4/bin"
+	if real uni-closed-model-opened 0 --yes --uninstall; then
+		for m in qwen4 muse; do expect "uni-closed-model-opened-stays-$m" test "$(tail -n 1 "$V1/$m/bin/dgx-serve" 2>/dev/null)" = mine; done
+	fi
+	again
+	chmod 000 "$VC/src"
+	if real uni-closed-tree 0 --yes --uninstall; then expect uni-closed-tree-named named "$VC/src"; fi
+	chmod 755 "$VC/src" 2>/dev/null || :
+fi
+# A mark that is a pipe or a link is none, and nobody waits for it.
+again
+mkdir -p "$S/versions/v1.2/.stage-notes" "$S/versions/v1.3/qwen4/bin" && mkfifo "$S/versions/v1.2/.stage-notes/COMPLETE" "$S/versions/v1.2/KIND" "$S/versions/v1.2/IMAGE"
+echo mine >"$S/versions/v1.3/qwen4/bin/dgxer" && echo "v1.3 x" >"$R/mark" && ln -s "$R/mark" "$S/versions/v1.3/qwen4/COMPLETE"
+if (RUN="$(command -v timeout) 20 /bin/sh" real uni-odd-marks 0 --yes --uninstall); then
+	expect uni-odd-marks-stay test -p "$S/versions/v1.2/.stage-notes/COMPLETE" -a -f "$S/versions/v1.3/qwen4/bin/dgxer"
+	expect uni-odd-marks-rest-gone test ! -e "$V1" -a ! -e "$VC"
+fi
+# A file with the list's name that lies outside an install is named like any other.
+again
+mkdir "$S/versions/archive" && echo mine >"$S/versions/archive/INSTALLED.sha256"
+if real uni-foreign-list 0 --yes --uninstall; then
+	expect uni-foreign-list-named named "$S/versions/archive/INSTALLED.sha256"
+	expect uni-foreign-list-stays test "$(find "$S" ! -type d)" = "$S/versions/archive/INSTALLED.sha256"
+fi
+# Nothing goes through a link to a folder whose name differs from the right one by a line break at its end.
+again
+beside="$VC/src/bin
+"
+mv "$VC/src/bin" "$beside" && ln -s "$beside" "$VC/src/bin"
+if real uni-link-line-break 0 --yes --uninstall; then expect uni-link-line-break-stays test -f "$beside/dgxer"; fi
+# A "current" or "previous" that this script did not make is never replaced. What it points at stays as it was.
+for f in current previous; do
+	again
+	ln -sfn versions/v1.1 "$S/current"
+	rm -f "$S/$f" && echo mine >"$S/$f"
+	if real "uni-foreign-$f" 1 --container --version $T1; then
+		expect "uni-foreign-$f-stays" test "$(cat "$S/$f")" = mine
+		expect "uni-foreign-$f-says" says "$S/$f was not made by this script; move it away, then run again"
+	fi
+done
+again
+rm "$S/current" && echo mine >"$S/current"
+if real uni-foreign-rollback 1 --rollback; then
+	expect uni-foreign-rollback-stays test "$(cat "$S/current")" = mine
+	expect uni-foreign-rollback-previous is_link_to "$S/previous" versions/v1.1
+	expect uni-foreign-rollback-says says "$S/current was not made by this script"
+fi
+# A name with a line break in it ends too, and is shown on one line.
+again
+long=$(printf 'b%.0s' $(seq 200))
+echo mine >"$VC/src/a
+$long"
+if (RUN="$(command -v timeout) 20 /bin/sh" real uni-line-break 0 --yes --uninstall); then
+	expect uni-line-break-stays test -f "$VC/src/a
+$long"
+	expect uni-line-break-named named "$VC/src"
+fi
+echo mine >"$S/a
+$long"
+if (RUN="$(command -v timeout) 20 /bin/sh" real uni-line-break-above 0 --yes --uninstall); then expect uni-line-break-above-named named "$S/a?$long"; fi
+# An install of an earlier release has no list: its src stays, its command goes.
+again
+rm -f "$VC/INSTALLED.sha256"
+if real uni-no-list 0 --yes --uninstall; then
+	expect uni-no-list-src test -f "$VC/src/install.sh"
+	expect uni-no-list-named named "$VC/src"
+	expect uni-no-list-why says "kept no list"
+	expect uni-no-list-rest-gone test "$(ls -A "$VC")" = src
+fi
+# The folder of the install is a link to another disk.
+again
+mv "$S" "$R/disk" && ln -s "$R/disk" "$S" && echo mine >"$S/versions/v1.1/mine"
+if real uni-link 0 --yes --uninstall; then
+	expect uni-link-named named "$V1/mine"
+	expect uni-link-left test "$(find "$R/disk" ! -type d)" = "$R/disk/versions/v1.1/mine"
+fi
+# A change made while the question stands counts.
+if command -v script >/dev/null 2>&1; then
+	again
+	(
+		i=0
+		until grep -q '\[y/N\]' "$R/asked" 2>/dev/null || [ "$i" -ge 100 ]; do sleep 0.1; i=$((i + 1)); done
+		echo mine >"$V1/src/notes"
+		echo y
+		sleep 1
+	) | env -i HOME="$R/home" PATH="$R/path" STUB_LOG="$R/log" STUB_DOCKER=up "$(command -v script)" -qfec "/bin/sh $SCRIPT_C --uninstall" "$R/asked" >/dev/null 2>&1 || :
+	expect uni-late-change test "$(cat "$V1/src/notes" 2>/dev/null)" = mine -a ! -e "$V1/qwen4"
+fi
+# Installed again over an incomplete version: that folder is moved aside, never deleted.
+again
+rm "$VC/qwen4/COMPLETE"
+echo mine >"$VC/mine"
+if real uni-incomplete 0 --container --version $T1; then
+	expect uni-incomplete-kept test "$(cat "$VC.old/mine" 2>/dev/null)" = mine
+	expect uni-incomplete-says says "$VC.old"
+	expect uni-incomplete-new test -f "$VC/qwen4/COMPLETE" -a ! -e "$VC/mine"
+fi
+if real uni-incomplete-gone 0 --yes --uninstall; then expect uni-incomplete-gone-left test "$(find "$S" ! -type d)" = "$VC.old/mine"; fi
+SCRIPT=
+
 claims=$(grep -lE 'is installed in|^Next: |^Uninstalled|^Rolled back' "$GOLDEN"/ctr-dry-*.out || true)
 if [ -z "$claims" ]; then pass ctr-dry-claims-nothing; else bad ctr-dry-claims-nothing "a dry run speaks as if it had installed: $claims"; fi
 

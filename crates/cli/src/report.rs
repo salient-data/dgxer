@@ -459,6 +459,7 @@ mod tests {
             started: 100,
             container: Some(SECRET.into()),
             image_id: Some(SECRET.into()),
+            docker_options: Some(SECRET.into()),
             args: Some(vec![SECRET.into()]),
             cwd: Some(SECRET.into()),
             key_from: Some(SECRET.into()),

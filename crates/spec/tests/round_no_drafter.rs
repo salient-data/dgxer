@@ -100,7 +100,7 @@ fn single_rows_without_a_drafter() {
             for (lane, said) in said.iter_mut().enumerate() {
                 let toks = b.emitted(t, lane).expect("a ring entry");
                 rows += toks.len() as u32;
-                said.extend_from_slice(toks);
+                said.extend(toks);
             }
             assert_eq!(rows, on, "round {t}: one token for each lane that ran");
             on = next_on;

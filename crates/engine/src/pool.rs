@@ -8,17 +8,19 @@ use crate::{GDN_CONV, GDN_STATE, HIST, KV_ROW, Options, PAGE, RING};
 /// (`mtp`: the weights have one) and for the snapshots. The per-lane state is not in it.
 ///
 /// Engine::new does not call this. The tests below fail when the allocations there change.
+///
+/// Counted in 128 bits. A sum beyond 64 bits is given as the largest number: it must never come out small.
 pub fn pool_bytes(layer_types: &[LayerType], mtp: bool, opts: &Options) -> u64 {
-    let count = |kind: fn(&LayerType) -> bool| layer_types.iter().filter(|t| kind(t)).count() as u64;
+    let count = |kind: fn(&LayerType) -> bool| layer_types.iter().filter(|t| kind(t)).count() as u128;
     let nq = count(|t| matches!(t, LayerType::FullAttention));
     let ng = count(|t| matches!(t, LayerType::LinearAttention));
     let lanes = opts.lanes.max(1);
     let pages_per_lane = opts.max_ctx.div_ceil(PAGE) + 1;
-    let pages = opts.kv_pages.unwrap_or(lanes * pages_per_lane) as u64;
-    let n_snap = opts.snapshots as u64;
-    let (kv_elem, ix_elem) = (if opts.kv_fp8 { 1u64 } else { 2 }, if opts.ix_fp8 { 1u64 } else { 2 });
-    let (page, kv_row) = (PAGE as u64, KV_ROW as u64);
-    let (state, conv, ring, hist) = (GDN_STATE as u64, GDN_CONV as u64, RING as u64, HIST as u64);
+    let pages = opts.kv_pages.unwrap_or(lanes * pages_per_lane) as u128;
+    let n_snap = opts.snapshots as u128;
+    let (kv_elem, ix_elem) = (if opts.kv_fp8 { 1u128 } else { 2 }, if opts.ix_fp8 { 1u128 } else { 2 });
+    let (page, kv_row) = (PAGE as u128, KV_ROW as u128);
+    let (state, conv, ring, hist) = (GDN_STATE as u128, GDN_CONV as u128, RING as u128, HIST as u128);
     // One byte an element: the target layers' pages and their index keys.
     let kv = nq * pages * 2 * page * kv_row * kv_elem;
     let ck = nq * pages * 16 * 128 * ix_elem;
@@ -26,8 +28,8 @@ pub fn pool_bytes(layer_types: &[LayerType], mtp: bool, opts: &Options) -> u64 {
     let draft = if mtp { pages * 2 * page * kv_row + pages * 16 * 128 } else { 0 };
     let snapshots = n_snap * (ng * (state + conv) + nq * ring + hist + if mtp { ring } else { 0 });
     // Four bytes an element: the region list of a check of the cached state.
-    let lists = crate::insert_check::list_len(nq as usize, ng as usize, pages as usize, opts.snapshots) as u64;
-    kv + ck + 2 * (draft + snapshots) + 4 * lists
+    let lists = crate::insert_check::list_len(nq as usize, ng as usize, pages as usize, opts.snapshots) as u128;
+    u64::try_from(kv + ck + 2 * (draft + snapshots) + 4 * lists).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -81,6 +83,20 @@ mod tests {
         };
         let found: Vec<&str> = source.lines().map(str::trim).filter(sized_by_the_pool).collect();
         assert_eq!(found, ALLOCATIONS, "a buffer is sized by the pool or the snapshots: see pool_bytes");
+    }
+
+    /// Of any size: the sum never falls when the pool or the snapshots grow.
+    #[test]
+    fn a_sum_beyond_64_bits_is_the_largest_number() {
+        let layers = [LayerType::LinearAttention, LayerType::FullAttention];
+        let opts = Options { max_ctx: 4096, lanes: 2, kv_pages: Some(1000), snapshots: 4, ..Options::default() };
+        let sizes: Vec<usize> = (0..usize::BITS).map(|b| 1 << b).chain([usize::MAX]).collect();
+        let pools = sizes.iter().map(|p| pool_bytes(&layers, true, &Options { kv_pages: Some(*p), ..opts.clone() }));
+        let snapshots = sizes.iter().map(|s| pool_bytes(&layers, true, &Options { snapshots: *s, ..opts.clone() }));
+        for (what, bytes) in [("pages", pools.collect::<Vec<_>>()), ("snapshots", snapshots.collect())] {
+            assert!(bytes.is_sorted(), "{what}: {bytes:?}");
+            assert_eq!(bytes.last(), Some(&u64::MAX), "{what}");
+        }
     }
 
     #[test]

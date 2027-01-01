@@ -71,10 +71,11 @@
 #
 # The pack marker names the packer: "dgx-weights sha256:<sha>", the binary's own sha256 (native), or the one the image
 # labels dgxer.<model>.dgx-weights.sha256 (container), so a native and a container pack by the same binary agree and a
-# new image with the same packer does not repack. When the packer differs, the pack is still current if its content is
-# a released one: tools/weights/packs.tsv lists the sha256 of each released pack per preparation (fp4local, nvfp4,
-# qwen4, qwen4-bf16, qwen4-fp4local, muse). The existing pack is hashed once (about a minute per 20 GB); a listed sha keeps it
-# and rewrites the marker, anything else repacks. Packs are deterministic across packer builds (checked for v1.4: native packs equal the
+# new image with the same packer does not repack. Every run hashes a finished pack once (about a minute per 20 GB) before it
+# keeps it, and so it does with the PLE rows: size and header do not show damaged weights. A pack stays when its content is a released one
+# (tools/weights/packs.tsv lists the sha256 of each released pack per preparation: fp4local, nvfp4, qwen4, qwen4-bf16,
+# qwen4-fp4local, muse), or when the same packer made it and its sha256 is the one that the marker recorded then. Anything
+# else is packed again. Packs are deterministic across packer builds (checked for v1.4: native packs equal the
 # earlier container packs).
 #
 #   tools/prepare-weights.sh --out DIR [--checkpoint fp4local|nvfp4|qwen4|qwen4-fp4local|muse] [--hub SNAPSHOT_DIR]
@@ -149,6 +150,7 @@ SERVER_NAME="${SERVER_NAME:-dgxer-engine}"   # the v1.2 server container name, s
 PACKS="$ROOT/tools/weights/packs.tsv"   # released pack sha256 per preparation (see above)
 
 OUT="" HUB="" DHUB="" WANT_DREV="" IMAGE="${PREP_IMAGE:-}" SKIP_HUB_VERIFY=0 REDO="" JOBS=4 DRY=0 CHECKPOINT=fp4local WANT_REV="" DENSE=fp8 NATIVE=0 WEIGHTS_BIN=""
+MF=""   # another manifest for the helpers below (drafter_mf); never one from the environment
 COLD_ARGS=()   # extra dgx-weights cold arguments (--dense bf16: --dense-bf16-native)
 MIN_MEM_GIB="${MIN_MEM_GIB:-}"   # the pack step's MemAvailable floor (default: 90, and 4 for muse)
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -225,6 +227,7 @@ case "$CHECKPOINT" in
   *) echo "prepare-weights: --checkpoint takes fp4local, nvfp4, qwen4, qwen4-fp4local or muse, not '$CHECKPOINT'" >&2; exit 64 ;;
 esac
 MIN_MEM_GIB="${MIN_MEM_GIB:-90}"
+[[ "$MIN_MEM_GIB" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { echo "prepare-weights: MIN_MEM_GIB takes a whole number of GiB, not '$MIN_MEM_GIB'" >&2; exit 64; }
 has_step() { [[ " ${STEPS[*]} " == *" $1 "* ]]; }
 [[ -z "$DHUB$WANT_DREV" ]] || has_step drafter-pack || { echo "prepare-weights: --drafter-hub and --drafter-revision are for --checkpoint muse only" >&2; exit 64; }
 # PREP_KEY names the preparation in OUT/prepare/checkpoint: the checkpoint, or qwen4-bf16 for a BF16 dense pack.
@@ -348,7 +351,7 @@ dgxw_bytes() { local w; w=$(msize packed "$DGXW"); [[ "$w" == - ]] && w=$DGXW_ES
 drafter_mf() { local MF="$DMANIFEST"; "$@"; }
 ddgxw_bytes() { local w; w=$(drafter_mf msize packed "$DDGXW"); [[ "$w" == - ]] && w=$DDGXW_EST; echo "$w"; }
 # What belongs to a pack step: its file and the revision of the snapshot that it reads.
-pack_file() { if [[ "$1" == drafter-pack ]]; then echo "$DDGXW"; else echo "$DGXW"; fi; }
+pack_file() { case "$1" in drafter-pack) echo "$DDGXW" ;; ple) echo "$ROWS" ;; *) echo "$DGXW" ;; esac; }
 step_rev() { if [[ "$1" == drafter-* ]]; then echo "$DREV"; else echo "$REV"; fi; }
 
 # --- logging and step bookkeeping --------------------------------------------------------------------------------
@@ -404,17 +407,11 @@ outputs_ok() {
     drafter-pack) drafter_mf size_ok "$PK/$DDGXW" "$DDGXW" ;;
   esac
 }
-# pack_released FILE: the existing pack's sha256 is listed in packs.tsv for this preparation (PREP_KEY); prints the sha.
-pack_released() {
-  local want got
-  want="$(awk -F'\t' -v k="$PREP_KEY" -v f="$1" '$1 == k && $2 == f {print $3}' "$PACKS" 2>/dev/null)"
-  [[ -n "$want" ]] || return 1
-  got="$(sha256sum "$PK/$1" | cut -c1-64)"
-  grep -qx "$got" <<<"$want" && echo "$got"
-}
-# is_done STEP [quiet]: marked done, outputs present, and (pack only) made by the same packer or a released pack.
-# 2: only the hash can tell (quiet, or a dry run). A pack that is not a released one is hashed once in a run.
-NOT_RELEASED=""
+# pack_released FILE SHA: packs.tsv lists SHA for this pack of this preparation (PREP_KEY).
+pack_released() { awk -F'\t' -v k="$PREP_KEY" -v f="$1" -v s="$2" '$1 == k && $2 == f && $3 == s {n = 1} END {exit !n}' "$PACKS" 2>/dev/null; }
+# is_done STEP [quiet]: marked done, outputs present, and (a pack or the PLE rows) a content that is_done has hashed and
+# knows. 2, with quiet: only the hash can tell. Each of these files is hashed once in a run, and never in a dry run.
+PACK_KEPT="" PACK_REFUSED=""
 is_done() {
   local say=log sha; [[ "${2:-}" == quiet ]] && say=:
   [[ "$REDO" != "$1" && -f "$ST/$1.done" ]] || return 1
@@ -423,19 +420,30 @@ is_done() {
   [[ -n "$mrev" ]] || mrev="$(checkpoint_revs "$CHECKPOINT" | tail -1 | cut -d' ' -f1)"
   if [[ "$mrev" != "$(step_rev "$1")" ]]; then $say "step $1: done for revision $mrev, not $(step_rev "$1"); redoing it"; return 1; fi
   if ! outputs_ok "$1"; then $say "step $1: marked done but an output is missing or the wrong size; redoing it"; return 1; fi
-  if [[ "$1" == pack || "$1" == drafter-pack ]]; then
-    local had file; had="$(sed -n 's/^image //p' "$ST/$1.done")" file="$(pack_file "$1")"
-    # The same packer: v1.4 native markers wrote "native dgx-weights sha256:<sha>" for the same binary.
-    [[ "$had" == "$IMAGE_ID" || "native $IMAGE_ID" == "$had" ]] && return 0
-    [[ " $NOT_RELEASED " != *" $1 "* ]] || return 1
+  if [[ "$1" == pack || "$1" == drafter-pack || "$1" == ple ]]; then
+    [[ " $PACK_KEPT " != *" $1 "* ]] || return 0
+    [[ " $PACK_REFUSED " != *" $1 "* ]] || return 1
     [[ "${2:-}" == quiet ]] && return 2   # the plan (quiet) does not hash
-    if (( DRY )); then log "step $1: the marker names another packer ($had); a real run hashes the pack against $PACKS and keeps it if listed"; return 2; fi
-    log "step $1: the marker names another packer ($had; this run's: $IMAGE_ID); hashing the pack against $PACKS"
-    if sha="$(pack_released "$file")"; then
-      log "step $1: $file is the released pack ($sha, listed in packs.tsv for $PREP_KEY): kept; the marker now names this packer"
-      mark "$1" "sha256 $sha"; return 0
+    local had file made="" size; had="$(sed -n 's/^image //p' "$ST/$1.done")" file="$(pack_file "$1")"
+    # The same packer: v1.4 native markers wrote "native dgx-weights sha256:<sha>" for the same binary. The rows come from a
+    # script and not from the packer.
+    if [[ "$1" == ple || "$had" == "$IMAGE_ID" || "native $IMAGE_ID" == "$had" ]]; then made="$(sed -n 's/^sha256 //p' "$ST/$1.done")"
+    else log "step $1: the marker names another packer ($had; this run's: $IMAGE_ID)"; fi
+    if (( DRY )); then log "step $1: a real run hashes the packed file $file and keeps it if its content is known"; return 0; fi
+    size="$(fsize "$PK/$file")"
+    log "step $1: hashing the packed file $file before it is used again: $(gib "$size"), about $(( size / 20000000000 + 1 )) min"
+    sha="$(sha256sum < "$PK/$file" | cut -c1-64)" || sha=unreadable
+    if pack_released "$file" "$sha"; then
+      log "step $1: $file is the released pack ($sha, listed in packs.tsv for $PREP_KEY): kept"
+    elif [[ "$sha" == "$made" || ( "$1" == ple && "$sha" == "$(msha packed "$file")" ) ]]; then
+      log "step $1: $file is as it was written ($sha): kept"
+    else
+      PACK_REFUSED+=" $1"
+      log "step $1: $file has the sha256 $sha, which is not a released one${made:+ and not the $made that was written}; redoing it"; return 1
     fi
-    NOT_RELEASED+=" $1"; $say "step $1: $file is not a released pack for $PREP_KEY (packs.tsv); redoing it"; return 1
+    PACK_KEPT+=" $1"
+    [[ "$sha" == "$made" ]] || mark "$1" "sha256 $sha"   # it now names this packer
+    return 0
   fi
 }
 
@@ -533,7 +541,7 @@ need=0
 if has_step decode; then
   is_done decode quiet || need=$(( need + $(mf decoded | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$DEC/$p")" == "$s" ]] || echo "$s"; done | sum_sizes) ))
 fi
-if has_step ple; then is_done ple quiet || need=$(( need + $(msize packed "$ROWS") )); fi
+if has_step ple; then plan_pack ple "$(msize packed "$ROWS")"; fi
 if has_step tokenizer; then is_done tokenizer quiet || need=$(( need + $(mf tokenizer | cut -f3 | sum_sizes) )); fi
 plan_pack pack "$(dgxw_bytes)"
 if has_step drafter-pack; then drafter_mf plan_pack drafter-pack "$(ddgxw_bytes)"; fi

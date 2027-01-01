@@ -1,5 +1,5 @@
 dry run: nothing will be changed
-would ask: Remove <W>/home/.local/share/dgxer and its links in <W>/home/.local/bin? [y/N]
+would ask: Remove what this script installed in <W>/home/.local/share/dgxer, and its links in <W>/home/.local/bin? [y/N]
 would run: rm -f <W>/home/.local/bin/dgx-serve
 would run: rm -f <W>/home/.local/bin/dgx-serve-cuda
 would run: rm -f <W>/home/.local/bin/dgx-serve-cuda-qwen38
@@ -9,6 +9,26 @@ would run: rm -f <W>/home/.local/bin/dgx-serve-qwen4
 would run: rm -f <W>/home/.local/bin/dgx-weights
 would run: rm -f <W>/home/.local/bin/dgx-weights-qwen38
 would run: rm -f <W>/home/.local/bin/dgx-weights-qwen4
-would run: rm -rf <W>/home/.local/share/dgxer
+would run: rm -rf <W>/home/.local/share/dgxer/current
+would run: rm -rf <W>/home/.local/share/dgxer/previous
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen4/bin/dgx-serve
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen4/bin/dgx-serve-cuda
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen4/bin/dgx-weights
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen4/COMPLETE
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen38/bin/dgx-serve
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen38/bin/dgx-serve-cuda
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen38/bin/dgx-weights
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1/qwen38/COMPLETE
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen4/bin/dgx-serve
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen4/bin/dgx-serve-cuda
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen4/bin/dgx-weights
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen4/COMPLETE
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen38/bin/dgx-serve
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen38/bin/dgx-serve-cuda
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen38/bin/dgx-weights
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v1.1.1/qwen38/COMPLETE
+<W>/home/.local/share/dgxer stays: it holds what this script did not write, or what was changed since. Delete it when you no longer need it:
+<W>/home/.local/share/dgxer/versions/v1.1.1/src
+<W>/home/.local/share/dgxer/versions/v1.1/src
 Dry run finished; nothing was removed.
 rc=0

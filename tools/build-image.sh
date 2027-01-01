@@ -68,7 +68,8 @@ CACHE_FLAGS=(); [[ -z "$NAMED" ]] || CACHE_FLAGS=(--no-cache)
 # BUILD_FLAGS_ONLY=1: print the docker build flags this run would use, and build nothing (tools/tests/test_build_image.sh).
 if [[ -n "${BUILD_FLAGS_ONLY:-}" ]]; then echo "tag $TAG release ${RELEASE:-none} base ${BASE%%@*} flags --progress=plain ${CACHE_FLAGS[*]}"; exit 0; fi
 
-# A release image holds what its commit holds. Asked before the build and again behind it, which takes minutes.
+# A release image holds what its commit holds. Asked before the build, behind it, which takes minutes, and once more when
+# the files of the folder are copied.
 HEAD_AT_START="$(git rev-parse HEAD 2>/dev/null || true)"
 release_is_the_commit() {
   [[ -n "$NAMED" ]] || return 0
@@ -188,6 +189,8 @@ EOF
 printf '{"release": "%s", "commit": "%s", "tree": "%s", "built_utc": "%s", "base": "%s", "models": "%s"}\n' \
   "$RELEASE" "$COMMIT" "$TREE" "$BUILT" "$BASE" "${MODELS[*]}" > "$O/build-info.json"
 
+release_is_the_commit
+
 # 4. Labels and the docker build.
 LABELS=(
   "org.opencontainers.image.title=dgxer"
@@ -229,6 +232,8 @@ fi
 chmod -R u=rwX,go=rX "$O"   # not the umask of whoever builds
 LARGS=()
 for l in "${LABELS[@]}"; do LARGS+=(--label "$l"); done
+# The layer check below asks Docker for the base image by name. A build alone does not leave it there.
+docker image inspect "$BASE" >/dev/null 2>&1 || docker pull "$BASE"
 docker build --progress=plain "${CACHE_FLAGS[@]}" --target image -f docker/dgxer.Dockerfile "${LARGS[@]}" -t "$TAG" "$CTX" 2>&1
 
 # 5. Checks on the image, without starting it (runc, GPU hidden: nothing runs, but no runtime hook is involved either).

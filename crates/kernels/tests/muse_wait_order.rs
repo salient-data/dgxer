@@ -22,6 +22,8 @@ struct Kernel {
     name: String,
     /// Address and text of each instruction, without its predicate.
     ops: Vec<(u64, String)>,
+    /// The addresses of those that have a predicate, so the kernel may skip them.
+    maybe: Vec<u64>,
 }
 
 fn word(op: &str) -> &str {
@@ -37,13 +39,16 @@ fn kernels(sass: &str) -> Vec<Kernel> {
     let mut list: Vec<Kernel> = Vec::new();
     for line in sass.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix("Function :") {
-            list.push(Kernel { name: name.trim().to_string(), ops: Vec::new() });
+            list.push(Kernel { name: name.trim().to_string(), ops: Vec::new(), maybe: Vec::new() });
             continue;
         }
         let Some((at, rest)) = line.strip_prefix("/*").and_then(|l| l.split_once("*/")) else { continue };
         let (Ok(at), Some((text, _)), Some(k)) = (u64::from_str_radix(at, 16), rest.split_once(';'), list.last_mut()) else { continue };
         let text = text.trim();
         let op = if text.starts_with('@') { text.split_once(char::is_whitespace).map_or("", |(_, o)| o.trim()) } else { text };
+        if text.starts_with('@') {
+            k.maybe.push(at);
+        }
         k.ops.push((at, op.to_string()));
     }
     list
@@ -61,6 +66,17 @@ impl Kernel {
         list
     }
 
+    /// Whether the kernel can go past the wait at `wait` without it: the wait or its call has a predicate, a branch above it leads behind it, or a branch
+    /// above it does not say where it leads.
+    fn passes(&self, wait: u64) -> bool {
+        let round = |(at, o): &(u64, String)| {
+            *at < wait && (["BRX", "JMX"].contains(&word(o)) || ["BRA", "JMP"].contains(&word(o)) && hex(o).is_none_or(|to| to > wait))
+        };
+        // In a subroutine the wait has an address of its own.
+        let own = self.ops.iter().filter(|(_, o)| word(o) == "ACQBULK").any(|(at, _)| self.maybe.contains(at));
+        own || self.maybe.contains(&wait) || self.ops.iter().any(round)
+    }
+
     fn reads(&self) -> impl Iterator<Item = &(u64, String)> {
         self.ops.iter().filter(|(_, o)| ["LDG", "LD", "LDGSTS", "ATOMG", "ATOM", "SULD", "TLD"].contains(&word(o)))
     }
@@ -72,6 +88,9 @@ impl Kernel {
             let listed = waits.is_empty() && NO_WAIT.iter().any(|n| self.name.starts_with(n));
             return (!listed).then(|| format!("{}: {} waits", self.name, waits.len()));
         };
+        if self.passes(wait) {
+            return Some(format!("{}: the wait can be skipped", self.name));
+        }
         let early: Vec<&str> = self.reads().filter(|r| r.0 < wait).map(|r| r.1.as_str()).collect();
         if !self.name.starts_with("muse_gemv") {
             return early.first().map(|o| format!("{}: {} reads above the wait, the first: {o}", self.name, early.len()));
@@ -136,6 +155,13 @@ fn a_read_moved_above_the_wait_is_found() {
     assert!(gemv(&changed(4, "NOP")).unwrap().contains("does not see them"));
     assert!(gemv(&changed(7, "NOP")).unwrap().contains("0 waits"));
     assert!(gemv(&changed(5, "CALL.REL.NOINC 0x70")).unwrap().contains("2 waits"));
+    // A wait that the kernel may skip is none: its call, the wait itself, and a branch around the call.
+    for (i, o) in [(3, "@P0 CALL.REL.NOINC 0x70"), (7, "@!P1 ACQBULK"), (0, "@P0 BRA 0x40"), (0, "BRX R2 -0x10")] {
+        assert!(gemv(&changed(i, o)).unwrap().contains("can be skipped"), "{o}");
+    }
+    assert!(sass("sample_prep", &["@P0 ACQBULK", LOAD]).fault().unwrap().contains("can be skipped"));
+    // A branch that stays above the wait skips nothing.
+    assert_eq!(sass("sample_prep", &["@P0 BRA 0x10", "NOP", "ACQBULK", LOAD]).fault(), None);
     // Every other kernel: nothing at all above the wait, copies included.
     assert_eq!(sass("sample_prep", &["LDC.64 R2, c[0x0][0x388]", "ACQBULK", LOAD]).fault(), None);
     assert!(sass("sample_prep", &[LOAD, "ACQBULK"]).fault().unwrap().contains("above the wait"));

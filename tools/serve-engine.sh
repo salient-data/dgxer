@@ -13,7 +13,7 @@
 # Variables:
 #   IMAGE       the release image dgxer:<release>  (required; tools/build-image.sh). The model's server is
 #               /opt/dgxer/<model>/dgx-serve-cuda in it, the model following from MODEL_REV
-#   ENGINE      mock | cuda                          (default mock; cuda serves the model)
+#   ENGINE      cuda | mock  (required). cuda serves the model. mock is for tests of a client: it repeats the prompt
 #   PACKED      packed weight file (.dgxw), ENGINE=cuda only (weights.env sets it)
 #   MOCK        echo | echo-eos                      (default echo)
 #   MOCK_DELAY_MS                                    (default 5)
@@ -32,7 +32,7 @@
 #               tools/prepare-weights.sh writes, which points at the decoded copy)
 #   MODEL_REV   snapshot revision                   (default 3c1a551a78413644741ed0057952b51e4d9df940)
 #   MODEL_NAME  the served model name (--model; GET /v1/models lists it). Default: qwen4-35b-nvidia for a Qwen4
-#               checkpoint's MODEL_REV, otherwise qwen3.8-flash-next
+#               checkpoint's MODEL_REV, mock-echo for ENGINE=mock, otherwise qwen3.8-flash-next
 #   TOKENIZER, CHAT_TEMPLATE  ENGINE=cuda only, optional: a tokenizer.json and a chat template (host files),
 #               each mounted read-only and passed as --tokenizer and --chat-template. The weights.env of
 #               prepare-weights.sh --checkpoint qwen4 sets both. Unset: the server reads the checkpoint's own.
@@ -55,7 +55,7 @@
 set -euo pipefail
 
 IMAGE="${IMAGE:?IMAGE is required (tools/build-image.sh prints one)}"
-ENGINE="${ENGINE:-mock}"
+ENGINE="${ENGINE:?ENGINE is required: cuda serves the model, mock only repeats the prompt, for tests of a client}"
 PACKED="${PACKED:-}"
 MOCK="${MOCK:-echo}"
 MOCK_DELAY_MS="${MOCK_DELAY_MS:-5}"
@@ -82,11 +82,14 @@ PACKED="${PACKED:+$(realpath -ms "$PACKED")}"
 # The Qwen4 checkpoints: NVFP4 (00b1f612, 8e5a3e90) and FP4-Local (fffdb878). Every other revision is Qwen3.8.
 case "$MODEL_REV" in
   00b1f612ea8c24739c2fc38d010d92ce54349e22|8e5a3e908c39c939720386f56dccabdcc4da79d1|fffdb878884da620f04712f9f7c787ef8c5cd546)
-    MODEL_NAME="${MODEL_NAME:-qwen4-35b-nvidia}"; FAMILY=qwen4 ;;
+    NAMED=qwen4-35b-nvidia; FAMILY=qwen4 ;;
   10be8b0abc62ea899ac715f7d9ad29517b203604)
     echo "ERROR: this script does not serve Muse Glimmer: start it with dgxer start --recipe muse-nvfp4" >&2; exit 3 ;;
-  *) MODEL_NAME="${MODEL_NAME:-qwen3.8-flash-next}"; FAMILY=qwen38 ;;
+  *) NAMED=qwen3.8-flash-next; FAMILY=qwen38 ;;
 esac
+# A client must not take the mock for the model.
+[[ "$ENGINE" != mock ]] || NAMED=mock-echo
+MODEL_NAME="${MODEL_NAME:-$NAMED}"
 ARGS=(--host "$BIND_HOST" --port "$PORT" --checkpoint "/hfrepo/snapshots/$MODEL_REV"
       --model "$MODEL_NAME" --max-model-len "$MAXLEN")
 # Hardened as `dgxer start --backend container` runs it: a read-only root with a small /tmp in memory, no
@@ -154,11 +157,13 @@ echo "container  : $NAME"
 if [[ -n "${API_KEY_FILE:-}" ]]; then echo "api key    : required (file $API_KEY_FILE)"; else echo "api key    : none"; fi
 if [[ -n "${DRY_RUN:-}" ]]; then printf '%q ' "${DOCKER[@]}"; echo; exit 0; fi
 
-if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
+[[ "$NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo "ERROR: NAME=$NAME is no name for a container" >&2; exit 2; }
+if docker ps --format '{{.Names}}' | grep -qxF -- "$NAME"; then
   echo "ERROR: $NAME is already running; stop it first (docker rm -f $NAME)" >&2; exit 2
 fi
-# A stopped container of that name goes only if it is dgxer's own; by its id, so that no other one goes.
-old="$(docker ps -a --no-trunc --filter "name=^/$NAME\$" --format '{{.ID}} {{.Label "dgxer.run"}}')" || { echo "ERROR: docker ps failed" >&2; exit 2; }
+# A stopped container of that name goes only if it is dgxer's own; by its id, so that no other one goes. The filter
+# is a pattern, in which a dot stands for any character.
+old="$(docker ps -a --no-trunc --filter "name=^/${NAME//./\\.}\$" --format '{{.ID}} {{.Label "dgxer.run"}}')" || { echo "ERROR: docker ps failed" >&2; exit 2; }
 if [[ -n "$old" && -z "${old#* }" ]]; then
   echo "ERROR: a stopped container named $NAME exists and is not dgxer's (it has no label dgxer.run); remove or rename it, or set NAME" >&2; exit 2
 fi
@@ -181,5 +186,5 @@ fi
 [[ -z "$old" ]] || docker rm "${old%% *}" >/dev/null
 "${DOCKER[@]}" >/dev/null
 sleep 1
-docker ps --format '{{.Names}} {{.Status}}' | grep "^$NAME " || { docker logs "$NAME" 2>&1 | tail -20; exit 1; }
+docker ps --format '{{.Names}} {{.Status}}' | awk -v n="$NAME" '"x" $1 == "x" n { print; runs = 1 } END { exit !runs }' || { docker logs "$NAME" 2>&1 | tail -20; exit 1; }
 echo "started; ready when http://$BIND_HOST:$PORT/health answers (docker logs -f $NAME)"

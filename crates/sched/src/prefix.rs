@@ -193,14 +193,21 @@ impl PrefixCache {
 
     /// The block snapshots where the text ends that a cached prompt and one of `prompts` share, before each goes on in
     /// its own way. The cache alone knows a fork only when both prompts are in it.
+    ///
+    /// `prompts` are the running ones. Two of them that leave the cached prompts at one block are new sessions with one
+    /// beginning, also when the first took the cached prompt for an earlier state of its own session
+    /// ([`note_sides`](Self::note_sides)): an edited session sends one prompt at a time.
     pub(crate) fn ends_shared_with(&self, prompts: &[Vec<u32>]) -> HashSet<usize> {
-        let end = |p: &Vec<u32>| {
+        // The last block that cached prompts share with this one, and the last snapshot up to there.
+        let leaves = |p: &Vec<u32>| {
             let path = self.walk(p);
             let known = path.iter().take_while(|&&i| self.node(i).prompt).count();
-            let goes_on = known > 0 && known < p.len() / BLOCK && self.node(path[known - 1]).prompt_children > 0;
-            path[..if goes_on { known } else { 0 }].iter().rev().copied().find(|&i| self.node(i).snap.is_some())
+            let end = path[..known].iter().rev().copied().find(|&i| self.node(i).snap.is_some())?;
+            (known < p.len() / BLOCK).then(|| (path[known - 1], end))
         };
-        prompts.iter().filter_map(end).collect()
+        let all: Vec<(usize, usize)> = prompts.iter().filter_map(leaves).collect();
+        let shared = |at: usize| self.node(at).prompt_children > 0 || all.iter().filter(|a| a.0 == at).count() > 1;
+        all.iter().filter(|a| shared(a.0)).map(|a| a.1).collect()
     }
 
     /// The longest cached path of full blocks of `tokens`.
@@ -820,13 +827,14 @@ impl PrefixCache {
     /// ([`loss`](Self::loss)) plus the cache's level when the snapshot entered or was last restored. The level rises to
     /// each price paid, so a snapshot that nobody uses gets cheaper compared with new ones, and none stays for ever.
     ///
-    /// A snapshot that a running request copies counts as its session's, but is never dropped: that frees no slot.
+    /// A snapshot that a running request copies counts as its session's, but is never dropped: that frees no slot. The
+    /// block snapshots `spare` ([`ends_shared_with`](Self::ends_shared_with)) belong to no session and stay.
     /// False if no holder can go.
-    pub fn evict_protected(&mut self, keep: usize, own: &[u32], taken: usize, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
+    pub fn evict_protected(&mut self, keep: usize, own: &[u32], taken: usize, spare: &HashSet<usize>, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
         let trunk = self.trunk();
         let me = self.session_at(own, &trunk);
         let (mut mine, mut others) = (Vec::new(), Vec::new());
-        for h in self.holders() {
+        for h in self.holders().into_iter().filter(|h| h.3.is_some() || !spare.contains(&h.2)) {
             match self.session_of(h.2, &trunk) {
                 Some(s) if Some(s) == me => mine.push(h),
                 Some(_) => others.push(h),

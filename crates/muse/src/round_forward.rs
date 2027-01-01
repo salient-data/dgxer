@@ -29,7 +29,7 @@ use dgx_kernels::muse::{self as m, draft as k};
 use dgx_kernels::names;
 use dgx_ple::NgramHasher;
 use dgx_spec::driver::RoundDriver;
-use dgx_spec::round::{CopyTuning, EXACT_ROWS, LERR_NONFINITE, LaneOp, MAX_ROWS, MAX_SEQ, NextRound, OP_CONSTRAINED, OP_START, OP_STOP, RoundBufs, RoundState, RowTiers, STOP_IDS, mask_words, round_slot};
+use dgx_spec::round::{CopyTuning, EXACT_ROWS, LaneOp, MAX_ROWS, MAX_SEQ, NextRound, OP_CONSTRAINED, OP_START, OP_STOP, RoundBufs, RoundState, RowTiers, STOP_IDS, mask_words, round_slot};
 use dgx_spec::sample::SampleSeq;
 
 pub use dgx_engine::round_forward::{BatchDraft, LaneEvents, ROUND_WATCHDOG_LONG_S, ROUND_WATCHDOG_S, ROUNDS_QUEUED};
@@ -85,6 +85,14 @@ impl Inputs {
 /// The most rows of a round: one for each lane and one for each draft, at most as many as the kernels take. `round_lanes` cuts drafts to fit.
 pub fn most_rows(lanes: usize, depth: u32) -> usize {
     (lanes * (1 + depth as usize)).min(m::GEMV_ROWS)
+}
+
+/// The last token of a lane's text, which the first round takes in. The kernels read the embedding at its row without a check of their own.
+fn last_of(tokens: &[u32]) -> Result<i32> {
+    match tokens.last() {
+        Some(&t) if (t as usize) < VOCAB => Ok(t as i32),
+        t => Err(Error::Other(format!("a start with the last token {t:?}, allowed are 0 to {}", VOCAB - 1))),
+    }
 }
 
 /// The settings of a round. `RoundBufs::new` takes some of them from the environment, for the drafts of the Qwen models; none of those is for a Muse round,
@@ -201,7 +209,7 @@ impl MultiRound {
             },
             &mut |s, r| {
                 if r > 0 {
-                    decode.set_round(r, tokens, on.clone());
+                    note(decode.set_round(r, tokens, on.clone()));
                     note(decode.run(s, plan));
                     if let Some(d) = keep_after {
                         note(decode.draft_keys(s, d));
@@ -269,7 +277,7 @@ impl MultiRound {
     /// The first half of [`start`](Self::start): the op, which waits for its gate. Apart for the test programs.
     pub fn post_start(&mut self, eng: &Engine, lane: usize, tokens: &[u32], params: SampleSeq) -> Result<u32> {
         assert!(lane < self.lanes && !tokens.is_empty(), "a start of lane {lane} with {} tokens", tokens.len());
-        let n = tokens.len();
+        let (n, last_token) = (tokens.len(), last_of(tokens)?);
         eng.tables.check(lane, Seq { row: 0, rows: 1, pos: n - 1 }, eng.opts.max_ctx)?;
         // The mask of a lane under a grammar is an old one until the host publishes the first.
         // SAFETY: an aligned word of mapped memory that the device only reads.
@@ -281,7 +289,7 @@ impl MultiRound {
             ple_slot: lane as u32,
             page_row: lane as u32,
             len: (n - 1) as u32,
-            last_token: tokens[n - 1] as i32,
+            last_token,
             cap: 0,
             top_k: params.top_k,
             temperature: params.temperature,
@@ -448,7 +456,7 @@ impl MultiRound {
             self.error_logged = error;
             eprintln!("MultiRound: device error bits {error:#x} (round rows outside the captured graph); the rounds' output is invalid");
         }
-        let lane_error = std::mem::take(&mut self.driver.nonfinite).into_iter().map(|lane| (lane, LERR_NONFINITE)).collect();
+        let lane_error = std::mem::take(&mut self.driver.failed);
         LaneEvents { tokens, applied: self.applied, rounds: done, logprobs, error, lane_error }
     }
 
@@ -467,7 +475,7 @@ impl MultiRound {
     pub fn reset_round_errors(&mut self, eng: &mut Engine) -> Result<()> {
         self.put_error(eng, 0)?;
         eng.sync_bounded(std::time::Duration::from_secs(30))?;
-        self.driver.nonfinite.clear();
+        self.driver.failed.clear();
         (self.driver.error, self.error_logged) = (0, 0);
         Ok(())
     }
@@ -538,6 +546,17 @@ mod tests {
             let (n, rows) = (k::places(l), most_rows(l, k::DRAFTS as u32));
             assert!(l * (1 + n) >= rows && (l < 5 || l * n <= 64), "{l} sessions");
         }
+    }
+
+    #[test]
+    fn a_start_takes_only_a_token_of_the_vocabulary() {
+        assert_eq!([0, VOCAB as u32 - 1].map(|t| last_of(&[7, t]).unwrap()), [0, VOCAB as i32 - 1]);
+        for t in [VOCAB as u32, 1 << 31, u32::MAX] {
+            assert!(last_of(&[7, t]).unwrap_err().to_string().contains(&t.to_string()), "{t}");
+        }
+        assert!(last_of(&[]).is_err());
+        // Only the last one goes to the device.
+        assert!(last_of(&[u32::MAX, 7]).is_ok());
     }
 
     /// Settings of the Qwen models' drafts change nothing in the host's side of a Muse round. The device's side needs a GPU: `muse_check8`.

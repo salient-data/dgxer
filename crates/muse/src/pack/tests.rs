@@ -31,7 +31,7 @@ fn made_up() -> Vec<T> {
     let mut add = |name: String, dtype, shape: &[usize], bytes| all.push(T { name, dtype, shape: shape.to_vec(), bytes });
     let mut matrix = |name: String, rows: usize, k: usize, global: f32, shape: &[usize]| {
         add(format!("{name}.weight"), "U8", &[rows, k / 2], random(rows * k / 2));
-        add(format!("{name}.weight_scale"), "F8_E4M3", &[rows, k / 16], random(rows * k / 16));
+        add(format!("{name}.weight_scale"), "F8_E4M3", &[rows, k / 16], random(rows * k / 16).iter().map(|b| b % 0x7F).collect());
         add(format!("{name}.weight_scale_2"), "F32", shape, global.to_le_bytes().to_vec());
     };
     let (h, i, q, v) = (256, 384, 128, 32);
@@ -188,6 +188,24 @@ fn a_repeat_finds_every_changed_byte() {
     assert!(p.check(&c.index, &path, 4).is_err());
 }
 
+/// A tiled entry and the embedding, which is copied in rows: neither takes a scale that is no positive number.
+#[test]
+fn a_damaged_block_scale_is_refused() {
+    for (i, name) in ["layers.1.mlp.down_proj.weight_scale", "embed_tokens.weight_scale"].into_iter().enumerate() {
+        for (j, byte) in [0x7E, 0x7F, 0x80, 0xFF].into_iter().enumerate() {
+            let mut all = made_up();
+            let t = all.iter_mut().find(|t| t.name.ends_with(name)).unwrap();
+            *t.bytes.last_mut().unwrap() = byte;
+            let c = save(&format!("damaged-{i}-{j}"), &all);
+            let done = plan(&c.index, &Z).unwrap().write(&c.index, &c.root.join("a.dgxw"), 3).map_err(|e| e.to_string());
+            match byte {
+                0x7E => assert_eq!(done, Ok(())),
+                _ => assert!(done.as_ref().is_err_and(|e| e.contains(&format!("is {byte:#04x}"))), "{name}, {byte:#x}: {done:?}"),
+            }
+        }
+    }
+}
+
 /// A checkpoint that the file cannot hold as it is, is refused by the tensor's name.
 #[test]
 fn a_checkpoint_of_another_form_is_refused() {
@@ -265,6 +283,36 @@ fn a_stopped_run_leaves_no_half_file() {
     assert!(p.write(&c.index, &path, 4).is_err());
     assert_eq!(files(), 2, "the folder and the earlier file");
     p.check_header(&path).unwrap();
+}
+
+/// While one packer writes, a second one for the same file is refused, and the first one's file stays whole.
+#[test]
+fn a_second_writer_is_refused() {
+    let c = save("two-writers", &made_up());
+    let p = plan(&c.index, &Z).unwrap();
+    let path = c.root.join("a.dgxw");
+    let mut second = None;
+    let fill = |e: &Entry, out: &mut [u8]| {
+        out.fill(7);
+        if e.name == "L1.norms" {
+            second = Some(p.write(&c.index, &path, 1).unwrap_err().to_string());
+        }
+        Ok(())
+    };
+    dgxw::write_host(&p.manifest, "0123abcd", &path, fill).unwrap();
+    let second = second.unwrap();
+    assert!(second.contains("a.dgxw.part") && second.contains("another process writes this file"), "{second}");
+    let sevens = |_: &Entry, out: &mut [u8]| {
+        out.fill(7);
+        Ok(())
+    };
+    dgxw::check_host(&p.manifest, "0123abcd", &path, sevens).unwrap();
+    assert_eq!(std::fs::read_dir(&c.root).unwrap().count(), 2, "the checkpoint's folder and the file");
+    // What a killed writer left behind is no hindrance: its lock ended with it.
+    std::fs::write(c.root.join("a.dgxw.part"), vec![9; 3 << 20]).unwrap();
+    p.write(&c.index, &path, 1).unwrap();
+    p.check(&c.index, &path, 1).unwrap();
+    assert_eq!(std::fs::read_dir(&c.root).unwrap().count(), 2);
 }
 
 /// The released checkpoint has a place for every text tensor, and the file is as large as they are.

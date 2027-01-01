@@ -105,7 +105,10 @@ fn main() -> anyhow::Result<()> {
     let cfg = config::resolve(&args, &|k: &str| std::env::var(k).ok(), &|p: &std::path::Path| std::fs::read_to_string(p))?;
     if cfg.print {
         print!("{}", cfg.table());
-        return Ok(());
+        // With --check-memory too, its lines follow: dgxer start asks both in one run.
+        if !cfg.check_memory {
+            return Ok(());
+        }
     }
     config::check_qwen4_dense_precision(cfg.str("qwen4_dense_precision"), dgx_shapes::IS_QWEN4).map_err(|e| anyhow::anyhow!(e))?;
     // SAFETY: no other thread exists yet (no runtime, no worker, no reader), so writing the environment races
@@ -247,14 +250,19 @@ fn main() -> anyhow::Result<()> {
     // logits fails startup. The sampled vocabulary (dgx_server::sampled_vocab): the real one without the reserved ids at
     // its end. The engine stores -inf in logit columns at or above it, and the host sampler (--no-spec) never chooses or
     // reports an id at or above it.
-    let (rv, sampled) = {
+    // The memory of a start does not depend on them, and reading the file takes half a second: --check-memory leaves it out.
+    let (rv, sampled) = if cfg.check_memory {
+        (dgx_engine::VOCAB, dgx_engine::VOCAB)
+    } else {
         let p = files.tokenizer_path(&ckpt);
         let tok = dgx_server::tokenizer::Tokenizer::from_file(&p)?;
         (dgx_server::real_vocab(&tok, &p)?, dgx_server::sampled_vocab(&tok))
     };
     anyhow::ensure!(sampled > 0, "the tokenizer defines reserved ids only");
     wc.real_vocab = sampled;
-    eprintln!("dgx-serve-cuda: real vocab {rv} of {} padded", dgx_engine::VOCAB);
+    if !cfg.check_memory {
+        eprintln!("dgx-serve-cuda: real vocab {rv} of {} padded", dgx_engine::VOCAB);
+    }
     if sampled < rv {
         eprintln!("dgx-serve-cuda: sampled vocab {sampled}: the {} reserved ids above it are never sampled", rv - sampled);
     }
@@ -287,7 +295,8 @@ fn main() -> anyhow::Result<()> {
         // The number the start check below turns on, from the same settings, before anything is loaded, and what that
         // check would say now if it refused.
         #[cfg(not(dgx_muse))]
-        if let Some(sum) = dgx_serving::start_memory::examine(&vision, &ckpt, &packed, &opts, wc.pass_rows, STEP_ROWS)? {
+        {
+            let sum = dgx_serving::start_memory::examine(&vision, &ckpt, &packed, &opts, wc.pass_rows, STEP_ROWS)?;
             println!("memory_needed_bytes = {}", sum.needed);
             for (part, bytes) in sum.parts {
                 println!("memory_part_{part} = {bytes}");
@@ -297,6 +306,9 @@ fn main() -> anyhow::Result<()> {
             println!("memory_page_tokens = {}", dgx_engine::PAGE);
             for line in sum.refusal.iter().flat_map(|text| text.lines()) {
                 println!("memory_refusal = {line}");
+            }
+            for line in sum.note.iter().flat_map(|text| text.lines()) {
+                println!("memory_note = {line}");
             }
         }
         return Ok(());
@@ -312,8 +324,8 @@ fn main() -> anyhow::Result<()> {
     let pass_rows = wc.pass_rows;
     let engine = CudaEngine::start_with_tower(
         move || {
-            // With image input on, before anything is loaded or allocated: the pool, the tower, the engine's other
-            // buffers and the pictures must fit too.
+            // Before anything is loaded or allocated: the pool and the engine's other buffers must fit beside the weights,
+            // and with image input on the tower and the pictures too.
             #[cfg(not(dgx_muse))]
             let memory = dgx_serving::start_memory::check(&vision, &dir, &packed, &opts, pass_rows, STEP_ROWS)?.map(|m| (m.tower, m.pictures));
             #[cfg(dgx_muse)] // the same two parts of its own sum

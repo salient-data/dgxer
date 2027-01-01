@@ -35,3 +35,8 @@ required-features = ["debug-poison"]
 [[bin]]
 name = "poison_round_trace"
 required-features = ["debug-poison"]
+
+# Holds the host at one place in MultiRound::poll (MultiRound::hold_poll).
+[[test]]
+name = "stop_applied"
+required-features = ["debug-poison"]

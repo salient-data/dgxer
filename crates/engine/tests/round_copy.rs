@@ -214,7 +214,7 @@ fn run_core_r(e: &Env, n: usize, n_periodic: usize, per: u32, cap: u32, rounds: 
         for (s, o) in r.out.iter_mut().enumerate() {
             let toks = b.emitted(t, s).unwrap_or_else(|| panic!("round {t} lane {s}: no ring entry"));
             em.push(toks.len());
-            o.extend_from_slice(toks);
+            o.extend(toks);
         }
         r.emitted.push(em);
         if let Some(f) = poke.as_mut() {

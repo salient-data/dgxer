@@ -32,6 +32,8 @@ struct Src {
     shard: usize,
     offset: u64,
     bytes: u64,
+    /// Block scales, FP8 E4M3. The kernels read them as positive numbers: 0x7f is no number there, and above it stands a sign.
+    scales: bool,
 }
 
 /// One matrix's rows inside a tiled entry.
@@ -75,8 +77,9 @@ impl Builder<'_> {
         if found != dtype || !shapes.contains(&t.shape.as_slice()) {
             return Err(Error::Tensor(name, format!("{found} {:?}, expected {dtype} {:?}", t.shape, shapes[0])));
         }
+        let scales = name.ends_with(".weight_scale");
         self.used.insert(name);
-        Ok(Src { shard: t.shard, offset: t.offset, bytes: t.bytes })
+        Ok(Src { shard: t.shard, offset: t.offset, bytes: t.bytes, scales })
     }
 
     fn add(&mut self, name: String, region: Region, bytes: u64, content: Content) {
@@ -212,7 +215,11 @@ impl Shards {
     fn read(&self, src: &Src, from: u64, out: &mut [u8]) -> Result<()> {
         assert!(from + out.len() as u64 <= src.bytes);
         let (name, file) = &self.0[src.shard];
-        file.read_exact_at(out, src.offset + from).map_err(|e| Error::Io(name.clone(), e))
+        file.read_exact_at(out, src.offset + from).map_err(|e| Error::Io(name.clone(), e))?;
+        match out.iter().position(|b| src.scales && *b >= 0x7F) {
+            Some(i) => Err(Error::Format(name.clone(), format!("the block scale at byte {} is {:#04x}, which is no positive number: the file is damaged; copy it again", src.offset + from + i as u64, out[i]))),
+            None => Ok(()),
+        }
     }
 }
 

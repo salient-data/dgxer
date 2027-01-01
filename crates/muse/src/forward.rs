@@ -260,9 +260,7 @@ impl Forward {
     /// and once for the window layers. It waits for the stream first, because these copies do not.
     pub fn set_rows(&mut self, s: &Stream, tokens: &[u32], list: &[Seq], tables: [&[i32]; 2]) -> Result<()> {
         let bad = |m: String| Err(Error::Other(m));
-        if tokens.is_empty() || tokens.len() > k::GEMV_ROWS {
-            return bad(format!("{} rows in a round, allowed are 1 to {}", tokens.len(), k::GEMV_ROWS));
-        }
+        rows_of_a_round(tokens.len())?;
         if let Some(t) = tokens.iter().find(|t| **t as usize >= VOCAB) {
             return bad(format!("token {t} of {VOCAB}"));
         }
@@ -283,8 +281,9 @@ impl Forward {
 
     /// The rows of a round that is captured next: `rows` of them, of the lanes of `on`. A row that no lane has is computed and read by nobody. The graph writes the tokens at `tokens` and the list of
     /// `on` before its forward pass runs. The next [`Forward::set_rows`] takes the place of this.
-    pub fn set_round(&mut self, rows: usize, tokens: u64, on: Sessions) {
-        (self.rows, self.tokens_at, self.sessions) = (rows, tokens, on);
+    pub fn set_round(&mut self, rows: usize, tokens: u64, on: Sessions) -> Result<()> {
+        (self.rows, self.tokens_at, self.sessions) = (rows_of_a_round(rows)?, tokens, on);
+        Ok(())
     }
 
     /// The sessions of the last [`Forward::set_rows`].
@@ -457,9 +456,25 @@ impl Sessions {
     }
 }
 
+/// `rows`, if the buffers and the kernels take so many in a round.
+fn rows_of_a_round(rows: usize) -> Result<usize> {
+    if !(1..=k::GEMV_ROWS).contains(&rows) {
+        return Err(Error::Other(format!("{rows} rows in a round, allowed are 1 to {}", k::GEMV_ROWS)));
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_round_has_1_to_64_rows() {
+        assert_eq!([1, 64].map(|n| rows_of_a_round(n).unwrap()), [1, 64]);
+        for n in [0, 65] {
+            assert!(rows_of_a_round(n).unwrap_err().to_string().starts_with(&format!("{n} rows in a round")));
+        }
+    }
 
     /// Every address of the plan is another entry's, or another part of the same one, and the scales follow the packed order.
     #[test]

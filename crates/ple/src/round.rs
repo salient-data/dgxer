@@ -41,7 +41,7 @@ pub trait WordStore: Send {
 
 impl WordStore for HostBuffer<u32> {
     fn base(&self) -> *mut u32 {
-        HostBuffer::<u32>::as_slice(self).as_ptr().cast_mut()
+        self.entry_ptr(0)
     }
 
     fn len(&self) -> usize {

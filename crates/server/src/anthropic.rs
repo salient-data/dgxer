@@ -73,7 +73,7 @@ use axum::Json;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
-use crate::api::{ApiError, AppState, ChatPrep, ChatRun, LeftOut, Outcome, REASONING_EFFORTS, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
+use crate::api::{ApiError, AppState, ChatPrep, ChatRun, LeadBreaks, LeftOut, Outcome, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
 use crate::engine::FinishReason;
 use crate::parser::{Delta, ParsedCall};
 use crate::vision::{self, ContentPiece};
@@ -303,11 +303,18 @@ fn user_blocks(blocks: &[Value], i: usize, out: &mut Vec<Value>, images: bool) -
             }
             "thinking" | "redacted_thinking" => {}
             "image" | "document" => text.push(media_piece(b, &at, images)?),
+            t if hosted_block(t) => text.push(ContentPiece::Text(omitted(t, images))),
             t => return Err(AnthropicError::invalid(format!("{at}: unsupported content block type '{t}'"))),
         }
     }
     flush(&mut text, out);
     Ok(())
+}
+
+/// A block that only the hosted API writes: the call or the result of a tool that ran there, such as `server_tool_use` and
+/// `web_search_tool_result`. A conversation that began there goes on here: the block becomes its [`omitted`] note.
+fn hosted_block(ty: &str) -> bool {
+    ty.ends_with("_tool_use") || ty.ends_with("_tool_result") || ty == "container_upload"
 }
 
 fn assistant_blocks(blocks: &[Value], i: usize) -> Result<Value> {
@@ -329,6 +336,7 @@ fn assistant_blocks(blocks: &[Value], i: usize) -> Result<Value> {
                 calls.push(json!({"id": b.get("id").cloned().unwrap_or(Value::Null), "type": "function",
                                   "function": {"name": name, "arguments": input}}));
             }
+            t if hosted_block(t) => text.push(omitted(t, false)),
             t => return Err(AnthropicError::invalid(format!("{at}: unsupported content block type '{t}' in an assistant message"))),
         }
     }
@@ -352,6 +360,12 @@ fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<String>)> {
     let mut out = Vec::new();
     let mut dropped = Vec::new();
     for (i, t) in tools.iter().enumerate() {
+        // A server tool (web search and the like): nothing this server runs. Not each has a name (`mcp_toolset`).
+        let ty = block_type(t);
+        if !matches!(ty, "" | "custom") && !t.get("input_schema").is_some_and(Value::is_object) {
+            dropped.push(t.get("name").and_then(Value::as_str).unwrap_or(ty).to_string());
+            continue;
+        }
         let name = t.get("name").and_then(Value::as_str).ok_or_else(|| AnthropicError::invalid(format!("tools.{i}.name: Field required")))?;
         match t.get("input_schema") {
             Some(schema @ Value::Object(_)) => {
@@ -368,8 +382,6 @@ fn chat_tools(req: &Map<String, Value>) -> Result<(Vec<Value>, Vec<String>)> {
                 }
                 out.push(json!({"type": "function", "function": f}));
             }
-            // A server tool (web search and the like): nothing this server runs.
-            _ if t.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "custom") => dropped.push(name.to_string()),
             _ => return Err(AnthropicError::invalid(format!("tools.{i}.input_schema: Field required"))),
         }
     }
@@ -503,43 +515,13 @@ pub(crate) fn chat_body(st: &AppState, req: &Map<String, Value>, generation: boo
 
 // ── response translation ─────────────────────────────────────────────────────
 
-/// Drops leading whitespace of a block's text across stream pieces (the model
-/// writes "\n\n" after `</think>`).
-#[derive(Default)]
-struct LeadTrim {
-    started: bool,
-}
-
-impl LeadTrim {
-    fn apply(&mut self, s: &str) -> Option<String> {
-        // Muse's text goes through as written: it starts with no blank lines of the format's.
-        #[cfg(dgx_muse)]
-        {
-            self.started = true;
-        }
-        let s = if self.started { s } else { s.trim_start() };
-        if s.is_empty() {
-            return None;
-        }
-        self.started = true;
-        Some(s.to_string())
-    }
-}
-
 /// The effort an Anthropic request asks for (`output_config.effort` or `effort`), checked for the model, as the
-/// chat route checks `reasoning_effort`. Qwen3.8: one of [`REASONING_EFFORTS`], forwarded as given (the chat route
+/// chat route checks `reasoning_effort`. Qwen3.8: one of [`crate::api::REASONING_EFFORTS`], forwarded as given (the chat route
 /// maps it through [`template_effort`]). Qwen4: a name in [`crate::api::QWEN4_EFFORT_MAP`], forwarded as its encoder
 /// level, so "medium" reaches the encoder as "high" instead of being treated as absent. Anything else, or a value
 /// that is not a string, is HTTP 400 naming the accepted values.
 fn checked_effort(format: crate::api::ChatFormat, e: &Value) -> Result<String> {
-    let qwen4 = format == crate::api::ChatFormat::Qwen4;
-    let level = match e {
-        Value::String(s) if qwen4 => crate::api::qwen4_effort(s).map(str::to_string),
-        Value::String(s) => template_effort(s).is_some().then(|| s.clone()),
-        _ => None,
-    };
-    level.ok_or_else(|| {
-        let accepted = if qwen4 { crate::api::qwen4_effort_accepted() } else { format!("{REASONING_EFFORTS:?}") };
+    crate::api::request_effort(format, e).map_err(|accepted| {
         AnthropicError::invalid(format!(
             "output_config.effort: unsupported value {e}; accepted: {accepted}. Send one of these as a string, or leave effort out for the server's default"
         ))
@@ -565,7 +547,8 @@ fn thinking_and_effort(thinking: Option<bool>, effort: Option<String>, default_t
     };
     let d_on = d.as_str() != "off";
     match (thinking, effort) {
-        (Some(false), e) => (false, e),
+        // On this route the two fields are independent, and clients send an effort with every request: thinking off wins.
+        (Some(false), _) => (false, None),
         (Some(true), None) => (true, crate::api::enabled_without_effort(d).map(str::to_string)),
         (Some(true), Some(e)) | (None, Some(e)) => (!off, Some(e)),
         (None, None) => (d_on, Some(d.as_str().to_string())),
@@ -576,13 +559,25 @@ fn emits_calls(prep: &ChatPrep) -> bool {
     !matches!(prep.tool_choice, ToolChoice::None) && !prep.tools.is_empty()
 }
 
-/// A parsed call as a `tool_use` block; `input` is the arguments object.
+/// The `input` of a call as JSON text: the arguments object as the parser wrote it. It never becomes a [`Value`], whose
+/// numbers hold 64 bits, so a longer whole number keeps every digit. `{}` for what is not a JSON object.
+fn tool_input(c: &ParsedCall) -> &str {
+    match crate::pyjson::loads(&c.arguments) {
+        Some(o @ crate::pyjson::Py::Dict(_)) if o.is_finite() => &c.arguments,
+        _ => "{}",
+    }
+}
+
+/// A `tool_use` block without its input, as a stream starts it.
 fn tool_use_block(c: &ParsedCall) -> Value {
-    let input = match serde_json::from_str::<Value>(&c.arguments) {
-        Ok(Value::Object(o)) => Value::Object(o),
-        _ => json!({}),
-    };
-    json!({"type": "tool_use", "id": format!("toolu_{}", random_hex()), "name": c.name, "input": input})
+    json!({"type": "tool_use", "id": format!("toolu_{}", random_hex()), "name": c.name, "input": {}})
+}
+
+/// `object` with one more member, whose value is JSON text.
+fn with_member(object: &Value, name: &str, value: &str) -> String {
+    let text = object.to_string();
+    let open = text.strip_suffix('}').unwrap_or("{");
+    format!("{open}{}{}:{value}}}", if open == "{" { "" } else { "," }, json!(name))
 }
 
 /// `full`: the answer ended because the context was full, not at the request's own max_tokens ([`context_is_full`]).
@@ -709,19 +704,24 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         #[cfg(dgx_muse)]
         let parsed = crate::parser::Parsed { reasoning: parsed.reasoning.filter(|_| thinking_asked), ..parsed };
         let mut content = Vec::new();
-        if let Some(r) = parsed.reasoning.as_deref().and_then(|r| LeadTrim::default().apply(r)) {
-            content.push(json!({"type": "thinking", "thinking": r, "signature": THINKING_SIGNATURE}));
+        if let Some(r) = parsed.reasoning.as_deref().and_then(|r| LeadBreaks::default().apply(r)) {
+            content.push(json!({"type": "thinking", "thinking": r, "signature": THINKING_SIGNATURE}).to_string());
         }
-        if let Some(t) = parsed.content.as_deref().and_then(|t| LeadTrim::default().apply(t)) {
-            content.push(json!({"type": "text", "text": t}));
+        if let Some(t) = parsed.content.as_deref().and_then(|t| LeadBreaks::default().apply(&sp.indented(t))) {
+            content.push(json!({"type": "text", "text": t}).to_string());
         }
         let calls = if emits_calls(&prep) { parsed.tool_calls.unwrap_or_default() } else { Vec::new() };
         let (reason, seq) = stop_reason(&out, out.asks_for_calls(&sp, &calls), context_is_full(max_tokens, room, out.completion_tokens));
         // `input` is a whole object, so it cannot say that a call is cut: such a call is left out.
-        content.extend(calls.iter().filter(|c| !c.cut).map(tool_use_block));
-        let resp = json!({"id": id, "type": "message", "role": "assistant", "model": model, "content": content,
+        content.extend(calls.iter().filter(|c| !c.cut).map(|c| {
+            let mut block = tool_use_block(c);
+            block.as_object_mut().map(|b| b.remove("input"));
+            with_member(&block, "input", tool_input(c))
+        }));
+        let resp = json!({"id": id, "type": "message", "role": "assistant", "model": model,
                           "stop_reason": reason, "stop_sequence": seq, "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
-        return Ok(Json(resp).into_response());
+        let body = with_member(&resp, "content", &format!("[{}]", content.join(",")));
+        return Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response());
     }
 
     // The channel counts the bytes the client has not read; over the budget a send fails like a disconnect, after
@@ -753,8 +753,8 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             tx,
             next_index: 0,
             open: None,
-            think: LeadTrim::default(),
-            text: LeadTrim::default(),
+            think: LeadBreaks::default(),
+            text: LeadBreaks::default(),
             calls_sent: 0,
             emit_calls: emits_calls(&prep),
             #[cfg(dgx_muse)]
@@ -822,8 +822,8 @@ struct BlockWriter {
     tx: crate::stream_budget::SseTx,
     next_index: usize,
     open: Option<(usize, BlockKind)>,
-    think: LeadTrim,
-    text: LeadTrim,
+    think: LeadBreaks,
+    text: LeadBreaks,
     calls_sent: usize,
     emit_calls: bool,
     #[cfg(dgx_muse)]
@@ -895,10 +895,8 @@ impl BlockWriter {
             return false;
         }
         for c in &d.tool_calls {
-            let mut block = tool_use_block(c);
-            let input = std::mem::replace(&mut block["input"], json!({}));
-            let input = if c.cut { c.sent_arguments().to_string() } else { input.to_string() };
-            let Some(index) = self.start(block) else { return false };
+            let input = if c.cut { c.sent_arguments() } else { tool_input(c) };
+            let Some(index) = self.start(tool_use_block(c)) else { return false };
             self.calls_sent += 1;
             let ok = self.send("content_block_delta", json!({"type": "content_block_delta", "index": index,
                     "delta": {"type": "input_json_delta", "partial_json": input}}))
@@ -962,8 +960,9 @@ mod tests {
         assert_eq!(thinking_and_effort(None, s("high"), false, q4("off")), (true, s("high")));
         assert_eq!(thinking_and_effort(None, s("xhigh"), false, q4("off")), (true, s("xhigh")));
         assert_eq!(thinking_and_effort(None, s("none"), false, q4("high")), (false, s("none")));
-        // Thinking disabled with an effort that thinks: forwarded as sent (the encoder refuses the conflict).
-        assert_eq!(thinking_and_effort(Some(false), s("high"), false, q4("high")), (false, s("high")));
+        // Thinking disabled wins over any effort, which is left out.
+        assert_eq!(thinking_and_effort(Some(false), s("high"), false, q4("high")), (false, None));
+        assert_eq!(thinking_and_effort(Some(false), s("off"), false, q4("high")), (false, None));
         // Qwen3.8 (no Qwen4 default): the server default decides thinking; no effort is added.
         assert_eq!(thinking_and_effort(None, None, false, None), (false, None));
         assert_eq!(thinking_and_effort(None, None, true, None), (true, None));
@@ -1014,13 +1013,13 @@ mod tests {
 
     /// Rulings d and e end to end on Qwen4, through the route's own effort check: every Anthropic thinking setting
     /// with every effort name the route accepts (Qwen4's table: off, low, high, xhigh, none, minimal, medium, max),
-    /// checked, forwarded and encoded at every qwen4_default_effort. Only thinking disabled plus an effort that
-    /// thinks is a ThinkingConflict; the effort line is the default for neither field and for enabled-without-effort
-    /// (high when the default is off), and otherwise the name's mapped level (v1.1 effort table).
+    /// checked, forwarded and encoded at every qwen4_default_effort. None is refused. Thinking disabled is off with every
+    /// effort; the effort line is the default for neither field and for enabled-without-effort (high when the default is
+    /// off), and otherwise the name's mapped level (v1.1 effort table).
     #[test]
-    fn qwen4_forwarded_settings_conflict_only_when_disabled_with_an_effort() {
+    fn qwen4_forwarded_settings_never_conflict() {
         use crate::api::{ChatFormat, QWEN4_EFFORT_MAP, qwen4_prompt};
-        use crate::encoder_qwen4::{EFFORTS, RefusalClass};
+        use crate::encoder_qwen4::EFFORTS;
         for def in EFFORTS {
             let d = DefaultEffort::parse(def).unwrap();
             for thinking in [None, Some(true), Some(false)] {
@@ -1034,10 +1033,6 @@ mod tests {
                     }
                     let got = qwen4_prompt(&b, None, &Map::new(), d);
                     let case = format!("default {def}, thinking {thinking:?}, effort {name:?}");
-                    if thinking == Some(false) && matches!(level, Some("low" | "high" | "xhigh")) {
-                        assert_eq!(got.unwrap_err().class, RefusalClass::ThinkingConflict, "{case}");
-                        continue;
-                    }
                     let q = got.unwrap_or_else(|r| panic!("{case}: refused: {}", r.message));
                     let want = match (thinking, level) {
                         (Some(false), _) => "off",
@@ -1062,7 +1057,7 @@ mod tests {
         for (name, level) in [("off", "off"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("none", "off"), ("minimal", "low"), ("medium", "high"), ("max", "xhigh")] {
             assert_eq!(ok(Qwen4, name), level, "Qwen4 {name}");
         }
-        for name in REASONING_EFFORTS {
+        for name in crate::api::REASONING_EFFORTS {
             assert_eq!(ok(Qwen38, name), name, "Qwen3.8 {name} is forwarded as given");
         }
         for (f, bad) in [(Qwen4, json!("hgih")), (Qwen4, json!("")), (Qwen4, json!(3)), (Qwen38, json!("hgih")), (Qwen38, json!("off")), (Qwen38, json!(true))] {

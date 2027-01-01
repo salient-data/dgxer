@@ -40,14 +40,14 @@ impl Paged {
 
     /// The most entries that [`new`](Self::new) lists for `pages` pages, both uses of the full pages counted.
     pub const fn most(layers: usize, pages: usize) -> usize {
-        layers * (2 * pages + NKV * PAGE + PAGE_GROUPS)
+        pages.saturating_mul(2).saturating_add(NKV * PAGE + PAGE_GROUPS).saturating_mul(layers)
     }
 }
 
 /// The most entries that the lists of one check have, end to end: the pages of the target's `nq` attention layers and of the
 /// draft layer, and `snaps` snapshots of `ng` GDN layers.
 pub(crate) const fn list_len(nq: usize, ng: usize, pages: usize, snaps: usize) -> usize {
-    Paged::most(nq + 1, pages) + snaps * (2 * ng + nq + 1)
+    Paged::most(nq + 1, pages).saturating_add(snaps.saturating_mul(2 * ng + nq + 1))
 }
 
 #[cfg(test)]

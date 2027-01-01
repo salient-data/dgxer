@@ -28,6 +28,18 @@ pub const RENAMED: &[(&str, &str)] = &[("qwen4", "qwen4-nvfp4"), ("qwen4-1m", "q
 /// The first release that knows the new names.
 pub const RENAMED_IN: (u64, u64, u64) = (1, 11, 0);
 
+/// The built-in recipes, by key, that came after v1.5, the first release whose servers an update can start again, and the
+/// first release that has each.
+const ADDED_IN: &[(&str, (u64, u64, u64))] = &[("qwen4-1m", (1, 7, 0)), ("qwen4-fp4local", (1, 8, 0)), ("qwen38-nvfp4", (1, 8, 0)), ("muse-nvfp4", (1, 13, 0))];
+
+/// The first release that can start `r`, when that is one after v1.5: the newest of the built-in recipes that it is or
+/// extends. A recipe of the user's own that extends none needs a release that has its model.
+pub fn first_release(r: &Resolved) -> Option<(u64, u64, u64)> {
+    let of = |key: &str| ADDED_IN.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let model = r.family().ok().filter(|f| *f == "muse").and_then(|_| of("muse-nvfp4"));
+    r.chain.iter().filter_map(|n| of(builtin_key(n))).chain(model).max()
+}
+
 /// The key of the recipe used when none is named.
 pub const DEFAULT_RECIPE: &str = "qwen4";
 
@@ -251,6 +263,16 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recipe_knows_the_first_release_that_has_it() {
+        let s = Store::load(None).unwrap();
+        let of = |n: &str| first_release(&s.resolve(n).unwrap());
+        assert_eq!((of("qwen4-nvfp4"), of("qwen38-fp4local"), of("qwen4-bf16")), (None, None, None));
+        assert_eq!((of("qwen4-nvfp4-1m"), of("qwen4-1m")), (Some((1, 7, 0)), Some((1, 7, 0))));
+        assert_eq!((of("qwen4-fp4local"), of("qwen38-nvfp4"), of("muse-nvfp4")), (Some((1, 8, 0)), Some((1, 8, 0)), Some((1, 13, 0))));
+        assert!(ADDED_IN.iter().all(|(k, _)| BUILTIN.iter().any(|(n, _)| builtin_key(n) == *k)));
+    }
 
     #[test]
     fn builtins_parse_resolve_and_cross_check() {

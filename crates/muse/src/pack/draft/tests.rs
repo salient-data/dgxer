@@ -23,7 +23,7 @@ pub(crate) fn made_up() -> Vec<T> {
     let (h, i, q, v) = (Z.hidden, Z.intermediate, Z.heads * Z.head_dim, Z.kv_heads * Z.head_dim);
     let mut matrix = |name: String, rows: usize, k: usize, global: f32| {
         add(format!("{name}.weight"), "U8", &[rows, k / 2], random(rows * k / 2));
-        add(format!("{name}.weight_scale"), "F8_E4M3", &[rows, k / 16], random(rows * k / 16));
+        add(format!("{name}.weight_scale"), "F8_E4M3", &[rows, k / 16], random(rows * k / 16).iter().map(|b| b % 0x7F).collect());
         add(format!("{name}.weight_scale_2"), "F32", &[], global.to_le_bytes().to_vec());
     };
     matrix("fc".into(), h, Z.taps * h, 9.0);

@@ -50,7 +50,7 @@ are not part of dgxer; you obtain them separately (see [Model](#model)).
 | Containers | Docker with the NVIDIA Container Toolkit. `docker run --rm --gpus all ubuntu:24.04 true` must work without `sudo`, so your user must be in the `docker` group. If only that is missing, `install.sh` offers to add you. |
 | Shell tools | `curl`. The [step-by-step](#step-by-step) commands also use `openssl`. |
 | Only to [build from source](#build-from-source) | `git` and a C compiler (`sudo apt install git build-essential`). Rust 1.95.0 through `rustup`: `rust-toolchain.toml` pins it, and rustup installs it on the first build if it is missing. The NVIDIA CUDA Toolkit 13.0 at `/usr/local/cuda` (set `CUDA_HOME` for another path); it is NVIDIA's, under NVIDIA's license, and you install it yourself. And `python3` for `dgxer prepare`, with NumPy for an FP4-Local checkpoint (`sudo apt install python3-numpy`). The container image has its own Python and NumPy. |
-| Memory | With Qwen3.8, dgxer takes about 100 GiB of the 121 GiB, so keep other processes under about 14 GiB while it serves. Qwen4 takes about 44 GiB, or 50 GiB with `qwen4-nvfp4-1m`, and Muse Glimmer about 37 GiB. `dgxer doctor` warns when less than 107 GiB are available for Qwen3.8, 100 GiB for Qwen4, or 53 GiB for Muse Glimmer. With image input on (the `vision` setting), the start needs more: 116.6 GiB available with `qwen38-nvfp4`, 115.6 GiB with `qwen38-fp4local`, 62.4 GiB with `qwen4-nvfp4`, 71.9 GiB with `qwen4-nvfp4-1m`, 62.1 GiB with `qwen4-fp4local`, 65.6 GiB with `qwen4-bf16` (experimental) and 60.6 GiB with `muse-nvfp4`. For Qwen3.8, `kv_tokens = 459000` brings the need at the start down to 109 GiB (`qwen38-nvfp4`). While it reads large pictures, `qwen4-nvfp4` takes up to 53 GiB and `muse-nvfp4` up to 44 GiB. `dgxer doctor --set vision=true` says what your settings need. The pack step of weight preparation needs 90 GiB MemAvailable, or 4 GiB for Muse Glimmer. |
+| Memory | With Qwen3.8, dgxer takes about 100 GiB of the 121 GiB, so keep other processes under about 14 GiB while it serves. Qwen4 takes about 44 GiB, or 50 GiB with `qwen4-nvfp4-1m`, and Muse Glimmer about 37 GiB. `dgxer doctor` warns when less than 107 GiB are available for Qwen3.8, 100 GiB for Qwen4, or 53 GiB for Muse Glimmer. With image input on (the `vision` setting), the start needs more: 116.6 GiB available with `qwen38-nvfp4`, 115.6 GiB with `qwen38-fp4local`, 62.4 GiB with `qwen4-nvfp4`, 71.9 GiB with `qwen4-nvfp4-1m`, 62.1 GiB with `qwen4-fp4local`, 65.6 GiB with `qwen4-bf16` (experimental) and 60.6 GiB with `muse-nvfp4`. For Qwen3.8 with pictures, set `kv_tokens = 459000` first: the need at the start is then 109 GiB (`qwen38-nvfp4`). A Spark with a few programs open has 116 to 118 GiB available, too close to 116.6. While it reads large pictures, `qwen4-nvfp4` takes up to 53 GiB and `muse-nvfp4` up to 44 GiB. `dgxer doctor --set vision=true` says what your settings need. The pack step of weight preparation needs 90 GiB MemAvailable, or 4 GiB for Muse Glimmer. |
 | Disk, `qwen4-nvfp4` | 43.7 GiB for the Hub checkpoint, which the server keeps reading, plus 26 GiB free for the prepared weights. |
 | Disk, `qwen4-fp4local` | 32.0 GiB for the Hub checkpoint, which the server keeps reading, plus 38 GiB free for the prepared weights. |
 | Disk, `qwen38-nvfp4` | 123.6 GiB for the Hub checkpoint, which the server keeps reading, plus 77 GiB free for the prepared weights. |
@@ -200,16 +200,21 @@ first token (see [Known limits](#known-limits)).
   of [your own](#your-own-recipe)).
 - `hf download` puts the checkpoint in the Hugging Face cache. Do not use `--local-dir`: preparation reads the cache.
 - `dgxer doctor` checks the GPU, memory, Docker, the image, checkpoint, disk, API key, port and the system's settings. Each line says `ok`,
-  `WARN` or `FAIL`, with what to do. With image input on (`--set vision=true`), the memory line asks the recipe's server
-  what its start check needs, so a box that passes it starts. The last line counts them, and the command fails if any check says `FAIL`.
+  `WARN` or `FAIL`, with what to do. The memory line asks the recipe's server what its start check needs, once the weights are
+  prepared. The driver, the firmware and DGX OS stand beside the versions that the release was tested with. The last line counts them, and the command fails if any check says `FAIL`.
   Before the first preparation it warns that the weights are not prepared. That is expected. Read the other warnings
   before you go on: too little free memory and a port in use are warnings too.
 - `dgxer prepare` verifies the download, converts it and writes the packed file. It is needed once, and its last line
-  starts with `prepared`. After an interruption, run the same command again and it resumes.
+  starts with `prepared`. After an interruption, run the same command again and it resumes. Run it again also to check the
+  prepared weights: it reads them all, about a minute per 20 GB, and writes a damaged file again. A start does not look for that.
 - `dgxer start --detach` returns when the server is ready and prints `ready in ... s` with the address. It waits at most
   30 minutes (`--wait SECONDS` changes that). With the recipe that `prepare` had, it finds the files that `prepare` wrote. The
   first start reads the whole packed file from disk: 22.6 GB for Qwen4, 75 GB for Qwen3.8. If the server fails to
   start, the command prints the end of its log. It refuses a port that is in use, also by a server in a container.
+  Before it loads anything it checks the machine. It stops only when the driver is too old or the server would refuse
+  for lack of memory. With a Qwen model and image input off, that is when the weights do not fit; too little memory for the
+  rest is a warning.
+  So are other programs on the GPU, a locked GPU clock and a full disk, each with what to do.
 
 **3. Send a first request.** It works for every model.
 
@@ -245,8 +250,12 @@ systemctl --user enable --now dgxer.service
 sudo loginctl enable-linger "$USER"      # start it at boot, before you log in
 ```
 
-`journalctl --user -u dgxer` shows what the unit did. While the unit is on, stop the server with `systemctl --user stop
-dgxer`. After `dgxer update --restart` the server runs outside the unit: run `dgxer stop`, then `systemctl --user restart
+Give `dgxer service` the options that you start the server with: `--backend`, `--image` and `--set`. The unit then has them
+too. A unit from v1.13 or earlier goes on working. Make it again with `dgxer service`: when the server of such an old unit has
+ended, its stop also stops a server that you started yourself since.
+
+`journalctl --user -u dgxer` shows what the unit did, and after a failure the end of the server's log. While the unit is on,
+stop the server with `systemctl --user stop dgxer`. After `dgxer update --restart` the server runs outside the unit: run `dgxer stop`, then `systemctl --user restart
 dgxer`. To remove the unit, run `systemctl --user disable --now dgxer.service` and delete the file.
 
 **If something goes wrong,** run `dgxer report`, with `--recipe` if you do not use the default one. It writes a text file
@@ -290,33 +299,40 @@ recipes whose build or prepare settings changed, so you know which need `dgxer p
 packs are never touched.
 
 - Update refuses while a server that `dgxer start` started is running; `--restart` stops those servers and starts
-  them again afterwards.
+  them again afterwards. They stop only after the download, and not at all when the release is installed already. If the
+  update is cut off, `dgxer status` names the servers it stopped and the command that starts each one again.
 - It also refuses while `${XDG_STATE_HOME:-~/.local/state}/dgxer/NO-BUILDS` exists. Create that file to keep updates away
   during a job that needs the machine to itself.
 - v1.12.2 and older releases have no Muse Glimmer. Stop Muse before a rollback to one of them: that release cannot start it.
-- An install that was built from source stays one: `dgxer update` builds the new release. To move it to the container
-  image, run the installer with `--container`; your weights, recipes and API key stay.
+- An install that was built from source stays one: `dgxer update` builds the new release. With `--restart`, its servers stay
+  stopped during the build. To move it to the container image, run the installer with `--container`; your weights, recipes
+  and API key stay.
 - To uninstall, add `-s -- --uninstall` after `sh` in the install line. It removes the command and lists the container
   images, which you remove with `docker rmi`. It leaves weights, recipes and the API key, and lists the prepared weights'
-  folders with their sizes.
+  folders with their sizes. In the folder of the installed versions it removes only what the installer wrote. It names what
+  stays there, such as a source tree with changes of your own: delete that yourself when you no longer need it.
+  An unchanged source tree goes with its `.git` folder, and a build folder goes as a whole, so keep no files of your own in those.
 - Releases before v1.11 know the recipes `qwen4-nvfp4`, `qwen4-nvfp4-1m` and `qwen38-fp4local` by their old names only:
   `qwen4`, `qwen4-1m` and `qwen38`. Before you go back to such a release, change `extends` in your own recipes to the old name,
   which works in every release. What `dgxer` wrote itself needs no change.
+- An install from source that holds Muse alone looks incomplete to v1.12.2 and older. If you went back to such a release,
+  `dgxer update --rollback` does not switch forward again: it says that the version is not complete and changes nothing. Run
+  `dgxer update` instead.
 - Releases before v1.10 look for prepared weights under `/data` only. If yours are in `~/.local/share` and you go back to
   such a release, add `--set prepare.out=~/.local/share/dgxer-weights-qwen4` (with your folder's name) to its commands.
 
 ## The image without the installer
 
-`ghcr.io/salient-data/dgxer:v1.13` holds the server of each model, the preparation tools and the `dgxer` command. You can use it
+`ghcr.io/salient-data/dgxer:v1.13.1` holds the server of each model, the preparation tools and the `dgxer` command. You can use it
 without `install.sh`. The same [terms](#quickstart) apply. The source code of what the image holds is in a second
-image, `ghcr.io/salient-data/dgxer:v1.13-sources`. The [notices](THIRD_PARTY_NOTICES.md#the-container-image) say how to copy
+image, `ghcr.io/salient-data/dgxer:v1.13.1-sources`. The [notices](THIRD_PARTY_NOTICES.md#the-container-image) say how to copy
 the files out of it.
 
 **1. Pull the image, and copy the `dgxer` command out of it.** The command runs on the host and starts the containers.
 `dgxer setup` needs an installed `dgxer`, so make the key yourself.
 
 ```bash
-IMAGE=ghcr.io/salient-data/dgxer:v1.13
+IMAGE=ghcr.io/salient-data/dgxer:v1.13.1
 docker pull "$IMAGE"
 mkdir dgxer
 docker run --rm --entrypoint tar "$IMAGE" -C /opt/dgxer/host -ch . | tar x -C dgxer
@@ -374,7 +390,7 @@ rebuild.
 Spark:
 
 ```bash
-tools/build-image.sh        # at a release tag: dgxer:v1.13 (the tag's name); anywhere else: dgxer:dev
+tools/build-image.sh        # at a release tag: dgxer:v1.13.1 (the tag's name); anywhere else: dgxer:dev
 ```
 
 For each model it builds `dgx-serve-cuda`, `dgx-weights` and `dgx-serve` the way `dgxer build` does (see
@@ -481,9 +497,9 @@ as the built-in recipes, and they can share a prepared weights directory with `d
 Run every step from the root of a dgxer source tree, in one shell. Do this once, for either Qwen model (Muse has
 no manual steps with Docker: `dgxer` starts it):
 
-1. Get the source at a release tag, for its scripts: `git clone --branch v1.13 https://github.com/salient-data/dgxer && cd
-   dgxer`. Then get the image under the name `dgxer:v1.13`, one of two ways:
-   - pull it: `docker pull ghcr.io/salient-data/dgxer:v1.13 && docker tag ghcr.io/salient-data/dgxer:v1.13 dgxer:v1.13`. Its
+1. Get the source at a release tag, for its scripts: `git clone --branch v1.13.1 https://github.com/salient-data/dgxer && cd
+   dgxer`. Then get the image under the name `dgxer:v1.13.1`, one of two ways:
+   - pull it: `docker pull ghcr.io/salient-data/dgxer:v1.13.1 && docker tag ghcr.io/salient-data/dgxer:v1.13.1 dgxer:v1.13.1`. Its
      [terms](#quickstart) apply;
    - build it with `tools/build-image.sh` (see [Build from source](#build-from-source)). A build outside a release tag is `dgxer:dev`, so use that
      name in the commands instead.
@@ -525,11 +541,11 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision 3c1a551a78413644741ed
 
 # Prepare the weights: verify the download, decode its CSF scales, repack the PLE table, write the packed file.
 # Resumable: rerun the same command after an interruption. Logs go to $W/prepare/.
-tools/prepare-weights.sh --image dgxer:v1.13 --out "$W"
+tools/prepare-weights.sh --image dgxer:v1.13.1 --out "$W"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen38.
 set -a; . "$W/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.13 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.13.1 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -599,14 +615,14 @@ hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54fb0174e0913e6adf8
 
 # Verify the download and write the packed file (71.4 GiB). The packed file records revision fc694b54, and the
 #    server refuses it with any other checkpoint. Resumable.
-tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.13 --out "$WN"
+tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.13.1 --out "$WN"
 
 # Serve, with this weights.env, then wait until GET /health answers 200. weights.env sets MODEL_HOST to the checkpoint's
 #    directory in the Hugging Face cache. It also sets DGX_PLE_ROWS empty. The server reads this checkpoint's PLE rows
 #    from the shards and ignores DGX_PLE_ROWS; the empty value clears a rows path that an FP4-Local weights.env sourced
 #    earlier may have left in the shell.
 set -a; . "$WN/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.13 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.13.1 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -632,13 +648,13 @@ hf download nvidia/Qwen4-35B-A3B-NVFP4 --revision 00b1f612ea8c24739c2fc38d010d92
 
 # Prepare the weights: verify the download, convert the tokenizer, write the packed file (22.6 GB). Resumable:
 # rerun the same command after an interruption.
-tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.13 --out "$W4"
+tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.13.1 --out "$W4"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen4.
 # weights.env also sets TOKENIZER and CHAT_TEMPLATE, which serve-engine.sh mounts read-only, and the server's
 # model name follows from MODEL_REV: qwen4-35b-nvidia.
 set -a; . "$W4/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer:v1.13 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.13.1 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen4
 ```
@@ -666,7 +682,7 @@ no other download than `qwen4-nvfp4`.
 - With the `dgxer` command, use the recipe `qwen4-bf16` with `doctor`, `prepare` and `start`, as in [Step by step](#step-by-step). It writes to
   `/data/dgxer-weights-qwen4-bf16`, or to the folder of that name in `~/.local/share`, as the other recipes do.
 - With Docker, prepare with `--dense bf16`, then run the serve step above with `. /data/dgxer-weights-qwen4-bf16/weights.env`:
-  `tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.13 --out /data/dgxer-weights-qwen4-bf16`.
+  `tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.13.1 --out /data/dgxer-weights-qwen4-bf16`.
 
 Its packed file, `qwen4-35b-nvidia-00b1f612-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
 correspondingly more memory. Its weights.env sets `DENSE_PRECISION=bf16`, which `tools/serve-engine.sh` passes to the
@@ -691,11 +707,11 @@ hf download nvidia/Qwen4-35B-A3B-FP4-Local --revision fffdb878884da620f04712f9f7
 
 # Prepare the weights: verify the download, write the PLE row table (11.9 GiB), convert the tokenizer, write the packed
 # file. Resumable: rerun the same command after an interruption.
-tools/prepare-weights.sh --checkpoint qwen4-fp4local --image dgxer:v1.13 --out "$WF"
+tools/prepare-weights.sh --checkpoint qwen4-fp4local --image dgxer:v1.13.1 --out "$WF"
 
 # Serve as for the NVFP4 checkpoint, with DGX_PLE_ROWS from weights.env passed to the server.
 set -a; . "$WF/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer:v1.13 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 PASS_ENV=DGX_PLE_ROWS \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.13.1 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 PASS_ENV=DGX_PLE_ROWS \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen4
 ```
@@ -781,18 +797,27 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   without `--vision`, a picture gets HTTP 400 in a `/v1/messages` system block or assistant message and in a
   `/v1/responses` assistant message.
 - **Files and documents** in user messages and tool results are replaced by a short note saying they were omitted.
+- **A conversation that began on a hosted API** can go on here. The calls and results of tools that ran there (blocks whose type ends in
+  `_tool_use` or `_tool_result` on `/v1/messages`, such as `server_tool_use`; items whose type ends in `_call` or `_call_output` on
+  `/v1/responses`, such as `web_search_call`) are replaced by a short note. The model does not see what they held.
 - **Authentication.** With a key configured, every route but `/health` needs it. A missing or wrong key gets HTTP
   401, with the Anthropic error envelope under `/v1/messages`.
 - **Tools.** A malformed function tool (a `"function"` tool with no `function` object or no name), tool-call
   `arguments` that are not a JSON object, or a `/v1/messages` `tool_use` input that is not an object gets HTTP
   400 naming the index (for example `tools[2].function`). A tool of another type is not run by this server: on
   `/v1/messages` (Anthropic server or client tools such as `web_search_*` or `text_editor_*`), on `/v1/responses`
-  (`web_search`, `namespace` and the like), and on `/v1/chat/completions`
+  (`web_search`, a `namespace` that is no MCP server's, and the like), and on `/v1/chat/completions`
   with Qwen3.8 (OpenAI `custom` and the like), it is left out of the prompt, the request proceeds, and the
   server log gets a `warning: left out of the prompt` line naming it. On `/v1/chat/completions` with Qwen4, the
   official Qwen4 encoder's rule applies instead: a tool of type X (not `function`) with a `function` object gets
   HTTP 400 (`type must be "function"`); a tool of type X without one is wrapped as a function tool and offered
   to the model.
+- **Namespaces on `/v1/responses`.** Codex sends the tools of an MCP server as one `namespace` tool. The model gets each function in it under
+  a joined name, for example `mcp__jira__search`. Its call goes back with the function's own `name` and its `namespace`.
+  This holds for namespaces whose name starts with `mcp__`. Others, such as Codex's own groups, are left out of the prompt, and the
+  server log names them.
+  Two functions that would get the same joined name get HTTP 400, and the message names both.
+  Tools in a namespace that are no functions are left out, and `defer_loading` has no effect there.
 - **A tool call that is cut short.** When the token limit or a stop string ends an answer inside a call's arguments, the reply
   holds the call without the parameter that was cut, and its arguments are open JSON: the closing brace is missing.
   Without a stream, `/v1/messages` leaves the call out. A client may send such a call
@@ -804,12 +829,16 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   - a stop string: `stop` on `/v1/chat/completions` and `stop_sequence` on `/v1/messages`.
 
   Do not run the last call of such an answer. A call that is cut inside its name is not returned.
+- **Text around a tool call.** The reply holds the text before the first call, and the calls. Text that the model writes after a
+  call is not returned. A call that the model writes while it thinks counts too; when the model then closes the thinking part
+  and answers, the reply holds that answer beside the call.
 - **Numbers in tool arguments.** A number keeps the value and the type that the model wrote: `1.0` stays a decimal number, and
-  a whole number keeps every digit, also in a field of type `number`. With Muse Glimmer, a number for a parameter that also
-  allows text arrives as text: `7` for "integer or string" arrives as `"7"`. If a parameter allows text and `null`, and Muse
-  Glimmer writes `null`, the program gets `null`, also when the word `"null"` stands in a list of allowed values.
-- **Text that may be `null`.** Write it as JSON Schema does: `"type": ["string", "null"]`. dgxer does not read OpenAPI's
-  `nullable: true`. With it, a `null` for a text parameter reaches the program as the text `"null"`, with every model.
+  a whole number keeps every digit, also in a field of type `number`. In a parameter that also allows text, a number arrives as
+  text with Muse Glimmer: `7` for "integer or string" arrives as `"7"`. With the Qwen models it arrives as a number, and so
+  does `007`, as 7.
+- **Text that may be `null`.** Write `"type": ["string", "null"]` as in JSON Schema, or `"nullable": true` as in OpenAPI. If the
+  model writes `null`, the program gets `null`. When the word `"null"` stands in the parameter's list of allowed values, the
+  program gets the entry of that list, and the first one if the list holds both.
 - **Tool calls need tools.** In a request without tools, the markup of a tool call is text like any other.
 - **Stop strings apply to the answer.** A stop string that the model writes while it thinks does not end the reply. The blank
   line that follows the thinking does not end it either: a stop string of blanks or line breaks counts from the answer's first
@@ -830,13 +859,18 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
 - **Refused rather than ignored (HTTP 400),** on `/v1/chat/completions` and `/v1/completions`: `n` other than 1, `best_of`
   other than 1, a non-empty `logit_bias`, `echo: true`, and `presence_penalty`, `frequency_penalty` or `repetition_penalty`
   away from neutral. `/v1/completions` also refuses `prompt_logprobs`; `/v1/chat/completions` ignores it.
+- **Structured output is applied or refused (HTTP 400),** on the same two routes. `structured_outputs` takes `json`, `json_object`, `regex`,
+  `choice` or `grammar`; `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` work too; `response_format`
+  takes `text`, `json_object` or `json_schema`. A field with a wrong type or an unknown name in `structured_outputs` is refused, and the
+  message names it. A `response_format` may hold its `schema` directly, without the `json_schema` object around it.
 - **Sampling fields of the other two routes.** `/v1/messages` reads `max_tokens`, `temperature`, `top_p`, `top_k` and
   `stop_sequences`. `/v1/responses` reads `max_output_tokens`, `temperature` and `top_p`. Both ignore every other sampling
   field, for example `seed`, `min_tokens` or `logit_bias`, without an error.
 - **Integer parameters are validated as sent (HTTP 400).** `max_tokens` and `max_completion_tokens` must be at
   least 1 (0 is refused), `top_logprobs` and an integer `logprobs` 0 to 20, `top_k` -1 or more (up to 2147483647),
   `seed` 0 or more, `stop_token_ids` a list of non-negative integers below 2^32. A negative, fractional, string or
-  out-of-range value is refused with a message naming the field and the value, not treated as omitted. A JSON
+  out-of-range value is refused with a message naming the field and the value, not treated as omitted. The same holds
+  for `temperature` (a number of at least 0), `top_p` and `min_p` (numbers from 0 to 1) on every route that reads them. A JSON
   `null` means absent, and `max_completion_tokens: null` does not hide `max_tokens`.
 - **Logprobs.** A reported logprob is the raw target log-probability (logit minus log-sum-exp), also for a token
   outside the row's 20 listed alternatives. A logprob that is not finite is reported as `-9999.0`, never `null`.
@@ -844,9 +878,12 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   tokenizer's vocabulary size.
 - **Request limits.** Two independent limits apply, checked in this order:
   - **Body size.** A request body above 64 MiB gets HTTP 413, with a JSON error naming the limit
-    (`DGX_MAX_BODY_BYTES` changes it).
+    (`DGX_MAX_BODY_BYTES` changes it), under `/v1/messages` in the Anthropic error envelope.
   - **Context.** A body within that size, but whose prompt plus `max_tokens` exceeds the usable context (below),
-    gets HTTP 400. A request that passes runs to its `max_tokens` unless it stops earlier.
+    gets HTTP 400 on `/v1/chat/completions` and `/v1/completions`. On `/v1/messages` and `/v1/responses` the answer gets the
+    tokens that are left, and only a prompt that is too long gets HTTP 400, on `/v1/responses` with the error code
+    `context_length_exceeded`. A request that passes runs to its `max_tokens` unless it stops earlier or
+    the space for its tokens runs out (`KV pages exhausted`, see below).
 
   Under load, more than `DGX_MAX_WAITING` queued requests (default 256) get HTTP 429 with `Retry-After`. With
   `DGX_QUEUE_TIMEOUT_S` set (default off), a request still queued past it gets 503, or an error event if it is
@@ -887,7 +924,9 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   `minimal` -> `low`, `medium` -> `high`, `max` -> `xhigh` (SETTINGS.md, "Qwen4 reasoning effort names"). Muse Glimmer:
   `low`, `medium`, `high` and `xhigh` as they are, `none` and `minimal` -> `low`, `max` -> `xhigh`; it cannot answer
   without thinking (SETTINGS.md, "Muse Glimmer reasoning effort names"). On every model any other effort value gets HTTP
-  400 naming the accepted ones; none is run at a default instead.
+  400 naming the accepted ones; none is run at a default instead. On `/v1/messages`,
+  `"thinking": {"type": "disabled"}` wins over an effort in the same request, which is then ignored; Muse Glimmer
+  then thinks at `low`.
 
 - **Device errors.** A device error no longer ends the server.
   - **One request.** If the GPU flags a single request's lane (a NaN or infinity in the model's output), only
@@ -921,6 +960,9 @@ All routes share port 8100 and one model, with up to 8 requests decoding at once
   - **72** when the engine stopped on any other error. Open requests get an error first. A supervisor should restart the
     server.
   - Otherwise it runs until a signal stops it.
+
+  With `dgxer start --foreground`, as in the unit of `dgxer service`, a server in a container that Docker stopped, for example
+  in an upgrade of Docker, ends with **1** and not with 143. The unit then starts it again.
 
 The full contract is in the module comments of `crates/server/src/api.rs`, `anthropic.rs` and `responses.rs`.
 
@@ -967,8 +1009,12 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
   follow-up reads only what came after the last full 2,048 tokens of its session's previous prompt. Two cases take
   longer. When a session has ended and a new one starts with the same beginning, such as a system prompt, the first
   session's next turn can read its own part again; this happens once for each new common beginning. With more than 8
-  sessions a follow-up can read part of its prompt again. Numbers that are computed again can round differently, so
-  greedy output can differ at a near-tie.
+  sessions, those that have ended included, a follow-up can read part of its prompt again: the cache may keep a shared beginning
+  and drop one session's own last part, also when only 8 of them run. A common beginning can also lose its place: with
+  about 7 or more other long sessions in the cache, most often when new sessions run one after another, each after the end
+  of the one before. This concerns prompts that go on past the next full 2,048 tokens behind the common beginning. Then
+  each new session reads it again. Numbers that are computed again can round differently, so greedy output can differ at a
+  near-tie.
 - **A tag in an old answer.** An assistant message that you send back without a reasoning field can still hold one live
   `</think>`: its first one is read as the end of its reasoning. Every other special spelling in a conversation's history is text.
 - **Greedy output can differ with batch composition.** Requests share verify rounds, so at a near-tie between two
@@ -986,14 +1032,41 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
   format, with status 200. Send the tools without a format, and ask for the format in a request of its own when the tools are done.
   Codex with `--output-schema` sends its schema together with its tools, so this limit applies: leave the option out.
 - **Lists of allowed values in tool calls.** With automatic tool choice the model sees such a list, and dgxer does not enforce
-  it. With a forced tool call, dgxer enforces it only when it is written directly into a required parameter that does not
-  allow `null`; a list of numbers also needs its type. For an optional parameter, a parameter that allows `null`, or a list
-  that comes from a class (`$ref`, as pydantic writes an `Enum`), check the value in your program.
-- **Forced tool calls with a class.** A forced call is refused with HTTP 400 when one of its parameters is an optional class, or
-  a list or dictionary of a class. Use automatic tool choice for such a tool.
+  it: check the value in your program. A forced tool call holds only values from the list, also when the list comes from a
+  class (`$ref`, as pydantic writes an `Enum`) or allows `null`. The next point names the exceptions.
+- **What a forced call does not enforce.** A few schemas leave a parameter as free text, so a value outside the schema can
+  come: a parameter that is itself a class (a plain `$ref` to an object), a list behind 64 or more references and options in
+  a row (beside a type other than text, the request can get HTTP 400 instead), a list inside `anyOf` or `oneOf` beside the
+  schema `false`, and a list with a very large whole number: one that 64 bits do not hold, or one from 2^53 on that is written
+  with a point or an exponent, such as `1e16`. In the last two cases a listed text such as `"007"` can also arrive as a number.
+  Rules about a text, such as `pattern`, `minLength` and `format`, are not enforced either, nor is every rule that stands
+  beside a list of values. Let each `$ref` point into the schema's `$defs` or `definitions`: a reference by `$id` is not
+  followed, and one to another parameter, such as `#/properties/a`, can get HTTP 400 or leave free text. Check these values
+  in your program.
+- **Listed texts beside other kinds of values in a forced call.** Some parameters allow listed texts beside numbers, objects or arrays,
+  with a class (`$ref`) among them, such as Pydantic's `Color | int` or `Color | list[int]`. Such a request can get HTTP 400, and the
+  message names the parameter. Where it is taken, as with `Item | Literal["auto"]`, the list may not be enforced: then any text can
+  come. Check the value in your program.
+- **Parameters that do not stand in `properties`.** A forced call has the parameters that stand in `properties` at the top of
+  the function's schema, and no others. When a function has its parameters only behind a `$ref`, in `allOf`, `anyOf` or `oneOf`,
+  or under any name (`additionalProperties`, `patternProperties`), a forced call comes without parameters, and the server's log
+  names the function. Write the parameters in `properties` at the top, or leave the choice of the tool to the model. What stands
+  beside `properties`, such as a `oneOf` that asks for one of two parameters, is not enforced.
+- **`strict` in a tool definition has no effect.** With automatic tool choice no call is held to its schema.
 - **Known issues** are in the [issue list](https://github.com/salient-data/dgxer/issues) of this repository.
+- **Call markup in a list of allowed values.** A forced call is refused with HTTP 400 when one of the listed texts holds the
+  model's own call markup in such a way that the value would reach your program changed. The message names the text.
+  Version 1.13 took such a request, also when the model then wrote another of the texts.
+  So is a request with more than 20,000 listed texts that hold `<` or `&`.
+- **Very large lists in a forced call.** The lists and class definitions of all tools may come to 1 MiB, counted once for each
+  parameter that uses them. Beyond that the request gets HTTP 400.
+- **Options and references inside one another.** They let a short schema stand for very many values. The server limits the work
+  for the tools of one request. A forced call beyond the limit gets HTTP 400. Reading a call that the model made without being
+  forced has a limit of its own. Beyond that one the call arrives all the same, and its values get their types as in version 1.13,
+  without a look at the listed values. The server's log then names the tool.
 - **`min_tokens` with a tool call.** The reply cannot end before `min_tokens`. After a forced call the model must then write more
-  calls until the count is reached. Leave `min_tokens` out of such requests.
+  calls until the count is reached. With Muse, `parallel_tool_calls: false` ends the reply after its one call all the same.
+  Leave `min_tokens` out of such requests.
 - **`tool_choice: "none"` with tools in the request.** If the model writes a call all the same, the call is removed from the
   reply, and `content` can be `null`.
 - **Usable context.** 262,080 tokens with copy drafts on and 262,112 with them off, or with Muse Glimmer, at the default
@@ -1057,9 +1130,16 @@ and CUDA are trademarks of NVIDIA Corporation. dgxer is an independent project; 
 
 ## Tests
 
-`cargo test --workspace` runs the CPU tests. Tests that launch CUDA are `#[ignore]`; run them with
-`cargo test -- --ignored` on a Spark. The kernel reference tests compare against fixtures that you generate
-locally from your own copy of the checkpoint: see [crates/TEST-FIXTURES.md](crates/TEST-FIXTURES.md).
+A build is for one model, which `DGX_MODEL` names: `qwen4`, `qwen38` or `muse`. This command runs the CPU tests of the
+build for Qwen4:
+
+```bash
+DGX_MODEL=qwen4 cargo test --release --workspace
+```
+
+Tests that launch CUDA are `#[ignore]`. To run them on a Spark, add `-- --ignored` to the command. The kernel reference
+tests compare against fixtures that you generate locally from your own copy of the checkpoint: see
+[crates/TEST-FIXTURES.md](crates/TEST-FIXTURES.md).
 
 ## License and notices
 

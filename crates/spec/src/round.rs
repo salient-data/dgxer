@@ -591,6 +591,9 @@ pub const LERR_CATCHUP: u32 = 1;
 /// A sampled row of the lane held a NaN or an infinity: its output is not trustworthy.
 /// There is no global bit for this error.
 pub const LERR_NONFINITE: u32 = 2;
+/// The lane ran, and the round gave it no token for another reason: its grammar mask allowed none, or the sampler lacked
+/// the full logits. There is no global bit for this error.
+pub const LERR_NO_TOKEN: u32 = 4;
 
 impl NextRound {
     /// Sequence s's next-round input tokens.
@@ -983,6 +986,9 @@ impl RoundBufs {
 
     /// Posts a lane op (its `seq` is assigned here) and returns the seq.
     ///
+    /// The seq only grows, and it does not wrap: its 32 bits last for 2^31 requests, each with a START and a STOP. At one
+    /// request a second that is 68 years of one process.
+    ///
     /// # Panics
     /// If [`MAILBOX_OPS`] ops are already unapplied: the new op would overwrite one the device has not read, and
     /// round_lanes would stop at that slot for good (RC47 item 1). A loud failure, never a silent stall.
@@ -1029,25 +1035,29 @@ impl RoundBufs {
 
     /// The next round's rows once round `t` has published them.
     pub fn next_round(&self, t: u32) -> Option<NextRound> {
-        published(self.rounds.as_ref().unwrap_or(&self.next).as_slice(), t)
+        let slots = self.rounds.as_ref().unwrap_or(&self.next);
+        // SAFETY: all slots of a mapped buffer, which the device alone writes.
+        unsafe { published(slots.entry_ptr(0), slots.len(), t) }
     }
 
     /// Round `t`'s logprobs of sequence `s`'s emitted tokens, if current
     /// (with [`lse_src`](Self::lse_src) set).
     pub fn logprobs(&self, t: u32, s: usize) -> Option<SampleLogprobs> {
-        let o = &self.lp_ring.as_slice()[(t as usize % RING_DEPTH) * self.n_seqs + s];
-        // SAFETY: the tag is written last behind a system fence.
-        let tag = unsafe { std::ptr::read_volatile(&o.tag) };
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        (tag == t).then(|| unsafe { std::ptr::read_volatile(o) })
+        let o = self.lp_ring.entry_ptr((t as usize % RING_DEPTH) * self.n_seqs + s);
+        // SAFETY: a live entry of the mapped ring; the device alone writes it, the tag last.
+        unsafe { tagged(o, &raw mut (*o).tag, t) }
+    }
+
+    /// What round `t` (1-based) gave sequence `s`, if its ring entry is current.
+    pub fn output(&self, t: u32, s: usize) -> Option<SampleOut> {
+        let o = self.ring.entry_ptr((t as usize % RING_DEPTH) * self.n_seqs + s);
+        // SAFETY: as in `logprobs`.
+        unsafe { tagged(o, &raw mut (*o).tag, t) }
     }
 
     /// The tokens round `t` (1-based) emitted for sequence `s`, if its ring entry is current.
-    pub fn emitted(&self, t: u32, s: usize) -> Option<&[i32]> {
-        let o = &self.ring.as_slice()[(t as usize % RING_DEPTH) * self.n_seqs + s];
-        // SAFETY: the tag is written last behind a system fence.
-        let tag = unsafe { std::ptr::read_volatile(&o.tag) };
-        (tag == t).then(|| &o.tokens[..o.n_tokens as usize])
+    pub fn emitted(&self, t: u32, s: usize) -> Option<Vec<i32>> {
+        self.output(t, s).map(|o| o.tokens().to_vec())
     }
 
     /// Diagnosis (census, debug-poison builds): the device address of `sample_prep`'s output rows
@@ -1064,10 +1074,7 @@ impl RoundBufs {
 
     /// The sampler status (sample::STATUS_*) round `t` reported for sequence `s`, if its ring entry is current.
     pub fn status(&self, t: u32, s: usize) -> Option<i32> {
-        let o = &self.ring.as_slice()[(t as usize % RING_DEPTH) * self.n_seqs + s];
-        // SAFETY: as in `emitted`; the status is written before the tag.
-        let tag = unsafe { std::ptr::read_volatile(&o.tag) };
-        (tag == t).then(|| unsafe { std::ptr::read_volatile(&o.status) })
+        self.output(t, s).map(|o| o.status)
     }
 
     /// Captures the round graph. `forward_a(stream, R)` (layer 0), `join(stream)`
@@ -1220,18 +1227,125 @@ pub fn round_slot(t: u32, slots: usize) -> usize {
     t as usize % slots
 }
 
+/// The entry at `o` by value, if its tag is round `t`'s. The device writes the tag last, behind a system fence.
+///
+/// The fence keeps the reads of the rest behind the read of the tag. Without it the processor may take the rest from its
+/// cache, as the round that had the entry before left it. Each kind of entry is read here, so each has its own fence.
+///
+/// # Safety
+/// `o` points to a live entry and `tag` to its tag, both from the allocation and not from a shared reference. The writer puts
+/// the tag in last, behind a fence. An entry that is written again while it is copied comes out mixed; how long it stands is
+/// the writer's side of the matter.
+unsafe fn tagged<T: Copy>(o: *mut T, tag: *mut u32, t: u32) -> Option<T> {
+    use std::sync::atomic::{AtomicU32, Ordering, fence};
+    // SAFETY: an aligned word of the entry. Atomic, because it may be written at this moment.
+    if unsafe { AtomicU32::from_ptr(tag) }.load(Ordering::Relaxed) != t {
+        return None;
+    }
+    fence(Ordering::Acquire);
+    // SAFETY: the tag says that the writer is done. Volatile, because the writer is the device.
+    Some(unsafe { std::ptr::read_volatile(o) })
+}
+
+#[cfg(test)]
+mod tagged_tests {
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicU32, Ordering, fence};
+    use std::time::{Duration, Instant};
+
+    use super::{SampleOut, tagged};
+    use crate::sample::MAX_OUT;
+
+    #[test]
+    fn an_entry_is_given_only_to_its_own_round() {
+        let mut o = SampleOut { tag: 7, n_tokens: 2, status: 3, n_accepted: 1, ..Default::default() };
+        o.tokens[..3].copy_from_slice(&[11, 12, 13]);
+        let o = &raw mut o;
+        let read = |t: u32| unsafe { tagged(o, &raw mut (*o).tag, t) };
+        let got = read(7).unwrap();
+        assert_eq!((got.tokens(), got.status, got.n_accepted), (&[11, 12][..], 3, 1));
+        assert!(read(6).is_none() && read(7 + super::RING_DEPTH as u32).is_none());
+    }
+
+    /// Two entries that one thread writes and another reads.
+    struct Ring([UnsafeCell<SampleOut>; 2]);
+    // SAFETY: the threads below take turns by the tag and by `read`.
+    unsafe impl Sync for Ring {}
+
+    /// One thread writes entries in the device's order, the other reads each as soon as its tag is there. The reader has the
+    /// entry's old words in its cache, so a read that runs ahead of the tag's gives them.
+    ///
+    /// The writer's words are atomic and its fence stands before the tag, so with the reader's fence the two threads have no data
+    /// race, and the reader's plain reads are allowed. It shows the reader's half on the processor; the device's half is its own
+    /// order of writes, which no test here can show.
+    #[test]
+    fn the_rest_of_an_entry_is_never_older_than_its_tag() {
+        const ROUNDS: u32 = 1_000_000;
+        let (ring, read) = (Ring([UnsafeCell::default(), UnsafeCell::default()]), AtomicU32::new(0));
+        let (ring, read, t0) = (&ring, &read, Instant::now());
+        let in_time = |t: u32| assert!(t0.elapsed() < Duration::from_secs(120), "round {t}: the other thread has stopped");
+        let old = std::thread::scope(|threads| {
+            threads.spawn(move || {
+                for t in 1..=ROUNDS {
+                    while read.load(Ordering::Acquire) + 2 <= t {
+                        in_time(t);
+                        std::hint::spin_loop();
+                    }
+                    let p = ring.0[t as usize % 2].get();
+                    // SAFETY: aligned words of a live entry. The reader is through with round t - 2, and reads nothing of this
+                    // entry but its tag until the tag is t.
+                    let put = |word: *mut u32, v: u32| unsafe { AtomicU32::from_ptr(word) }.store(v, Ordering::Relaxed);
+                    unsafe {
+                        for j in 0..MAX_OUT {
+                            put((&raw mut (*p).tokens[j]).cast(), t);
+                        }
+                        put((&raw mut (*p).n_tokens).cast(), 1 + t % MAX_OUT as u32);
+                        put((&raw mut (*p).status).cast(), t);
+                        fence(Ordering::Release);
+                        put(&raw mut (*p).tag, t);
+                    }
+                }
+            });
+            let mut old = 0;
+            for t in 1..=ROUNDS {
+                let p = ring.0[t as usize % 2].get();
+                let o = loop {
+                    // SAFETY: a live entry; `tagged` reads the rest only under round t's tag.
+                    if let Some(o) = unsafe { tagged(p, &raw mut (*p).tag, t) } {
+                        break o;
+                    }
+                    in_time(t);
+                    std::hint::spin_loop();
+                };
+                old += u32::from(o.status != t as i32 || o.n_tokens != 1 + t % MAX_OUT as u32 || o.tokens.iter().any(|&x| x != t as i32));
+                read.store(t, Ordering::Release);
+            }
+            old
+        });
+        assert_eq!(old, 0, "of {ROUNDS} entries had words of an older round under the new tag");
+    }
+}
+
 /// Round `t`'s word to the host, if its slot holds it. None before the round has ended, and for good once a later round has written the same slot.
-fn published(slots: &[NextRound], t: u32) -> Option<NextRound> {
-    let p: *const NextRound = &slots[round_slot(t, slots.len())];
-    // SAFETY: tag is written last behind a system fence; the copy follows the tag read.
-    let tag = unsafe { std::ptr::read_volatile(&(*p).tag) };
-    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-    (tag == t).then(|| unsafe { std::ptr::read_volatile(p) })
+///
+/// # Safety
+/// `slots` points to `n` live blocks, from the allocation and not from a shared reference.
+unsafe fn published(slots: *mut NextRound, n: usize, t: u32) -> Option<NextRound> {
+    // SAFETY: one of the `n` blocks; its tag is written last behind a system fence.
+    unsafe {
+        let p = slots.add(round_slot(t, n));
+        tagged(p, &raw mut (*p).tag, t)
+    }
 }
 
 #[cfg(test)]
 mod published_tests {
-    use super::{NextRound, published, round_slot};
+    use super::{NextRound, round_slot};
+
+    fn published(slots: &mut [NextRound], t: u32) -> Option<NextRound> {
+        // SAFETY: all blocks of the slice.
+        unsafe { super::published(slots.as_mut_ptr(), slots.len(), t) }
+    }
 
     /// What the device does at the end of round `t`.
     fn end(slots: &mut [NextRound], t: u32) {
@@ -1255,8 +1369,8 @@ mod published_tests {
                 end(slots, 2 * t);
             }
             // With one block the first of the two is gone, however often the host asks.
-            assert!((0..1000).all(|_| published(&one, 2 * t - 1).is_none()));
-            assert_eq!([2 * t - 1, 2 * t].map(|t| published(&many, t).map(|n| (n.tag, n.applied))), [2 * t - 1, 2 * t].map(|t| Some((t, 100 + t))));
+            assert!((0..1000).all(|_| published(&mut one, 2 * t - 1).is_none()));
+            assert_eq!([2 * t - 1, 2 * t].map(|t| published(&mut many, t).map(|n| (n.tag, n.applied))), [2 * t - 1, 2 * t].map(|t| Some((t, 100 + t))));
         }
     }
 }

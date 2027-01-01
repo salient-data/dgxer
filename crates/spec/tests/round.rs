@@ -116,7 +116,7 @@ fn run(e: &Env, b: &RoundBufs, exec: &dgx_gpu::GraphExec, rounds: u32) -> (Vec<V
         for (q, o) in out.iter_mut().enumerate() {
             let toks = b.emitted(t, q).unwrap_or_else(|| panic!("round {t} seq {q}: no ring entry"));
             acc += toks.len() - 1;
-            o.extend_from_slice(toks);
+            o.extend(toks);
         }
         per_round.push(acc);
     }
@@ -268,7 +268,7 @@ fn lanes_start_stop_and_gate() {
         for (s, r) in runs.iter_mut().enumerate() {
             let toks = b.emitted(*t, s).unwrap_or_else(|| panic!("round {t} lane {s}: no ring entry"));
             if let Some(cur) = r.last_mut() {
-                cur.2.extend_from_slice(toks);
+                cur.2.extend(toks);
             } else {
                 assert!(toks.is_empty(), "lane {s} never started but emitted {toks:?}");
             }
@@ -345,7 +345,7 @@ fn run_rows(e: &Env, b: &RoundBufs, exec: &dgx_gpu::GraphExec, rounds: u32) -> (
         assert_eq!(st[0].error, 0, "round {t}: device error bits (rows outside the graph's branches)");
         rows.push(st[0].rows);
         for (q, o) in out.iter_mut().enumerate() {
-            o.extend_from_slice(b.emitted(t, q).unwrap_or_else(|| panic!("round {t} seq {q}: no ring entry")));
+            o.extend(b.emitted(t, q).unwrap_or_else(|| panic!("round {t} seq {q}: no ring entry")));
         }
     }
     (out, rows)
@@ -512,7 +512,7 @@ fn copy_lanes_out(e: &Env, flags: u32, max_rows: usize, rounds: u32, soft: u32, 
             if copied[q] > 0 {
                 assert_eq!(toks.len(), copied[q] as usize + 1, "flags {flags}, max_rows {max_rows}, round {t}, lane {q}: a copied draft was rejected");
             }
-            o.extend_from_slice(toks);
+            o.extend(toks);
         }
         copied = (0..n).map(|q| sv.copy[q]).collect();
     }

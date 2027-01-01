@@ -148,6 +148,11 @@ impl LaneTable {
         self.lanes.iter().position(|l| matches!(l, LaneState::Free))
     }
 
+    /// How many lanes are free.
+    pub fn free_lanes(&self) -> usize {
+        self.lanes.iter().filter(|l| matches!(l, LaneState::Free)).count()
+    }
+
     pub fn running(&self) -> usize {
         self.lanes.iter().filter(|l| matches!(l, LaneState::Running { .. })).count()
     }

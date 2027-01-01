@@ -25,7 +25,9 @@ TAG="${TAG:-dgxer:$RELEASE-sources}"
 CACHE="${CACHE:-$HOME/.cache/dgxer/image-inputs}"
 STAGE_ONLY="${STAGE_ONLY:-}"
 [[ -z "$STAGE_ONLY" || ! -e "$STAGE_ONLY" ]] || die "STAGE_ONLY=$STAGE_ONLY exists; name a new directory"
-git diff --quiet HEAD || die "the tree has changes that are not committed"
+# One commit for the whole run: the archive holds it, README and the label name it, and the files beside it are its files.
+COMMIT="$(git rev-parse HEAD)"
+git diff --quiet "$COMMIT" || die "the tree has changes that are not committed"
 # The image publishes the whole commit. So a release is built only from a tree that holds dgxer's public source and nothing
 # else, neither in the commit nor beside it. PUBLIC_FILES has every path of the public source, one pattern a line: a new
 # public file that no line fits is refused until it is added here. A file that the .gitignore at the top names is build
@@ -43,22 +45,21 @@ PUBLIC_FILES='^(\.gitignore|CHANGELOG\.md|Cargo\.lock|Cargo\.toml|LICENSE|NOTICE
 ^tools/install-bins(-muse)?\.txt$
 ^tools/weights/([^/]+\.manifest|packs\.tsv)$
 ^tools/tests/(install-container/(Dockerfile|check-sass\.sh|run\.sh)|install-golden/[^/]+\.out|install-v1\.9\.sh)$
-^tools/tests/test_(build_image|collect_licenses|install|prepare_weights)\.sh$
+^tools/tests/test_(build_image|collect_licenses|install|prepare_weights|readme_tool_calls)\.sh$
 ^tools/tests/test_(check_image_layers|csf_decode|cuda_notices)\.py$'
 if [[ "$RELEASE" != dev || "$TAG" =~ :v[0-9]+\.[0-9][^/]*$ ]]; then
-  TRACKED="$(git ls-tree -r --name-only HEAD)" && IGNORED="$(git ls-files --cached --ignored --exclude-from=.gitignore)" \
+  TRACKED="$(git ls-tree -r --name-only "$COMMIT")" && IGNORED="$(git ls-files --cached --ignored --exclude-from=.gitignore)" \
     && BESIDE="$(git ls-files --others --exclude-from=.gitignore)" || die "git cannot list the files of this folder"
   UNKNOWN="$(grep -vE "$PUBLIC_FILES" <<< "$TRACKED")" || (( $? == 1 )) || die "the check against PUBLIC_FILES failed"
   mapfile -t OTHER < <(printf '%s\n' "$UNKNOWN" "$IGNORED" "$BESIDE" | sed '/^$/d' | LC_ALL=C sort -u)
   (( ${#OTHER[@]} == 0 )) || die "the image $TAG is built from a clean clone of https://github.com/salient-data/dgxer; not part of it, ${#OTHER[@]} in all: ${OTHER[*]:0:5}. A new public file needs a line in PUBLIC_FILES (tools/build-sources-image.sh)"
 fi
-COMMIT="$(git rev-parse HEAD)"
 bash tools/fetch-inputs.sh docker/python/inputs.tsv "$CACHE"
 bash tools/fetch-inputs.sh docker/ubuntu-sources.tsv "$CACHE/ubuntu"
 if [[ -n "$STAGE_ONLY" ]]; then CTX="$STAGE_ONLY"; mkdir -p "$CTX"
 else CTX="$(mktemp -d)"; trap 'rm -rf "$CTX"' EXIT; fi
 mkdir "$CTX"/{dgxer,crates,python,ubuntu}
-git archive --format=tar.gz --prefix="dgxer-$RELEASE/" -o "$CTX/dgxer/dgxer-$RELEASE.tar.gz" HEAD
+git archive --format=tar.gz --prefix="dgxer-$RELEASE/" -o "$CTX/dgxer/dgxer-$RELEASE.tar.gz" "$COMMIT"
 while IFS= read -r f; do cp "$CACHE/$f" "$CTX/python/"; done < <(awk -F'\t' '!/^#/ { print $4 }' docker/python/inputs.tsv)
 while IFS= read -r f; do cp "$CACHE/ubuntu/$f" "$CTX/ubuntu/"; done < <(tail -n +2 docker/ubuntu-sources.tsv | cut -f3 | sort -u)
 python3 -I - "$CTX/crates" <<'EOF'
@@ -99,8 +100,10 @@ cuda-toolkit-13-0-config-common, cuda-toolkit-13-config-common and cuda-toolkit-
 SHA256SUMS lists every file.
 EOF
 (cd "$CTX" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
-find "$CTX" -exec touch -h -d "@$(git log -1 --format=%ct)" {} +
+find "$CTX" -exec touch -h -d "@$(git log -1 --format=%ct "$COMMIT")" {} +
 chmod -R u=rwX,go=rX "$CTX"
+# The lists of files, the crates and the Dockerfile come from the folder and not from the archive.
+[[ "$(git rev-parse HEAD)" == "$COMMIT" ]] && git diff --quiet "$COMMIT" || die "the commit or its files changed during the build"
 echo "files    $(wc -l < "$CTX/SHA256SUMS") files, $(du -sm "$CTX" | cut -f1) MB"
 if [[ -n "$STAGE_ONLY" ]]; then echo "staged   $CTX; no docker build (STAGE_ONLY)"; exit 0; fi
 docker build --progress=plain --no-cache --target sources -f docker/dgxer.Dockerfile \

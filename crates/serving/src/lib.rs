@@ -53,6 +53,7 @@ extern crate dgx_muse as dgx_engine;
 mod admit_gate;
 pub mod config;
 mod hang_watch;
+mod lanes_soon;
 mod log;
 mod pictures;
 mod ple_watch;

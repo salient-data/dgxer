@@ -8,6 +8,7 @@
 //! each with its reason.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::encoder_qwen4::{Refusal, RefusalClass, Segment, shown};
 use crate::pyjson::{Py, float_repr, loads};
@@ -247,6 +248,14 @@ fn body(m: &Dict, at: &str, pictures: Option<usize>) -> Result<Body, Refusal> {
     Ok(out)
 }
 
+/// The recipients of messages that are no calls ([`crate::parser_muse`]): a call of a function with such a name could not
+/// be told from them.
+const OWN_RECIPIENTS: [&str; 4] = ["self", "commentary", "user", "developer"];
+
+/// The names of all tool results together, in bytes. A prompt holds each name twice, whatever the length of the result,
+/// so a long name with many results would grow far beyond the request.
+const MOST_NAME_BYTES: usize = 16 << 20;
+
 /// The function of a tool: `{"type": "function", "function": {...}}`, or the function itself.
 fn function<'a>(t: &'a Py, at: &str) -> Result<(&'a Dict, &'a str), Refusal> {
     let form = |message: String| Refusal { class: RefusalClass::ToolForm, message, param: "tools" };
@@ -261,7 +270,11 @@ fn function<'a>(t: &'a Py, at: &str) -> Result<(&'a Dict, &'a str), Refusal> {
     if !matches!(get(f, "defer_loading"), None | Some(Py::Bool(false))) {
         return Err(form(format!("{at}: defer_loading is not supported")));
     }
-    Ok((f, string(f, "name", at, "tools")?.ok_or_else(|| form(format!("{at}: a function needs a name")))?))
+    let name = string(f, "name", at, "tools")?.ok_or_else(|| form(format!("{at}: a function needs a name")))?;
+    if OWN_RECIPIENTS.contains(&name.trim()) {
+        return Err(form(format!("{at}: a function cannot have the name {}: Muse addresses its own messages with it", shown(name))));
+    }
+    Ok((f, name))
 }
 
 /// One line for each function: name, description, parameters. A schema that does not say whether other parameters are
@@ -405,23 +418,28 @@ fn assistant(out: &mut Out, m: &Dict, at: &str, next_is_assistant: bool) -> Resu
 }
 
 /// The tool that a result belongs to: its own `name`, else the call with its id (the last one with this id), else the id.
-fn result_name<'a>(m: &'a Dict, messages: &[&'a Dict], at: &str) -> Result<&'a str, Refusal> {
+fn result_name<'a>(m: &'a Dict, named: &HashMap<&'a str, &'a str>, at: &str) -> Result<&'a str, Refusal> {
     if let Some(n) = string(m, "name", at, "messages")? {
         return Ok(n);
     }
     let id = string(m, "tool_call_id", at, "messages")?.ok_or_else(|| malformed("messages", format!("{at}: a tool message needs a name or a tool_call_id")))?;
+    Ok(named.get(id).copied().unwrap_or(id))
+}
+
+/// The function names of all calls of the conversation by the call's id. Of two calls with one id the last one counts.
+fn called<'a>(messages: &[&'a Dict]) -> HashMap<&'a str, &'a str> {
     let calls = messages.iter().filter_map(|m| match get(m, "tool_calls") {
         Some(Py::List(c)) => Some(c),
         _ => None,
     });
-    let mut named = calls.flatten().filter_map(|c| match c {
-        Py::Dict(c) if matches!(get(c, "id"), Some(Py::Str(x)) if x == id) => match get(c, "function") {
-            Some(Py::Dict(f)) => string(f, "name", at, "messages").ok().flatten(),
-            _ => None,
-        },
-        _ => None,
-    });
-    Ok(named.next_back().unwrap_or(id))
+    calls
+        .flatten()
+        .filter_map(|c| {
+            let Py::Dict(c) = c else { return None };
+            let (Some(Py::Str(id)), Some(Py::Dict(f))) = (get(c, "id"), get(c, "function")) else { return None };
+            Some((id.as_str(), string(f, "name", "", "messages").ok().flatten()?))
+        })
+        .collect()
 }
 
 /// Encodes a request. `tools`: `None` and an empty list are the same.
@@ -451,12 +469,17 @@ pub fn encode(messages: &[Py], tools: Option<&[Py]>, s: &Settings) -> Result<Enc
     let mut out = Out::default();
     out.token("<|begin_of_text|>");
     out.message("system", &system(&instructions, tools.unwrap_or_default(), s)?, EOT);
+    let (named, mut name_bytes) = (called(&all), 0);
     for i in usize::from(own)..all.len() {
         let (m, at) = (all[i], format!("messages.{i}"));
         match roles[i] {
             "assistant" => assistant(&mut out, m, &at, roles.get(i + 1) == Some(&"assistant"))?,
             "tool" => {
-                let name = result_name(m, &all, &at)?;
+                let name = result_name(m, &named, &at)?;
+                name_bytes += name.len();
+                if name_bytes > MOST_NAME_BYTES {
+                    return Err(malformed("messages", format!("{at}: the names of the tool results are longer than {MOST_NAME_BYTES} bytes together")));
+                }
                 let before = format!("<tool_output name=\"{}\">\n", esc_attr(name));
                 out.message_with_pictures(&format!("tool {}", esc_header(name)), &before, &body(m, &at, s.pictures)?, "\n</tool_output>");
             }
@@ -759,5 +782,46 @@ mod tests {
         assert_eq!(text("{"), Err(RefusalClass::ArgumentsInvalidJson));
         assert_eq!(text("[1]"), Err(RefusalClass::ArgumentsScalar));
         assert_eq!(text(r#"{"v": NaN}"#), Err(RefusalClass::NonFinite));
+    }
+
+    /// A function that has the name of one of the model's own recipients is refused, in both forms of a tool; others are not.
+    #[test]
+    fn a_function_cannot_have_a_recipients_name() {
+        let ask = |name: &str, wrapped: bool| {
+            let f = format!(r#"{{"name": "{name}", "parameters": {{"type": "object"}}}}"#);
+            let tool = if wrapped { format!(r#"{{"type": "function", "function": {f}}}"#) } else { f };
+            run(&loads(&format!(r#"{{"messages": [{{"role": "user", "content": "a"}}], "tools": [{tool}], "add_generation_prompt": true, "current_date": "2026-12-28"}}"#)).unwrap())
+        };
+        for name in OWN_RECIPIENTS.into_iter().chain([" user"]) {
+            for wrapped in [true, false] {
+                let r = ask(name, wrapped).unwrap_err();
+                assert_eq!((r.class, r.param), (RefusalClass::ToolForm, "tools"), "{name:?}");
+                assert!(r.message.contains(name.trim()), "{}", r.message);
+            }
+        }
+        for name in ["user_info", "get_user", "User", "myself"] {
+            assert!(ask(name, true).is_ok(), "{name:?}");
+        }
+    }
+
+    /// A long name with many results is refused before the prompt grows; the name of a result is that of the last call with its id.
+    #[test]
+    fn long_names_of_tool_results_are_refused() {
+        let ask = |name: &str, results: usize| {
+            let result = r#", {"role": "tool", "tool_call_id": "c", "content": "x"}"#.repeat(results);
+            let call = |n: &str| format!(r#"{{"id": "c", "type": "function", "function": {{"name": "{n}", "arguments": "{{}}"}}}}"#);
+            let text = format!(
+                r#"{{"messages": [{{"role": "assistant", "content": "", "tool_calls": [{}, {}]}}{result}], "add_generation_prompt": true, "current_date": "2026-12-28"}}"#,
+                call("first"),
+                call(name)
+            );
+            run(&loads(&text).unwrap())
+        };
+        let mib = "n".repeat(1 << 20);
+        assert!(ask(&mib, 16).is_ok());
+        let r = ask(&mib, 17).unwrap_err();
+        assert_eq!((r.class, r.param), (RefusalClass::Malformed, "messages"));
+        assert!(r.message.len() < 200, "the message does not repeat the name");
+        assert!(joined(&ask("last", 2).unwrap()).contains("<tool_output name=\"last\">"));
     }
 }

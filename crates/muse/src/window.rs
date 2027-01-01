@@ -26,7 +26,7 @@ pub const fn span(n: usize) -> usize {
 
 /// Pages of a pool that cannot run dry, without the page of nobody. `ahead`: most rows of all rounds that may be queued for a session.
 pub const fn pages(lanes: usize, snapshots: usize, pass_rows: usize, ahead: usize) -> usize {
-    lanes * span(BEFORE + ahead) + pass_rows.div_ceil(PAGE_TOKENS) + snapshots * span(BEFORE)
+    (lanes * span(BEFORE + ahead) + pass_rows.div_ceil(PAGE_TOKENS)).saturating_add(snapshots.saturating_mul(span(BEFORE)))
 }
 
 /// Pages behind each other: the one of block `first`, and those that follow.

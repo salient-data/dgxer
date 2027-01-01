@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tools/build-image.sh's tag, base and docker build flags, without building anything (BUILD_FLAGS_ONLY=1): a release
 # build passes --no-cache, a development build does not. What it stages of recipes/, with stand-ins for every build. And
-# what it, tools/build-sources-image.sh, tools/build-python.sh and tools/fetch-inputs.sh refuse. No network, no Docker.
+# what it, tools/build-sources-image.sh, tools/build-python.sh and tools/fetch-inputs.sh refuse. And one whole run with
+# stand-ins. No network, no Docker.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
@@ -122,11 +123,87 @@ staged staged-clean "recipes/one.toml " RELEASE=v9.10
 mkdir "$R/recipes/target"; echo x > "$R/recipes/target/extra.toml"
 staged staged-without-an-ignored-file "recipes/one.toml " RELEASE=v9.10
 staged staged-by-tag "recipes/one.toml " TAG=dgxer:v9.10 DGXER_VERSION=none
+# The commit or a file changes while the files are copied: here the Python build does it. A release stops, and a development
+# build goes on.
+printf '#!/bin/sh\nmkdir -p "$1" "$2"; echo x > "$2/INDEX.tsv"\ncase "$MOVE" in commit) git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m moved ;; file) echo moved >> README.md ;; esac\n' > "$R/tools/build-python.sh"
+"${G[@]}" add tools/build-python.sh; "${G[@]}" commit -qm moves; "${G[@]}" tag v9.11
+refuses staged-commit-moves "the commit changed during the build" image MODELS=qwen4 STAGE_ONLY="$T/ctx3" RELEASE=v9.11 MOVE=commit
+"${G[@]}" reset -q --hard v9.11
+refuses staged-file-changes "in all: README.md" image MODELS=qwen4 STAGE_ONLY="$T/ctx4" RELEASE=v9.11 MOVE=file
+"${G[@]}" reset -q --hard v9.11
+staged staged-development-file-changes "recipes/one.toml " MOVE=file DGXER_VERSION=none
+"${G[@]}" reset -q --hard v9.11
+# The sources image: one commit from the first line to the last. The stand-in for the downloads moves the folder on.
+S="$T/sources"; mkdir -p "$S/tools" "$S/docker/python"; cp "$ROOT/tools/build-sources-image.sh" "$S/tools/"
+echo '# none' > "$S/docker/python/inputs.tsv"; echo head > "$S/docker/ubuntu-sources.tsv"; echo first > "$S/README.md"
+printf '[[package]]\nname = "own"\nversion = "1.0.0"\n' > "$S/Cargo.lock"
+printf '#!/bin/sh\ncase "$MOVE" in commit) echo moved > README.md; git add README.md; git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m moved ;; file) echo moved > README.md ;; esac\n' > "$S/tools/fetch-inputs.sh"
+GS=(git -C "$S" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false)
+git init -q "$S"; "${GS[@]}" add -A; "${GS[@]}" commit -qm one; "${GS[@]}" tag one
+own_sources() { rm -rf "$T/ctx5"; env -u TAG -u RELEASE CACHE="$T/none" STAGE_ONLY="$T/ctx5" PATH="$T/bin:$PATH" "$@" bash "$S/tools/build-sources-image.sh"; }
+got=$(own_sources MOVE= 2>&1) && [[ $(tar xzOf "$T/ctx5/dgxer/dgxer-dev.tar.gz" dgxer-dev/README.md) == first ]] && grep -q "commit $("${GS[@]}" rev-parse one)" "$T/ctx5/README" \
+  && ok sources-one-commit || no sources-one-commit "$got" "the archive and README of one commit"
+for m in commit file; do
+  refuses "sources-$m-changes" "the commit or its files changed during the build" own_sources MOVE=$m
+  "${GS[@]}" reset -q --hard one
+done
 echo x > "$R/recipes/two.toml"; echo '# changed' > "$R/recipes/one.toml"
 staged staged-development "recipes/one.toml " DGXER_VERSION=none
 cmp -s "$R/recipes/one.toml" "$T/ctx/opt/host/recipes/one.toml" && ok staged-as-changed || no staged-as-changed "other content" "the changed file"
 "${G[@]}" rm -q --cached recipes/one.toml
 refuses staged-no-tracked-recipe "git tracks no file in recipes/" image MODELS=qwen4 STAGE_ONLY="$T/ctx2" DGXER_VERSION=none
+
+# The whole script with stand-ins for cargo, the Python build, the licence list, the layer check and Docker. This Docker
+# knows the base image only after a pull, as on a machine that never pulled it: a build does not leave it under its name.
+I="$T/whole"; D="$T/docker-state"; mkdir -p "$I/tools/tests" "$I/docker/python" "$D" "$T/whole-bin"
+cp "$ROOT/tools/build-image.sh" "$I/tools/"; cp -r "$ROOT/recipes" "$ROOT/tools/weights" "$T/"; mv "$T/recipes" "$I/"; mv "$T/weights" "$I/tools/"
+cp "$ROOT/docker/dgxer.Dockerfile" "$ROOT/docker/seccomp-io-uring.json" "$ROOT/docker/ubuntu-sources.tsv" "$I/docker/"
+cp "$ROOT/docker/python/inputs.tsv" "$I/docker/python/"
+for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md SETTINGS.md install.sh tools/prepare-weights.sh tools/csf_decode.py tools/ple_repack_nvfp4.py tools/qwen4_tokenizer.py tools/tests/test_csf_decode.py; do echo "$f" > "$I/$f"; done
+echo "the licence of the base image" > "$D/licence"
+sed -i "s/e4196076c5496c4bb5509be61e3d1cddf36b92a449a10ece1779afce3c65e684/$(sha256sum "$D/licence" | cut -c1-64)/" "$I/tools/build-image.sh"
+printf '#!/bin/sh\nmkdir -p "$1" "$2"; : > "$2/INDEX.tsv"\n' > "$I/tools/build-python.sh"
+printf 'import os, sys\nos.makedirs(sys.argv[1]); open(sys.argv[1] + "/INDEX.tsv", "w").close()\n' > "$I/tools/collect-licenses.py"
+printf 'import sys\nsys.stdin.read()\nprint("layers of", open(sys.argv[1]).read().strip())\n' > "$I/tools/check-image-layers.py"
+git init -q "$I"; git -C "$I" add -A; git -C "$I" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm whole      # the script stages the recipes that git tracks
+cat > "$T/whole-bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+# "Builds" the command, whose `build` in turn makes a model's programs.
+mkdir -p target/release
+cat > target/release/dgxer <<'CLI'
+#!/usr/bin/env bash
+case "$1" in
+  build) m="${5%%-*}"; mkdir -p "target-$m/release/examples"; for f in dgxer dgx-serve dgx-serve-cuda examples/weights muse_pack; do echo "$f" > "target-$m/release/$f"; done ;;
+  recipe) printf '[fingerprints]\nbuild = "%064d"\n' 1 > "$5" ;;
+esac
+CLI
+chmod +x target/release/dgxer
+STUB
+cat > "$T/whole-bin/docker" <<'STUB'
+#!/usr/bin/env bash
+D="$DOCKER_STATE"; echo "$1 $2" >> "$D/calls"
+case "$1" in
+  pull) [[ ! -e "$D/offline" ]] || { echo "no network" >&2; exit 1; }; echo "$2" > "$D/base" ;;
+  build) echo "${!#}" > "$D/context" ;;
+  create) echo c0 ;;
+  cp) f="${3#c0:}"; if [[ "$f" == /NGC* ]]; then cp "$D/licence" "$4"; else cp "$(cat "$D/context")/opt/${f#/opt/dgxer/}" "$4"; fi ;;
+  save) echo layers ;;
+  image) for x; do :; done
+    if [[ "$x" == *@sha256:* ]]; then [[ "$(cat "$D/base" 2>/dev/null)" == "$x" ]] || { echo "Error response from daemon: No such image: $x" >&2; exit 1; }; fi
+    echo '["sha256:0"]' ;;
+esac
+STUB
+chmod +x "$T/whole-bin/cargo" "$T/whole-bin/docker"
+whole() { (cd "$I" && env -u CARGO_TARGET_DIR -u RELEASE -u TAG -u SOURCES_IMAGE -u STAGE_ONLY -u BUILD_FLAGS_ONLY DGXER_VERSION=none DOCKER_STATE="$D" PATH="$T/whole-bin:$PATH" bash tools/build-image.sh 2>&1); }
+asked() { # name, whether the last run must have pulled the base image, and end with the image
+  local pulls want=$2; pulls=$(grep -c '^pull ' "$D/calls")
+  if (( rc == 0 && pulls == want )) && [[ $got == *"layers of [\"sha256:0\"]"*"image    dgxer:dev"* ]]; then ok "$1"; else no "$1" "rc $rc, $pulls pulls: $(tail -4 <<<"$got")" "the image, $want pulls"; fi
+}
+got=$(whole); rc=$?; asked base-image-never-pulled 1
+: > "$D/calls"; got=$(whole); rc=$?; asked base-image-there 0
+rm "$D/base"; : > "$D/calls"; touch "$D/offline"
+refuses base-image-no-network "no network" whole
+grep -q '^build ' "$D/calls" && no base-image-before-the-build "a docker build" "the pull first" || ok base-image-before-the-build
 
 # fetch-inputs.sh: a cached file with the pinned hash passes; a changed one, a missing one and an unknown role do not.
 mkdir "$T/cache"; printf abc > "$T/cache/a.txt"; H=$(printf abc | sha256sum | cut -c1-64)

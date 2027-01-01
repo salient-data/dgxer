@@ -378,6 +378,86 @@ fn a_running_request_gives_up_its_interior_boundaries() {
     r.close();
 }
 
+/// Three new sessions of one client start one after another, each while the earlier ones answer, and 13 ended conversations
+/// protect their snapshots. The last boundary of their common beginning stays, so a fourth session restores there. The
+/// ended conversations pay for it, one slot more.
+#[test]
+fn a_common_beginning_stays_while_ended_conversations_can_pay() {
+    let mut r = Run::new();
+    r.fill(13, 400);
+    assert_eq!(r.s.snaps.free_count(), 3);
+    let front = text(1, 5189);
+    let three: Vec<Live> = (0..3).map(|k| r.admit(&format!("s{k}"), plus(&front, 10 + k, 1811), text(70 + k, 101)).unwrap()).collect();
+    assert_eq!(three.iter().map(|l| l.a.snapshots.len()).collect::<Vec<_>>(), [3, 1, 1], "the first one took every free slot");
+    three.into_iter().for_each(|l| r.end(l));
+    assert_eq!(r.restores(&plus(&front, 20, 1811)), 4096, "the last boundary of 5,189 common tokens");
+    assert_eq!((0..3).map(|k| r.next_restores(&format!("s{k}"))).collect::<Vec<_>>(), [6144, 7100, 7100]);
+    assert_eq!(r.kept(13), 10);
+    r.close();
+}
+
+/// A session has ended, and five more with its beginning run beside each other. The cache takes the first of them for an
+/// edit of the ended one, but two running prompts that leave a cached one at the same block are new sessions. So none of
+/// them gives up the last boundary of the common beginning as its own oldest snapshot.
+#[test]
+fn new_sessions_beside_each_other_keep_the_beginning_of_an_ended_one() {
+    let mut r = Run::new();
+    r.fill(10, 400);
+    let front = text(1, 5189);
+    r.turn("first", plus(&front, 10, 1811), 101);
+    let five: Vec<Live> = (0..5).map(|k| r.admit(&format!("s{k}"), plus(&front, 20 + k, 1811), text(70 + k, 101)).unwrap()).collect();
+    assert!(five.iter().all(|l| l.a.restored == 4096));
+    five.into_iter().for_each(|l| r.end(l));
+    assert_eq!(r.restores(&plus(&front, 30, 1811)), 4096, "a further session");
+    r.close();
+}
+
+/// A conversation of one boundary and one end, with 14 others that protect the other slots, and the beginning of its
+/// edited prompts: they leave the first one behind 4,500 tokens.
+fn one_to_edit() -> (Run, Vec<u32>) {
+    let mut r = Run::new();
+    r.fill(14, 400);
+    let prompt = text(1, 5000);
+    r.turn("chat", prompt.clone(), 101);
+    assert_eq!((r.restores(&plus(&prompt[..4500], 2, 2500)), r.next_restores("chat"), r.s.snaps.free_count()), (4096, 5100, 0));
+    (r, prompt[..4500].to_vec())
+}
+
+/// The user edits the prompt: one running prompt leaves the cached one. It pays with its own oldest snapshot, and no other
+/// conversation loses one. This is a guard: it holds with and without the rule for new sessions beside each other
+/// ([`PrefixCache::ends_shared_with`](crate::prefix::PrefixCache::ends_shared_with)), and does not show that rule.
+#[test]
+fn an_edited_prompt_pays_with_its_own_oldest_snapshot() {
+    let (mut r, front) = one_to_edit();
+    assert_eq!(r.turn("chat", plus(&front, 2, 2500), 101), 4096);
+    assert_eq!((r.restores(&plus(&front, 3, 2500)), r.next_restores("chat"), r.kept(14)), (0, 7100, 14));
+    r.close();
+}
+
+/// Two edits of one prompt that leave it at the same block and run at the same time look like two new sessions, so the
+/// boundary before them stays. They want five snapshots then: that boundary, and for each edit the last boundary of its
+/// prompt and its end. The conversation has two, the boundary and the end that the edits leave behind. So three come from
+/// others, all of one price, and the least recently used go first:
+/// 1. The first edit's boundary takes the place of the end left behind. Nobody else pays.
+/// 2. The second edit's boundary: every snapshot is protected now, `f0` pays.
+/// 3. The first edit's end: `f1` pays. A single edit would pay here with the boundary before it, its own oldest.
+/// 4. The second edit's end: `f2` pays. The first one is cached now, so the second has no older snapshot of its own.
+#[test]
+fn two_running_edits_at_one_place_count_as_new_sessions() {
+    let (mut r, front) = one_to_edit();
+    let lost = |r: &Run| (0..14).map(|k| format!("f{k}")).filter(|f| r.next_restores(f) < r.said[f].len()).collect::<Vec<_>>();
+    let one = r.admit("edit1", plus(&front, 2, 2500), text(70, 101)).unwrap();
+    assert_eq!((lost(&r), r.next_restores("chat")), (vec![], 4096));
+    let two = r.admit("edit2", plus(&front, 3, 2500), text(71, 101)).unwrap();
+    assert_eq!(lost(&r), ["f0"]);
+    r.end(one);
+    assert_eq!((lost(&r), r.restores(&plus(&front, 4, 2500))), (vec!["f0".to_string(), "f1".into()], 4096));
+    r.end(two);
+    assert_eq!(lost(&r), ["f0", "f1", "f2"]);
+    assert_eq!((r.restores(&plus(&front, 4, 2500)), r.next_restores("edit1"), r.next_restores("edit2")), (4096, 7100, 7100));
+    r.close();
+}
+
 /// Draws: a linear congruential generator, its upper half.
 fn draws(seed: u64) -> impl FnMut(usize) -> usize {
     let mut z = seed;

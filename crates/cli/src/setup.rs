@@ -865,14 +865,20 @@ fn unit_path(me: &Me) -> Result<PathBuf> {
 /// The unit's text for a recipe, with the path that an update keeps current.
 fn unit_text(me: &Me, recipe: &str) -> Result<String> {
     let bin = update::prefix_of_exe(&me.exe).map(|p| p.join("bin/dgxer")).unwrap_or_else(|| me.exe.clone());
-    service::unit(&bin, recipe)
+    service::unit(&bin, recipe, &[], &service::folders(me.env))
+}
+
+/// The text of an earlier release's unit for the recipe.
+fn earlier_unit_text(me: &Me, recipe: &str) -> Result<String> {
+    let bin = update::prefix_of_exe(&me.exe).map(|p| p.join("bin/dgxer")).unwrap_or_else(|| me.exe.clone());
+    service::earlier_unit(&bin, recipe)
 }
 
 fn boot(ui: &mut Ui, me: &Me, c: &Candidate, p: &mut Plan, answers: &mut Answers) -> Step<()> {
     let path = unit_path(me)?;
     let text = unit_text(me, c.name())?;
     match std::fs::read_to_string(&path) {
-        Ok(t) if t == text => {
+        Ok(t) if t == text || t == earlier_unit_text(me, c.name())? => {
             ui.text("It is set up to start at every boot already.");
             return Ok(());
         }
@@ -1204,6 +1210,8 @@ fn run_prepare(ui: &mut Ui, me: &Me, c: &Candidate) -> Step<std::result::Result<
             let Some((step, what)) = step_line(l) else { return };
             if what.starts_with("start") {
                 *now.borrow_mut() = Some((step_words(step), Instant::now()));
+            } else if what.starts_with("hashing") {
+                *now.borrow_mut() = Some(("checking the weights that are there", Instant::now()));
             } else if let Some((w, t)) = now.borrow_mut().take()
                 && what.starts_with("done")
             {

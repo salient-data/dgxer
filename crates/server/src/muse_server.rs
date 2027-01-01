@@ -9,6 +9,7 @@ use crate::parser::ParseOptions;
 use crate::parser_muse::{MuseGrammar, StreamParser, Zone};
 use crate::stop::{Piece, StopFilter};
 use crate::tokenizer::Tokenizer;
+use serde_json::Value;
 
 // ── the generation driver ────────────────────────────────────────────────────
 
@@ -16,7 +17,7 @@ use crate::tokenizer::Tokenizer;
 /// none of it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Chat {
-    /// The request hides reasoning: no token before the answer has a logprobs entry.
+    /// The request hides reasoning: no token before the answer, and none of a later thinking message, has a logprobs entry.
     pub(crate) hide_before_answer: bool,
     /// The request allows one call and the model chooses whether to call: the first tool message ends the generation.
     pub(crate) one_call: bool,
@@ -43,6 +44,8 @@ pub(crate) struct Step {
 /// token. Until then it is body text, and a stop string can match it.
 pub(crate) struct Zones {
     chat: Chat,
+    /// The request's tools, as the reply's parser has them.
+    tools: Vec<Value>,
     parser: StreamParser,
     /// The first header's pieces while the text may still be an answer without one. For each: it is a special token, and
     /// it came before `min_tokens`.
@@ -57,8 +60,8 @@ fn filtered(filter: &mut StopFilter, piece: Piece, marker: bool, early: bool) ->
 }
 
 impl Zones {
-    pub(crate) fn new(chat: Chat) -> Self {
-        Zones { chat, parser: StreamParser::new(ParseOptions::default()), head: Vec::new(), answered: false }
+    pub(crate) fn new(chat: Chat, tools: Vec<Value>) -> Self {
+        Zones { chat, tools, parser: StreamParser::new(ParseOptions::default()), head: Vec::new(), answered: false }
     }
 
     /// Takes one token: `piece` is its text, `special` says that it is a special token, `early` that it came before
@@ -84,7 +87,8 @@ impl Zones {
         let held_answer = !self.head.is_empty() && (delta.content.is_some() || (zone == Zone::Text && !special));
         let shown = self.answered || held_answer || (zone == Zone::Text && !special);
         self.answered |= held_answer || zone == Zone::Text;
-        step.hide = self.chat.hide_before_answer && !shown;
+        // Thinking can also follow a commentary message.
+        step.hide = self.chat.hide_before_answer && (!shown || zone == Zone::Reasoning);
         if held_answer {
             for (p, marker, early) in std::mem::take(&mut self.head) {
                 step.released.extend(filtered(filter, p, marker, early));
@@ -110,12 +114,15 @@ impl Zones {
 
     /// The end of an output that no token decides, with the text that the detokenizer still holds (empty: none). A first
     /// header still waited for was cut: its pieces pass the stop filter by, as a header's do. `tail` can still make it
-    /// the answer, as a character cut in the middle does.
+    /// the answer, as a character cut in the middle does, and so can the end itself ([`StreamParser::is_an_answer`]).
     pub(crate) fn tail(&mut self, g: &MuseGrammar, filter: &mut StopFilter, tail: Piece) -> Step {
         if !self.head.is_empty() {
             self.parser.push_text(g, &tail.text);
         }
-        let zone = self.parser.zone();
+        let zone = match self.parser.zone() {
+            Zone::Undecided if self.parser.is_an_answer(&self.tools) => Zone::Text,
+            zone => zone,
+        };
         let mut step = Step::default();
         if zone == Zone::Undecided {
             step.released.extend(std::mem::take(&mut self.head).into_iter().map(|(p, _, _)| p));
@@ -170,6 +177,7 @@ pub fn mock_engine_queued(tok: &Tokenizer, mode: MockMode, per_token_delay: Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser_muse::STOP_MATCHED;
     use crate::vision::VisionConfig;
 
     const TEXT: u32 = 0;
@@ -192,6 +200,8 @@ mod tests {
 
     /// What a chat request's driver releases for the tokens `pieces` under `stops`.
     struct Run {
+        /// The answer that the reply's parser makes of it, as the client reads it.
+        content: Option<String>,
         /// The released text without the special tokens.
         text: String,
         matched: Option<String>,
@@ -202,9 +212,13 @@ mod tests {
     }
 
     fn run(chat: Chat, stops: &[&str], pieces: &[&str]) -> Run {
+        run_with(Vec::new(), chat, stops, pieces)
+    }
+
+    fn run_with(tools: Vec<Value>, chat: Chat, stops: &[&str], pieces: &[&str]) -> Run {
         let g = MuseGrammar::from_ids([START, MESSAGE, EOM, EOT, END], [START, MESSAGE, EOM, EOT, END]);
         let mut filter = StopFilter::new(stops.iter().map(|s| s.to_string()).collect(), false);
-        let mut zones = Zones::new(chat);
+        let mut zones = Zones::new(chat, tools.clone());
         // As the driver: one entry for each token not yet released.
         let mut entries: std::collections::VecDeque<bool> = Default::default();
         let (mut released, mut logged, mut call_done) = (Vec::new(), Vec::new(), None);
@@ -243,7 +257,19 @@ mod tests {
             give(last.released, &mut entries);
         }
         let text = released.iter().filter(|p| p.id.is_none_or(|i| i == TEXT)).map(|p| p.text.as_str()).collect();
-        Run { text, matched: filter.matched.clone(), logged, call_done }
+        // As the routes: every released piece, then the mark of a stop string, then the end.
+        let mut reply = StreamParser::new(ParseOptions { no_tools: tools.is_empty(), tools, ..ParseOptions::default() });
+        for p in &released {
+            match p.id {
+                Some(id) => reply.push_token(&g, id, &p.text),
+                None => reply.push_text(&g, &p.text),
+            };
+        }
+        if filter.matched.is_some() {
+            reply.push_token(&g, STOP_MATCHED, "");
+        }
+        reply.finish(&g, "");
+        Run { content: reply.result().content, text, matched: filter.matched.clone(), logged, call_done }
     }
 
     const REASONED: [&str; 11] =
@@ -284,6 +310,38 @@ mod tests {
     }
 
     #[test]
+    fn a_held_text_with_white_space_in_its_name_is_the_answer_at_the_end() {
+        let pieces = ["to=", "1", "\n", "hello", " world"];
+        let hiding = Chat { hide_before_answer: true, ..Chat::default() };
+        for chat in [Chat::default(), hiding] {
+            // The end shows that the text is the answer: it is returned, and each token has its logprobs entry.
+            let r = run(chat, &[], &pieces);
+            assert_eq!((r.matched, r.content.as_deref()), (None, Some("to=1\nhello world")));
+            assert_eq!(r.logged, pieces);
+            // A stop string is matched in it, and the text before it stays.
+            let r = run(chat, &["hello"], &pieces);
+            assert_eq!((r.matched.as_deref(), r.content.as_deref()), (Some("hello"), Some("to=1\n")));
+            assert_eq!(r.logged, ["to=", "1", "\n"]);
+            // One that the end cuts short is text.
+            let r = run(chat, &["world!"], &pieces);
+            assert_eq!((r.matched, r.content.as_deref()), (None, Some("to=1\nhello world")));
+        }
+    }
+
+    #[test]
+    fn a_cut_header_with_the_name_of_an_offered_tool_stays_a_header() {
+        let tool = |name: &str| serde_json::json!({"type": "function", "function": {"name": name, "parameters": {}}});
+        let pieces = [" to=", "get", " weather"];
+        let hiding = Chat { hide_before_answer: true, ..Chat::default() };
+        // No stop string is matched in it, no token of it is logged for a request that hides reasoning, and the reply has none of it.
+        let r = run_with(vec![tool("get weather now")], hiding, &["weather"], &pieces);
+        assert_eq!((r.matched, r.content, r.logged), (None, None, Vec::new()));
+        // The same text is the answer when no offered tool has such a name.
+        let r = run_with(vec![tool("get_weather")], hiding, &["weather"], &pieces);
+        assert_eq!((r.matched.as_deref(), r.content.as_deref()), (Some("weather"), Some(" to=get ")));
+    }
+
+    #[test]
     fn a_request_that_hides_reasoning_logs_nothing_before_the_answer() {
         let chat = Chat { hide_before_answer: true, ..Chat::default() };
         assert_eq!(run(chat, &[], &REASONED).logged, ["the", " user", " asks", "<|eot|>"]);
@@ -291,6 +349,11 @@ mod tests {
         assert_eq!(run(chat, &[], &["to", "<|eot|>"]).logged, ["to", "<|eot|>"]);
         assert_eq!(run(chat, &[], &[" to=self", "<|message|>", "cut"]).logged, Vec::<String>::new());
         assert_eq!(run(Chat::default(), &[], &REASONED).logged.len(), REASONED.len());
+        // Thinking behind a commentary message is hidden too, the messages around it are not.
+        let later = [" to=commentary", "<|message|>", "I look.", "<|eom|>", "<|start|>", "assistant to=self", "<|message|>", "a secret", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>", "Hi", "<|eot|>"];
+        let logged = run(chat, &[], &later).logged;
+        assert!(logged.iter().any(|x| x == "I look.") && logged.iter().any(|x| x == "Hi"), "{logged:?}");
+        assert!(!logged.iter().any(|x| x.contains("secret")), "{logged:?}");
     }
 
     #[test]

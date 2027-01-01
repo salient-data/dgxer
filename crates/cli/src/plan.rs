@@ -489,6 +489,15 @@ pub struct StartPlan {
     pub seccomp: Option<PathBuf>,
 }
 
+impl StartPlan {
+    /// The sha256 of what a container start passes to docker beside the name of `image`: its options and the files it
+    /// mounts. The settings file's text is not in it, which can hold a key.
+    pub fn docker_options(&self, image: &str) -> String {
+        let words: Vec<&str> = self.cmd.argv.iter().map(String::as_str).filter(|a| *a != image).collect();
+        crate::sha256::sha256_hex(words.join("\0").as_bytes())
+    }
+}
+
 /// The first file that a container start mounts and that is not there, as weights.env names it. Docker would make a folder
 /// in its place.
 pub fn missing_input(we: &BTreeMap<String, String>) -> Option<String> {
@@ -505,8 +514,52 @@ pub fn missing_input(we: &BTreeMap<String, String>) -> Option<String> {
         .or_else(|| missing_drafter(we))
 }
 
+/// Whether a path lies where the container has its files.
+fn in_container(p: &str) -> bool {
+    [C_HFREPO, C_PACKED, C_DRAFTER, "/run/dgxer"].iter().any(|d| Path::new(p).starts_with(d))
+}
+
+/// The tokenizer and the chat template that a recipe names itself, for a container: each value becomes the file's place
+/// in the container, and the result holds the host's path and that place. A value that is such a place already stays.
+/// The other paths name weights. The container has those that the prepare step made, so a host path there is an error.
+fn own_files(pairs: &mut [(String, Value)]) -> Result<Vec<(String, &'static str)>> {
+    let mut own = Vec::new();
+    for (k, v) in pairs.iter_mut().filter(|(k, _)| PATH_KEYS.contains(&k.as_str())) {
+        let Some(p) = v.as_str().filter(|p| !p.is_empty()).map(String::from) else { continue };
+        if in_container(&p) {
+            continue;
+        }
+        let inside = match k.as_str() {
+            "tokenizer" => C_TOKENIZER,
+            "chat_template" => C_TEMPLATE,
+            _ => bail!("serve.{k} is {p}, a path of this host that the server in a container cannot see. The container backend serves the weights that dgxer prepare made in prepare.out: leave serve.{k} out, or start with --backend native"),
+        };
+        *v = Value::String(inside.into());
+        own.push((canonical_or(&p), inside));
+    }
+    Ok(own)
+}
+
+/// A tokenizer or chat template that the recipe names itself and that is no file. The server would say so only after it
+/// has loaded the weights.
+pub fn missing_own_file(r: &Resolved, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>> {
+    for k in ["tokenizer", "chat_template"] {
+        let Some(v) = r.str("serve", k).filter(|v| !v.is_empty()) else { continue };
+        let p = expand_path(v, env)?;
+        if !in_container(&p) && !Path::new(&p).is_file() {
+            return Ok(Some(format!("serve.{k} names {p}, and there is no such file")));
+        }
+    }
+    Ok(None)
+}
+
 fn canonical_or(p: &str) -> String {
     std::fs::canonicalize(p).map(|c| c.display().to_string()).unwrap_or_else(|_| p.to_string())
+}
+
+/// The folder of a file: of a bare name, the current one.
+pub fn folder_of(p: &Path) -> &Path {
+    p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 /// Whether the recipe's `vision` setting, or the value of DGX_VISION that reaches its server, turns image input on.
@@ -596,7 +649,17 @@ pub fn memory_needed(printed: &str) -> Option<u64> {
 
 /// What a `--check-memory` run says its server's start would say now. None when it printed none: the start fits.
 pub fn memory_refusal(printed: &str) -> Option<String> {
-    let lines: Vec<&str> = printed.lines().filter_map(|l| l.strip_prefix("memory_refusal = ")).collect();
+    said(printed, "memory_refusal = ")
+}
+
+/// What a `--check-memory` run says of a start that goes on with too little memory, or that leaves little of it free.
+pub fn memory_note(printed: &str) -> Option<String> {
+    said(printed, "memory_note = ")
+}
+
+/// The text of the lines of `printed` that begin with `key`. None without such a line.
+fn said(printed: &str, key: &str) -> Option<String> {
+    let lines: Vec<&str> = printed.lines().filter_map(|l| l.strip_prefix(key)).collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -691,6 +754,8 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             } else {
                 ("<directory of PACKED from weights.env>".to_string(), "<file name of PACKED from weights.env>".to_string())
             };
+            // Before the values that follow from the prepared weights: the pairs hold the recipe's own ones only.
+            let own = own_files(&mut pairs)?;
             set(&mut pairs, "checkpoint", format!("{C_HFREPO}/snapshots/{model_rev}"));
             set(&mut pairs, "packed", format!("{C_PACKED}/{pack_name}"));
             if let Some(p) = &ple_rows {
@@ -715,11 +780,13 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             .map(String::from)
             .to_vec();
             seccomp_file = Some(seccomp);
-            if let Some(t) = &tokenizer {
+            argv.extend(own.iter().flat_map(|(host, inside)| ["-v".into(), format!("{host}:{inside}:ro")]));
+            let given = |inside: &str| own.iter().any(|(_, i)| *i == inside);
+            if let Some(t) = tokenizer.as_ref().filter(|_| !given(C_TOKENIZER)) {
                 argv.extend(["-v".into(), format!("{}:{C_TOKENIZER}:ro", canonical_or(t))]);
                 set(&mut pairs, "tokenizer", C_TOKENIZER.into());
             }
-            if let Some(t) = &template {
+            if let Some(t) = template.as_ref().filter(|_| !given(C_TEMPLATE)) {
                 argv.extend(["-v".into(), format!("{}:{C_TEMPLATE}:ro", canonical_or(t))]);
                 set(&mut pairs, "chat_template", C_TEMPLATE.into());
             }
@@ -740,7 +807,7 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
             }
             if let Some(k) = &key_file {
                 let p = Path::new(k);
-                let dir = p.parent().map(|d| canonical_or(&d.display().to_string())).unwrap_or_else(|| ".".into());
+                let dir = canonical_or(&folder_of(p).display().to_string());
                 let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
                 argv.extend(["-v".into(), format!("{dir}/{name}:{C_API_KEY}:ro")]);
                 pairs.push(("api_key_file".into(), Value::String(C_API_KEY.into())));
@@ -1157,6 +1224,48 @@ mod tests {
         assert!(p.serve_toml.contains("packed = \"/packed/<file name of PACKED from weights.env>\"\n"), "{}", p.serve_toml);
     }
 
+    /// The files that a recipe names itself reach a server in a container, and a path that cannot is refused.
+    #[test]
+    fn a_container_gets_the_files_that_the_recipe_names() {
+        let mut r = Store::load(None).unwrap().resolve("qwen4").unwrap();
+        r.set("chat_template=/x/my.jinja").unwrap();
+        r.set("tokenizer=~/tok.json").unwrap();
+        r.set("api_key_file=my-key").unwrap();
+        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None, look: &free };
+        let we = parse_weights_env(
+            "MODEL_HOST=/hub/m\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\nPACKED=/w/pack/q.dgxw\nDGX_PLE_ROWS=\n\
+             TOKENIZER=/w/tok/tokenizer.json\nCHAT_TEMPLATE=/hub/t.jinja\nDENSE_PRECISION=\n",
+        )
+        .unwrap();
+        let p = start_plan(&r, &ctx, Backend::Container, Some(&we), "dgxer:dev").unwrap();
+        for line in [p.cmd.shell(), p.check.as_ref().unwrap().shell()] {
+            assert!(line.contains("-v /x/my.jinja:/run/dgxer/chat_template.jinja:ro") && line.contains("-v /usr/u/tok.json:/run/dgxer/tokenizer.json:ro"), "{line}");
+            // A bare name stands in the current folder.
+            let key = format!("{}/my-key:{C_API_KEY}:ro", std::env::current_dir().unwrap().canonicalize().unwrap().display());
+            assert!(line.contains(&key), "{line}");
+            // Docker refuses two files for one place.
+            assert_eq!((line.matches(C_TEMPLATE).count(), line.matches(C_TOKENIZER).count()), (1, 1), "{line}");
+        }
+        assert!(p.serve_toml.contains("chat_template = \"/run/dgxer/chat_template.jinja\"\n"), "{}", p.serve_toml);
+        assert!(p.serve_toml.contains("tokenizer = \"/run/dgxer/tokenizer.json\"\n"), "{}", p.serve_toml);
+        let native = start_plan(&r, &Context { serve_bin: Some("/bin/serve".into()), ..ctx }, Backend::Native, Some(&we), "").unwrap();
+        assert!(native.serve_toml.contains("chat_template = \"/x/my.jinja\"\n"), "{}", native.serve_toml);
+        assert!(missing_own_file(&r, &env).unwrap().unwrap().contains("/usr/u/tok.json"));
+
+        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None, look: &free };
+        for k in ["checkpoint", "packed", "ple_rows", "drafter_checkpoint", "drafter_packed"] {
+            let mut q = Store::load(None).unwrap().resolve("qwen4").unwrap();
+            q.set(&format!("serve.{k}=/x/file")).unwrap();
+            let e = start_plan(&q, &ctx, Backend::Container, Some(&we), "dgxer:dev").unwrap_err().to_string();
+            assert!(e.contains(&format!("serve.{k} is /x/file")) && e.contains("--backend native"), "{e}");
+            // A place in the container, as some recipes name it, stays as it is.
+            let mut q = Store::load(None).unwrap().resolve("qwen4").unwrap();
+            q.set(&format!("serve.{k}=/packed/file")).unwrap();
+            let p = start_plan(&q, &ctx, Backend::Container, Some(&we), "dgxer:dev").unwrap();
+            assert!(p.serve_toml.contains(&format!("{k} = \"/packed/file\"\n")), "{}", p.serve_toml);
+        }
+    }
+
     #[test]
     fn native_plan_uses_host_paths() {
         let s = Store::load(None).unwrap();
@@ -1238,6 +1347,7 @@ mod tests {
         assert_eq!(memory_needed(printed), Some(9));
         assert_eq!(memory_refusal(printed).unwrap(), "not enough\nTo get room:\nkv_tokens = 640  # gives 1.0 GiB");
         assert_eq!(memory_refusal("memory_needed_bytes = 9\n"), None);
+        assert_eq!((memory_note(printed), memory_note(&printed.replace("refusal", "note"))), (None, memory_refusal(printed)));
         let said = "dgx-serve-cuda: config: 99 settings\nError: checkpoint shapes\n\nCaused by:\n    hidden_size is 2560, built for 2048\n";
         assert_eq!(memory_check_failure(said), "Error: checkpoint shapes Caused by: hidden_size is 2560, built for 2048");
         assert_eq!(memory_check_failure("a line\nthe last\n"), "the last");

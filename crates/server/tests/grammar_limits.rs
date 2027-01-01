@@ -149,6 +149,24 @@ fn spec(kind: &str, n: usize) -> GrammarSpec {
                 .collect();
             GrammarSpec::JsonSchema(json!({"$defs": defs, "$ref": "#/$defs/d0"}))
         }
+        // the same hops, reached through a tool's parameter
+        "param_bare_ref" => {
+            let GrammarSpec::JsonSchema(chain) = spec("json_bare_ref", n) else { unreachable!() };
+            let parameters = json!({"type": "object", "$defs": chain["$defs"], "properties": {"v": {"type": "array", "items": {"$ref": "#/$defs/d0"}}}, "required": ["v"]});
+            GrammarSpec::NamedTool { name: "t".into(), parameters }
+        }
+        // one definition of about 10 KB, used by n parameters
+        "param_uses" => {
+            let values: Vec<String> = (0..1_000).map(|i| format!("w{i:05}")).collect();
+            let properties: serde_json::Map<String, Json> = (0..n).map(|i| (format!("p{i}"), json!({"type": "array", "items": {"$ref": "#/$defs/E"}}))).collect();
+            GrammarSpec::NamedTool { name: "t".into(), parameters: json!({"type": "object", "$defs": {"E": {"enum": values}}, "properties": properties}) }
+        }
+        // n parameters beside null, all of one definition with 1,000 options that lead back to it
+        "param_wide" => {
+            let options = vec![json!({"$ref": "#/$defs/W"}); 1_000];
+            let properties: serde_json::Map<String, Json> = (0..n).map(|i| (format!("p{i}"), json!({"anyOf": [{"$ref": "#/$defs/W"}, {"type": "null"}]}))).collect();
+            GrammarSpec::NamedTool { name: "t".into(), parameters: json!({"type": "object", "$defs": {"W": {"anyOf": options}}, "properties": properties}) }
+        }
         // n nested groups around one literal
         "regex_nest" => GrammarSpec::Regex(format!("{}a{}", "(".repeat(n), ")".repeat(n))),
         // n nested parentheses in a Lark rule
@@ -302,6 +320,28 @@ fn the_ref_limit_holds_on_a_tokio_stack() {
     }
 }
 
+/// A parameter's reference reaches the tool's definitions, so their limits hold there too: a chain below the limit
+/// compiles, one over it is refused, and so are definitions whose uses add up to more than the grammar may hold.
+#[test]
+fn definitions_behind_a_parameter_never_abort_the_server() {
+    const T: &str = "definitions_behind_a_parameter_never_abort_the_server";
+    if parent(T).is_none() {
+        return;
+    }
+    let k = limits::JSON_MAX_REF_DEPTH;
+    for (case, want) in [
+        (format!("param_bare_ref:{}:{TOKIO_STACK_MIB}", k - 50), "one token consumed"),
+        (format!("param_bare_ref:{}:{TOKIO_STACK_MIB}", k + 1), "levels deep, nesting counted; the limit is"),
+        (format!("param_bare_ref:8000:{TOKIO_STACK_MIB}"), "refused in"),
+        (format!("param_uses:10:{TOKIO_STACK_MIB}"), "one token consumed"),
+        (format!("param_uses:1000:{TOKIO_STACK_MIB}"), "too many options and references"),
+        (format!("param_wide:1000:{TOKIO_STACK_MIB}"), "refused in"),
+    ] {
+        let (ok, line) = run_child(T, &case);
+        assert!(ok && line.contains(want), "{case}: want {want:?}: {line}");
+    }
+}
+
 #[test]
 fn the_limits_hold_on_a_tokio_stack() {
     // The compile runs on its own thread, so a chain at the limit compiles when the caller has 2 MiB (1,000 aborted
@@ -381,6 +421,19 @@ fn size_and_depth_limits_refuse_one_over() {
     let half = wide_schema(JSON_MAX_BYTES / 2 + 4096);
     let tools = vec![("f".to_string(), half.clone()), ("g".to_string(), half)];
     assert!(err(&GrammarSpec::AnyTools(tools)).contains("the 2 tools' parameter schemas are"));
+}
+
+/// Lists of texts alone are held to the limit too: 256 parameters that refer to one text of 4 KiB.
+#[test]
+fn lists_of_texts_count_once_for_each_use() {
+    use limits::check;
+    let tool = |n: usize| {
+        let properties: serde_json::Map<String, Json> = (0..n).map(|i| (format!("p{i}"), json!({"$ref": "#/$defs/L"}))).collect();
+        GrammarSpec::NamedTool { name: "t".into(), parameters: json!({"type": "object", "properties": properties, "$defs": {"L": {"enum": ["a".repeat(4096)]}}}) }
+    };
+    assert_eq!(check(&tool(200)), Ok(()));
+    let refused = check(&tool(256)).unwrap_err();
+    assert!(refused.contains("the listed values") && refused.contains("bytes"), "{refused}");
 }
 
 /// A grammar over the parser's run-time limit is the client's fault; a token the grammar does not allow is ours.

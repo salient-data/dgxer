@@ -229,6 +229,9 @@ pub mod draft {
             assert!(pos + n <= dgx_shapes::MAX_CTX && !seen.contains(&lane), "session {i}: position {pos}, lane {lane} twice or behind the context");
             seen.push(lane);
         }
+        let mut parts: Vec<_> = list.iter().filter(|p| p[1] > 0).map(|p| (p[0], p[0] + p[1])).collect();
+        parts.sort_unstable();
+        assert!(parts.windows(2).all(|p| p[0].1 <= p[1].0), "a row of the launch belongs to two sessions: {parts:?}");
     }
 }
 
@@ -470,6 +473,11 @@ mod tests {
             see("gemm4 swiglu", false, &|| check_gemm4(k, 0x1000, 0x1000, 4096, 39_936, 6656, 0x1008, 19_968));
             see("gemm4 swiglu, short output row", true, &|| check_gemm4(k, 0x1000, 0x1000, 4096, 39_936, 6656, 0x1008, 19_966));
         }
+
+        see("keep", false, &|| draft::check_keep(&[[3, 5, 100, 1], [0, 3, 0, 0], [2, 0, 9, 2]], 8, 3));
+        see("keep, a row for two sessions", true, &|| draft::check_keep(&[[2, 5, 100, 1], [0, 3, 0, 0]], 8, 3));
+        see("keep, the same rows twice", true, &|| draft::check_keep(&[[0, 3, 100, 1], [0, 3, 0, 0]], 8, 3));
+        see("keep, a lane twice", true, &|| draft::check_keep(&[[0, 3, 100, 1], [3, 3, 0, 1]], 8, 3));
 
         see("head", false, &|| check_head(202_048, 202_048, 202_048, GEMV_GRID));
         for grid in [39, 81] {

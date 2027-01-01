@@ -51,7 +51,7 @@ fn text(o: &Output) -> (String, String) {
 
 /// A fake `docker` on PATH (no test runs the real one): it logs its arguments to <d>/docker.log and answers from
 /// files in <d>/fake: `image` (the `image inspect` line, else "No such image"), `state` (the `inspect` line of a
-/// container, else "No such object"), `daemon-down` (every call fails as with the daemon stopped). `stop` writes
+/// container, else "No such object"), `daemon-down` (every call fails as with the daemon stopped), `hangs` (no call ends). `stop` writes
 /// "false" into the state line's first field.
 fn fake_docker(d: &Path) -> PathBuf {
     let bin = d.join("bin");
@@ -62,6 +62,7 @@ fn fake_docker(d: &Path) -> PathBuf {
         r#"#!/bin/bash
 echo "$*" >> {log}
 F={f}
+[[ -e $F/hangs ]] && exec sleep 600
 [[ -e $F/daemon-down ]] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock." >&2; exit 1; }}
 case "$1 $2" in
   "image inspect") [[ -s $F/image ]] && {{ cat $F/image; exit 0; }}; echo "Error: No such image: ${{@: -1}}" >&2; exit 1 ;;
@@ -154,6 +155,12 @@ fn stop_acts_on_the_recorded_container_and_keeps_the_record_when_docker_cannot_a
     assert!(err.contains("Cannot connect to the Docker daemon") && err.contains("the record stays"), "{err}");
     assert!(rp.exists());
     std::fs::remove_file(f.join("daemon-down")).unwrap();
+    // The same when docker never answers.
+    std::fs::write(f.join("hangs"), "").unwrap();
+    let o = dgxer_fake(&d, &["stop", "--recipe", "qwen4"]);
+    let (_, err) = text(&o);
+    assert!(!o.status.success() && err.contains("did not answer within 20 s") && err.contains("the record stays") && rp.exists(), "{err}");
+    std::fs::remove_file(f.join("hangs")).unwrap();
     // Another image under the recorded id: not the recorded server; nothing is stopped.
     std::fs::write(f.join("state"), "true sha256:bb qwen4 999999\n").unwrap();
     let o = dgxer_fake(&d, &["status", "--json"]);
@@ -480,6 +487,9 @@ fn start_refuses_a_missing_api_key_file_before_anything_starts() {
     assert!(err.contains("--set api_key_file=unset"), "{err}");
     assert!(!d.join("state/dgxer/run/qwen4.json").exists());
     assert!(!w.join("qwen4.serve.toml").exists());
+    // A path with a space stays one file, so that the shell leaves `keys/my` alone.
+    let (_, err) = text(&run(&["--set", "api_key_file=keys/my key"]));
+    assert!(err.contains("keys/my key' )") && !err.contains("> keys/my key"), "{err}");
     // Without a key (unset) the check passes and start goes on to the next one: the serve binary.
     let (_, err) = text(&run(&["--set", "api_key_file=unset"]));
     assert!(!err.contains("API key file") && err.contains("no-bin"), "{err}");
@@ -650,7 +660,7 @@ fn both_names_of_a_recipe_give_the_same_files_and_commands() {
             same(&["prepare", "--dry-run", "--backend", backend, "--repo", rs]);
         }
         let unit = same(&["service"]);
-        assert!(unit.contains(&format!(" start --foreground --recipe {old}\n")) && unit.contains(&format!(" stop --recipe {old}\n")), "{unit}");
+        assert!(unit.contains(&format!(" start --foreground --recipe {old}\n")) && unit.contains(&format!(" stop --recipe {old}'\n")), "{unit}");
         let lock = |name: &str| {
             let p = d.join("lock.toml");
             let o = dgxer(&d, &["recipe", "lock", name, "--out", p.to_str().unwrap()]);
@@ -706,6 +716,50 @@ fn a_server_is_one_under_both_names() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A second recipe's start waits while the first one's server loads (its port does not answer yet), and goes on when that
+/// server listens or ends.
+#[test]
+fn a_start_waits_for_another_server_that_still_loads() {
+    let d = scratch("secondload");
+    let w = d.join("w");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=00b1f612ea8c24739c2fc38d010d92ce54349e22\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
+    std::fs::write(w.join("p.dgxw"), "").unwrap();
+    let bin = d.join("dgx-serve-cuda");
+    program(&bin, "#!/bin/sh\ncase \"$*\" in\n*--settings-json*) echo '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}' ;;\n*--print-config*) echo 'port = 1 # default' ;;\nesac\n");
+    let mut other = command("sleep").arg("60").spawn().unwrap();
+    let exe = std::fs::read_link(format!("/proc/{}/exe", other.id())).unwrap();
+    // The address is the test's own from here on; nobody listens on it until listen().
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let dir = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = serde_json::json!({
+        "recipe": "mine", "pid": other.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": port,
+        "log": null, "config": "/c.toml", "started": 0
+    });
+    std::fs::write(dir.join("mine.json"), rec.to_string()).unwrap();
+    let out = format!("prepare.out={}", w.display());
+    let start = |wait: &str| dgxer(&d, &["start", "--recipe=qwen4-nvfp4", "--wait", wait, "--set", &out, "--set", "api_key_file=unset", "--serve-bin", bin.to_str().unwrap()]);
+    let loads = start("1");
+    let listening = std::net::TcpListener::bind(("127.0.0.1", port)).map(|_l| start("1"));
+    let pid = other.id();
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = command("kill").args(["-9", &pid.to_string()]).status();
+        let _ = other.wait();
+    });
+    let ended = start("30");
+    ends.join().unwrap();
+    let err = text(&loads).1;
+    assert!(!loads.status.success() && err.contains(&format!("the mine server (pid {pid}) still loads its weights, and two servers")), "{err}");
+    let listening = listening.unwrap();
+    assert!(listening.status.success() && !text(&listening).1.contains("waits for it"), "{:?}", text(&listening));
+    assert!(ended.status.success() && text(&ended).1.contains("still loads its weights; this start waits for it"), "{:?}", text(&ended));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What a start under the new name leaves for a release that knows only the old one: every file has the old name.
 #[test]
 fn a_native_start_under_the_new_name_writes_files_with_the_old_one() {
@@ -735,8 +789,20 @@ fn a_native_start_under_the_new_name_writes_files_with_the_old_one() {
     assert!(!o.status.success(), "{:?}", text(&o));
     assert!(files(&run).contains(&"qwen4.log".to_string()) && !files(&run).iter().any(|n| n.contains("nvfp4")), "{:?}", files(&run));
     // The service unit, too.
-    let unit = text(&dgxer(&d, &["service", "--recipe", "qwen4-nvfp4"])).0;
-    assert!(unit.contains(" start --foreground --recipe qwen4\n") && unit.contains(" stop --recipe qwen4\n"), "{unit}");
+    let (unit, err) = text(&dgxer(&d, &["service", "--recipe", "qwen4-nvfp4"]));
+    assert!(err.contains("will not find its server"), "{err}");
+    assert!(unit.contains(" start --foreground --recipe qwen4\n") && unit.contains(" stop --recipe qwen4'\n"), "{unit}{err}");
+    // From a source tree the unit's start names that tree. The line that installs the unit does not: this command has no --repo.
+    let o = command(env!("CARGO_BIN_EXE_dgxer"))
+        .args(["service", "--recipe", "qwen4-nvfp4", "--backend", "native", "--set", "port=8123"])
+        .current_dir(repo())
+        .env("XDG_STATE_HOME", d.join("state"))
+        .env("XDG_CONFIG_HOME", d.join("config"))
+        .output()
+        .unwrap();
+    let (unit, err) = text(&o);
+    assert!(unit.contains(&format!(" --set port=8123 --repo {}", repo().display())), "{unit}{err}");
+    assert!(err.contains("dgxer service --recipe qwen4-nvfp4 --backend native --set port=8123 > "), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -840,6 +906,83 @@ fn a_setting_name_with_other_characters_is_refused_without_its_value() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A recipe file that gets a key while `recipe show` runs: whether a key is hidden is decided on the text that is shown. The
+/// first read is of a pipe. While it is open, a file with the key takes the pipe's place, for every later read.
+#[test]
+fn a_key_that_comes_between_two_reads_is_not_shown() {
+    let d = scratch("show-race");
+    let own = d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    let p = own.join("mine.toml");
+    assert!(command("mkfifo").arg(&p).status().unwrap().success());
+    let head = "[recipe]\nname = \"mine\"\nextends = \"qwen4\"\n";
+    let next = d.join("next.toml");
+    std::fs::write(&next, format!("{head}[serve]\napi_key = \"zebra-4711\"\n")).unwrap();
+    let writer = std::thread::spawn(move || {
+        // Opens when the reader is there.
+        let mut pipe = std::fs::File::options().write(true).open(&p).unwrap();
+        std::fs::rename(&next, &p).unwrap();
+        std::io::Write::write_all(&mut pipe, head.as_bytes()).unwrap();
+    });
+    let (out, err) = text(&dgxer(&d, &["recipe", "show", "mine"]));
+    writer.join().unwrap();
+    assert!(out.contains("api_key") && !out.contains("zebra") && !err.contains("zebra"), "{out}{err}");
+}
+
+/// The folder in which `recipe validate` keeps the settings, a key among them, goes when the run is stopped. A folder that
+/// already has its name stays.
+#[test]
+fn a_stopped_validate_leaves_no_folder_with_a_key() {
+    let d = scratch("stopped");
+    let own = d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("mine.toml"), "[recipe]\nname = \"mine\"\nextends = \"qwen4\"\n[serve]\napi_key = \"zebra-4711\"\n").unwrap();
+    // A stand-in server that knows every setting of the recipe, and then takes its time over the settings file.
+    let (out, err) = text(&dgxer(&d, &["recipe", "show", "qwen4", "--resolved", "--json"]));
+    let shown: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    let kind = |v: &serde_json::Value| match v {
+        serde_json::Value::Bool(_) => serde_json::json!({"type": "bool"}),
+        serde_json::Value::Number(n) if n.is_i64() => serde_json::json!({"type": "int", "min": 0, "max": 1i64 << 40}),
+        serde_json::Value::Number(_) => serde_json::json!({"type": "float", "min": -1e9, "max": 1e9}),
+        _ => serde_json::json!({"type": "str"}),
+    };
+    let setting = |name: &str, kind| serde_json::json!({"name": name, "kind": kind, "default": "", "env": "", "flag": ""});
+    let mut settings: Vec<_> = shown["serve"].as_object().unwrap().iter().filter(|(k, _)| *k != "api_key").map(|(k, v)| setting(k, kind(v))).collect();
+    settings.push(setting("api_key", serde_json::json!({"type": "str"})));
+    let list = d.join("settings.json");
+    std::fs::write(&list, serde_json::json!({"version": 1, "family": "qwen4", "settings": settings}).to_string()).unwrap();
+    let bin = d.join("serve");
+    program(&bin, &format!("#!/bin/sh\n[ \"$1\" = --settings-json ] && {{ cat {}; exit 0; }}\nexec sleep 20\n", list.display()));
+    for (signal, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+        let tmp = d.join(format!("tmp-{signal}"));
+        std::fs::create_dir(&tmp).unwrap();
+        // Tests that a script started in the background have SIGINT ignored, and so would this run.
+        let mut run = command("env")
+            .args(["--default-signal=HUP,INT,TERM", "sh", "-c", "mkdir \"$TMPDIR/dgxer-validate-$$\" && exec \"$0\" \"$@\""])
+            .args([env!("CARGO_BIN_EXE_dgxer"), "recipe", "validate", "mine", "--serve-bin"])
+            .arg(&bin)
+            .current_dir(&d)
+            .env("TMPDIR", &tmp)
+            .env("XDG_STATE_HOME", d.join("state"))
+            .env("XDG_CONFIG_HOME", d.join("config"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let taken = tmp.join(format!("dgxer-validate-{}", run.id()));
+        let file = tmp.join(format!("dgxer-validate-{}-1/serve.toml", run.id()));
+        let t0 = std::time::Instant::now();
+        while !std::fs::read_to_string(&file).is_ok_and(|t| t.contains("zebra")) {
+            assert!(t0.elapsed().as_secs() < 10 && run.try_wait().unwrap().is_none(), "{signal}: no settings file");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(command("kill").args([&format!("-{signal}"), &run.id().to_string()]).status().unwrap().success());
+        assert_eq!(run.wait().unwrap().code(), Some(code), "{signal}");
+        let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left, [taken], "{signal}");
+    }
+}
+
 /// `recipe show` prints a built-in recipe with the name that was asked for, so its text can be saved as a file of that
 /// name; the file then stands for the recipe under both names, and the list shows it once.
 #[test]
@@ -861,6 +1004,37 @@ fn a_shown_recipe_can_be_saved_under_either_name() {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+}
+
+/// `dgxer connect` names the key of the server that runs: a start can have named another key file than the recipe, or none.
+#[test]
+fn connect_takes_the_key_of_the_running_server() {
+    let d = scratch("connectkey");
+    let mut server = command("sleep").arg("60").spawn().unwrap();
+    let exe = std::fs::canonicalize(format!("/proc/{}/exe", server.id())).unwrap();
+    let run = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let key = |args: Option<&[&str]>| {
+        let rec = serde_json::json!({"recipe": "qwen4", "pid": server.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 18100,
+            "log": null, "config": "/c.toml", "started": 0, "args": args, "cwd": "/the/start"});
+        std::fs::write(run.join("qwen4.json"), rec.to_string()).unwrap();
+        let (out, err) = text(&dgxer(&d, &["connect", "claude"]));
+        (out.lines().find_map(|l| l.strip_prefix("export ANTHROPIC_API_KEY=").map(String::from)).unwrap_or_default(), err)
+    };
+    let recipe = key(Some(&["start", "--recipe", "qwen4"]));
+    let named = key(Some(&["start", "--recipe", "qwen4", "--set", "api_key_file=/etc/other-key"]));
+    let relative = key(Some(&["start", "--recipe", "qwen4", "--set=serve.api_key_file=keys/own"]));
+    let none = key(Some(&["start", "--recipe", "qwen4", "--set", "api_key_file=unset"]));
+    let hidden = key(None);
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(recipe.0.starts_with("\"$(cat ") && !recipe.0.contains("other-key"), "{recipe:?}");
+    assert_eq!(named.0, "\"$(cat /etc/other-key)\"", "{named:?}");
+    assert_eq!(relative.0, "\"$(cat /the/start/keys/own)\"", "{relative:?}");
+    assert_eq!(none.0, "none", "{none:?}");
+    assert!(hidden.0 == recipe.0 && hidden.1.contains("named settings that dgxer does not keep"), "{hidden:?}");
+    assert!(!recipe.1.contains("does not keep"), "{recipe:?}");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `dgxer connect claude` gives the limit of the server that runs: a start can have set another context than the recipe.

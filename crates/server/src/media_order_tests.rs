@@ -144,7 +144,7 @@ fn anthropic_route_pictures_stay_with_their_result() {
 fn responses_route_pictures_stay_with_their_result() {
     let Some(f) = fixture() else { return };
     for order in ORDERS {
-        let body = crate::responses::chat_body(&responses(order), true).unwrap_or_else(|_| panic!("responses {order:?}"));
+        let body = crate::responses::chat_body(&responses(order), f.st.cfg.chat_format, true).unwrap_or_else(|_| panic!("responses {order:?}"));
         f.check(&body, &format!("responses {order:?}"));
     }
 }

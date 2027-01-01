@@ -4,6 +4,8 @@
 //! Masks are `vocab`-wide bitsets (248,320 bits, the logits width); the engine
 //! uploads them and applies them in `sample_accept`.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -13,6 +15,7 @@ use llguidance::{Matcher, ParserFactory};
 use serde_json::Value as Json;
 
 use crate::engine::EngineEvent;
+use crate::work::{self, size, spend};
 use crate::tokenizer::{MODEL_VOCAB, Tokenizer};
 
 #[cfg(dgx_muse)]
@@ -26,6 +29,11 @@ pub struct GrammarCompiler {
     /// `</think>`'s id, if the tokenizer has it as one token: a constrained
     /// answer can then follow thinking ([`compile_after_thinking`](Self::compile_after_thinking)).
     pub think_end: Option<u32>,
+    /// The reader of this model's calls, for [`reads_back`](Self::reads_back). None: the tokenizer lacks a marker.
+    #[cfg(not(dgx_muse))]
+    reader: Option<crate::parser::Qwen3Grammar>,
+    #[cfg(dgx_muse)]
+    reader: Option<crate::parser_muse::MuseGrammar>,
     #[cfg(dgx_muse)]
     muse: muse::Marks,
 }
@@ -73,6 +81,10 @@ impl GrammarCompiler {
             tool_call_end: u32::MAX,
             #[cfg(dgx_muse)]
             think_end: None,
+            #[cfg(not(dgx_muse))]
+            reader: crate::parser::Qwen3Grammar::new(tok).ok(),
+            #[cfg(dgx_muse)]
+            reader: crate::parser_muse::MuseGrammar::new(tok).ok(),
             #[cfg(dgx_muse)]
             muse: muse::Marks::new(tok)?,
         })
@@ -124,13 +136,110 @@ impl GrammarCompiler {
     fn compile_inner(&self, spec: &GrammarSpec, lead_ws: bool) -> anyhow::Result<GrammarMatcher> {
         // Refuse a grammar whose lowering could recurse deep enough to overflow a stack (an abort, which no
         // handler can catch) before llguidance sees it; the caller turns the error into an HTTP 400.
-        limits::check(spec).map_err(|e| anyhow::anyhow!(e))?;
-        self.compile_unchecked(spec, lead_ws)
+        self.checked(spec, || self.grammar(spec, lead_ws))
+    }
+
+    /// The matcher of `grammar`, made once `spec` passes its checks.
+    fn checked(&self, spec: &GrammarSpec, grammar: impl FnOnce() -> anyhow::Result<TopLevelGrammar>) -> anyhow::Result<GrammarMatcher> {
+        self.matcher(self.counted(spec, grammar)?)
+    }
+
+    /// `grammar`, made once `spec` passes its checks. All of it is one count of work, over all tools of the request.
+    fn counted(&self, spec: &GrammarSpec, grammar: impl FnOnce() -> anyhow::Result<TopLevelGrammar>) -> anyhow::Result<TopLevelGrammar> {
+        let count = || work::no_longer_than(limits::CHECK_TIME, || work::within(limits::MAX_WORK, || {
+            limits::check(spec).map_err(|e| anyhow::anyhow!(e))?;
+            self.reads_back(spec)?;
+            if work::spent() {
+                bail!("the count is spent");
+            }
+            limits::log_not_enforced(spec);
+            grammar()
+        }));
+        let (made, late) = off_worker(count);
+        made.unwrap_or_else(|| {
+            let why = if late { format!("took longer than {:?} of processor time", limits::CHECK_TIME) } else { format!("took more than {} steps", limits::MAX_WORK) };
+            eprintln!("dgx-server: warning: the check of the schemas of a request {why}: HTTP 400");
+            bail!("the parameters schemas of the tools have too many options and references, or too many long names and listed texts: send fewer tools, or schemas with fewer and shorter ones")
+        })
+    }
+
+    /// All of [`compile`](Self::compile) but the library's own work: for the tests that measure what a check costs.
+    #[doc(hidden)]
+    pub fn check(&self, spec: &GrammarSpec) -> anyhow::Result<()> {
+        self.counted(spec, || self.grammar(spec, false)).map(|_| ())
+    }
+
+    /// Refuses a forced call with a listed text that the reader would not give back as it is, because the text holds the
+    /// markup of a call. The call is written and read for each such text, alone and beside the parameters that it names.
+    fn reads_back(&self, spec: &GrammarSpec) -> anyhow::Result<()> {
+        let one;
+        let tools = match spec {
+            GrammarSpec::NamedTool { name, parameters } => {
+                one = [(name.clone(), parameters.clone())];
+                &one[..]
+            }
+            GrammarSpec::AnyTools(t) | GrammarSpec::OneOfTools(t) => t,
+            _ => return Ok(()),
+        };
+        let Some(reader) = &self.reader else { return Ok(()) };
+        // Markup is all that a reader changes, and no markup is without one of these.
+        let doubtful = |t: &str| t.contains(['<', '&']);
+        let mut left = MAX_DOUBTFUL;
+        for (name, params) in tools {
+            let names: Vec<&str> = own(params).map(|(k, _)| k.as_str()).collect();
+            for (key, schema) in own(params) {
+                let ValueForm::OneOf(texts) = value_form(schema, params) else { continue };
+                for text in texts.iter().filter(|t| doubtful(t)) {
+                    if left == 0 {
+                        bail!("the tools list more than {MAX_DOUBTFUL} texts with '<' or '&'");
+                    }
+                    left -= 1;
+                    // Only the markup of a parameter can name one. Names that the text does not hold change nothing. One
+                    // always stays, since none means any.
+                    let names = if text.contains("parameter") { &names[..] } else { &[] };
+                    if !spend(names.len() * (1 + text.len() / 64)) {
+                        return Ok(());
+                    }
+                    let known: Vec<&str> = std::iter::once(key.as_str()).chain(names.iter().copied().filter(|k| k != key && text.contains(k))).collect();
+                    let beside: Vec<_> = std::iter::once((key.as_str(), text.as_str())).chain(known[1..].iter().map(|k| (*k, "x"))).collect();
+                    // What is written and read for one call.
+                    let bytes = text.len() + name.len() + known.iter().map(|k| 32 + k.len()).sum::<usize>();
+                    let work = 100 + bytes / 8;
+                    let alone = (beside.len() > 1).then_some(&beside[..1]);
+                    for call in alone.into_iter().chain([&beside[..]]) {
+                        if !spend(work) {
+                            return Ok(());
+                        }
+                        if self.read_call(reader, name, call, &known) != Some(own_texts(call)) {
+                            bail!("tool {name:?}'s parameter {key:?} lists {text:?}, which holds the markup of a call and would not reach the program as it is: take it out of the list, or describe the value in words");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The parameters that the reader finds in a written call of `name` with these parameters, all of them as texts.
+    #[cfg(not(dgx_muse))]
+    fn read_call(&self, reader: &crate::parser::Qwen3Grammar, name: &str, call: &[(&str, &str)], known: &[&str]) -> Option<Vec<(String, String)>> {
+        let mut p = crate::parser::StreamParser::new(text_tool(name, known));
+        let body: String = call.iter().map(|(k, v)| format!("<parameter={k}>\n{v}\n</parameter>\n")).collect();
+        p.push_token(reader, self.tool_call_start, "");
+        p.push_text(reader, &format!("\n<function={name}>\n{body}</function>\n"));
+        p.push_token(reader, self.tool_call_end, "");
+        p.finish(reader, "");
+        texts_of(p.result())
     }
 
     /// [`compile_inner`](Self::compile_inner) without the limits (tests measure what they guard against).
+    #[cfg(test)]
     fn compile_unchecked(&self, spec: &GrammarSpec, lead_ws: bool) -> anyhow::Result<GrammarMatcher> {
-        let g = match spec {
+        self.matcher(self.grammar(spec, lead_ws)?)
+    }
+
+    fn grammar(&self, spec: &GrammarSpec, lead_ws: bool) -> anyhow::Result<TopLevelGrammar> {
+        Ok(match spec {
             GrammarSpec::JsonSchema(s) => TopLevelGrammar::from_json_schema(bounded_blanks(s)),
             GrammarSpec::JsonObject => TopLevelGrammar::from_json_schema(bounded_blanks(&serde_json::json!({"type": "object"}))),
             GrammarSpec::Regex(r) => TopLevelGrammar::from_regex(r),
@@ -157,14 +266,18 @@ impl GrammarCompiler {
                 }
                 TopLevelGrammar::from_lark(lead(self.tool_calls_lark(tools, false), lead_ws))
             }
-        };
+        })
+    }
+
+    fn matcher(&self, g: TopLevelGrammar) -> anyhow::Result<GrammarMatcher> {
         // llguidance lowers a grammar recursively (one set of frames per rule in a reference chain), so the
         // compile runs on its own thread with a stack the limits above cannot exhaust (limits::COMPILE_STACK), never
         // on the caller's (a tokio worker's 2 MiB).
         let factory = self.factory.clone();
-        let m = on_compile_thread(move || Ok(Matcher::new(Ok(factory.create_parser(g)?))))?;
+        let made = on_compile_thread(move || Ok(Matcher::new(Ok(factory.create_parser(g)?))));
+        let m = made.map_err(|e| if e.is::<CompilerFailed>() || !is_panic(&e.to_string()) { e } else { anyhow::anyhow!(told(e.to_string())) })?;
         if let Some(e) = m.get_error() {
-            bail!("grammar: {e}");
+            bail!("grammar: {}", told(e));
         }
         Ok(GrammarMatcher {
             m: Some(m),
@@ -181,33 +294,22 @@ impl GrammarCompiler {
     /// </function>\n</tool_call>`. `<tool_call>`/`</tool_call>` are forced as
     /// their single token ids, which the output parser requires. Required
     /// parameters are mandatory and in schema order, optional ones may be
-    /// omitted. String values are any text without `</parameter>` (string
-    /// enums: one of the values); other types use llguidance's `%json` for
-    /// that property's schema, which the parser's type coercion reads back.
+    /// omitted. A value is any text without `</parameter>`, one of a list of
+    /// texts, or llguidance's `%json` ([`ValueForm`]), which the parser's type
+    /// coercion reads back.
+    /// Only the schema's own `properties` are parameters ([`own`]).
     pub fn tool_calls_lark(&self, tools: &[(String, Json)], many: bool) -> String {
         let mut rules = Vec::new();
         let mut calls = Vec::new();
         for (ti, (name, params)) in tools.iter().enumerate() {
-            let props = params.get("properties").and_then(Json::as_object).cloned().unwrap_or_default();
-            let required: Vec<&str> = params.get("required").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
+            let required = crate::parser::required_names(params);
             let mut seq = Vec::new();
-            for (pi, (k, schema)) in props.iter().enumerate() {
+            for (pi, (k, schema)) in own(params).enumerate() {
                 // Values are written as the chat template writes them: strings
                 // raw, everything else as JSON. A string value and its closing
                 // tag are one lexeme, so the lexer cannot end the value early
                 // or swallow the closer.
-                let closer = "\"\\n</parameter>\\n\"";
-                let enum_strs: Option<Vec<&str>> = schema.get("enum").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_str).collect());
-                let all_str_enum = enum_strs.as_ref().is_some_and(|e| !e.is_empty() && e.len() == schema["enum"].as_array().map_or(0, Vec::len));
-                let types = schema_types(schema);
-                let value = if all_str_enum {
-                    let alts: Vec<String> = enum_strs.unwrap().iter().map(|e| lark_string(e)).collect();
-                    format!("({}) {closer}", alts.join(" | "))
-                } else if types.is_empty() || types.iter().any(|t| t == "string") {
-                    "STRBODY".to_string()
-                } else {
-                    format!("%json {} {closer}", serde_json::to_string(&bounded_blanks(schema)).unwrap_or_else(|_| "{}".into()))
-                };
+                let value = value_rule(schema, params, &format!("{ti}_{pi}"), "\"\\n</parameter>\\n\"");
                 let rule = format!("p{ti}_{pi}");
                 rules.push(format!("{rule}: {} {value}", lark_string(&format!("<parameter={k}>\n"))));
                 seq.push(if required.contains(&k.as_str()) { rule } else { format!("{rule}?") });
@@ -358,7 +460,7 @@ impl std::error::Error for CompileTimeout {}
 /// `block_in_place` hands the worker's other tasks to another thread first (the handlers call
 /// [`GrammarCompiler::compile`] synchronously, and a blocked worker serves no `/health` or other request). Elsewhere
 /// (a plain thread, a blocking-pool thread, a current-thread runtime, where `block_in_place` would panic) `f` runs as is.
-fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn off_worker<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
         _ => f(),
@@ -426,11 +528,12 @@ fn on_compile_thread_within<T: Send + 'static>(
 /// [`COMPILE_STACK`] bytes of stack, so every grammar under [`LARK_MAX_CHAIN`] fits with room to spare. The size limits
 /// only stop memory and time bombs: they are generous, so large but shallow grammars still compile.
 pub mod limits {
+    use std::borrow::Cow;
     use std::collections::HashMap;
 
     use serde_json::Value as Json;
 
-    use super::GrammarSpec;
+    use super::{GrammarSpec, ValueForm, own};
 
     /// The grammar compile thread's stack. A debug build's frames are larger: about 15.1 KB for each rule of a chain,
     /// against 3.1 to 3.4 KB in release (measured with `measure_unchecked`, kind `chain1`). 64 MiB then holds 4,412
@@ -468,16 +571,32 @@ pub mod limits {
     /// `{"prefixItems": [true x M], "anyOf": [true x M]}` (expansion about 2 M^2): 243 B x M^2 over the baseline,
     /// so this cap holds one compile to about 0.5 GB (M = 1,414 peaked 1.02 GB with a 0.5 GB baseline).
     pub const JSON_MAX_EXPANSION: u64 = 4_000_000;
+    /// The work ([`crate::work`]) for all tools of a request, from these checks to the text of the grammar.
+    pub const MAX_WORK: u64 = 4_000_000;
+
+    /// The last stop of the same work: so much processor time, for work that no step stands for. [`MAX_WORK`] steps take up
+    /// to 0.54 s on a fast core of a DGX Spark and 1.2 s on a slow one, so the count ends first, and the same request always
+    /// gets the same answer.
+    pub const CHECK_TIME: std::time::Duration = std::time::Duration::from_millis(2_500);
+
+    /// What one step of [`crate::written_out`] counts of [`MAX_WORK`], where a definition is joined with something and where
+    /// it only stands beside. A step takes llguidance up to 8 us: 40,000 steps are at most about 0.3 s, and two requests at a
+    /// time are checked.
+    const JOINED_STEP: u64 = 100;
+    const BESIDE_STEP: u64 = 40;
 
     /// Ok, or the reason the grammar is refused (one sentence ending in how to fix it).
     pub fn check(spec: &GrammarSpec) -> Result<(), String> {
         match spec {
             GrammarSpec::Lark(l) => lark(l),
-            GrammarSpec::JsonSchema(s) => json("the JSON schema", s),
+            GrammarSpec::JsonSchema(s) => json(format_args!("the JSON schema"), s),
             GrammarSpec::JsonObject => Ok(()),
             GrammarSpec::Regex(r) => text("the regex", r.len()),
             GrammarSpec::Choice(c) => text("the choice list", c.iter().map(String::len).sum()),
-            GrammarSpec::NamedTool { name, parameters } => tool(name, parameters),
+            GrammarSpec::NamedTool { name, parameters } => {
+                tool(name, parameters)?;
+                brought_in(std::iter::once((name, parameters)))
+            }
             GrammarSpec::AnyTools(t) | GrammarSpec::OneOfTools(t) => {
                 t.iter().try_for_each(|(n, p)| tool(n, p))?;
                 let n: usize = t.iter().map(|(_, p)| serde_json::to_string(p).map_or(0, |s| s.len())).sum();
@@ -494,7 +613,7 @@ pub mod limits {
                         t.len()
                     ));
                 }
-                Ok(())
+                brought_in(t.iter().map(|(n, p)| (n, p)))
             }
         }
     }
@@ -506,7 +625,11 @@ pub mod limits {
         Ok(())
     }
 
-    fn json(what: &str, v: &Json) -> Result<(), String> {
+    /// `what` is written only into a message: a tool may have thousands of parameters and a long name.
+    fn json(what: std::fmt::Arguments, v: &Json) -> Result<(), String> {
+        if !super::spend(super::size(v)) {
+            return Ok(());
+        }
         let n = serde_json::to_string(v).map_or(0, |s| s.len());
         if n > JSON_MAX_BYTES {
             return Err(format!("{what} is {n} bytes; the limit is {JSON_MAX_BYTES}: shorten it or split the work across requests"));
@@ -528,16 +651,114 @@ pub mod limits {
     /// A tool's parameters schema. The tool-call grammar gives each property's schema its own `%json` (tool_calls_lark),
     /// so llguidance resolves a property's `$ref`s against that property's schema: each is also checked as a root.
     fn tool(name: &str, params: &Json) -> Result<(), String> {
-        json(&format!("tool {name:?}'s parameters schema"), params)?;
-        if let Some(props) = params.get("properties").and_then(Json::as_object) {
-            for (k, s) in props {
-                ref_chain(&format!("tool {name:?}'s parameter {k:?} schema"), s)?;
+        json(format_args!("tool {name:?}'s parameters schema"), params)?;
+        for (k, s) in own(params) {
+            ref_chain(format_args!("tool {name:?}'s parameter {k:?} schema"), s)?;
+        }
+        Ok(())
+    }
+
+    /// The parameters whose lists leave no value, such as one reference twice in `oneOf`, for each tool. A forced call takes
+    /// them as free text.
+    pub(super) fn no_value_fits(tools: &[(String, Json)]) -> Vec<String> {
+        let free = |s: &Json, p: &Json| crate::parser::listed(s, p).is_some_and(|l| l.is_empty()) && matches!(super::value_form(s, p), ValueForm::Text);
+        let mut names = Vec::new();
+        for (n, p) in tools {
+            let of: Vec<String> = own(p).filter(|(_, s)| free(s, p)).map(|(k, _)| format!("{k:?}")).collect();
+            if !of.is_empty() {
+                names.push(format!("{} of {n:?}", of.join(", ")));
+            }
+        }
+        names
+    }
+
+    /// The tools whose parameters stand only behind a reference, in options, or under any name. A forced call follows none of
+    /// these, so it comes without parameters.
+    pub(super) fn without_parameters(tools: &[(String, Json)]) -> Vec<String> {
+        let elsewhere = |p: &Json| {
+            ["$ref", "allOf", "anyOf", "oneOf", "patternProperties"].iter().any(|k| p.get(k).is_some()) || p.get("additionalProperties").is_some_and(|a| a != &Json::Bool(false))
+        };
+        tools.iter().filter(|(_, p)| own(p).next().is_none() && elsewhere(p)).map(|(n, _)| format!("{n:?}")).collect()
+    }
+
+    /// One line in the server's log for the tools whose forced calls have no parameters ([`without_parameters`]). Another for parameters of a forced call that no value fits.
+    pub(super) fn log_not_enforced(spec: &GrammarSpec) {
+        let one;
+        let tools = match spec {
+            GrammarSpec::NamedTool { name, parameters } => {
+                one = [(name.clone(), parameters.clone())];
+                &one[..]
+            }
+            GrammarSpec::AnyTools(t) | GrammarSpec::OneOfTools(t) => t,
+            _ => return,
+        };
+        let empty = without_parameters(tools);
+        if !empty.is_empty() {
+            eprintln!("dgx-server: warning: a forced call of these tools comes without parameters, as their schemas have no \"properties\" at the top: {}", empty.join(", "));
+        }
+        let free = no_value_fits(tools);
+        if !free.is_empty() {
+            eprintln!("dgx-server: warning: a forced call takes any text for parameters that no value fits: {}", free.join("; "));
+        }
+    }
+
+    /// What the parameters of the tools bring into the grammar beyond their schemas: the values of a list, written out,
+    /// and the definitions that stand beside a schema ([`super::with_definitions`]). Both count once for each parameter
+    /// that uses them. A parameter with listed texts beside JSON is refused here.
+    fn brought_in<'a>(tools: impl Iterator<Item = (&'a String, &'a Json)> + Clone) -> Result<(), String> {
+        let mut nodes = tools.clone().fold(0u64, |a, (_, p)| a.saturating_add(json_expansion(p)));
+        let mut bytes = 0;
+        let fits = |bytes: usize, nodes: u64| match bytes > LARK_MAX_BYTES || nodes > JSON_MAX_EXPANSION {
+            true => Err(format!(
+                "the listed values and the definitions that the tools' parameters use are {bytes} bytes and expand to {nodes} schema nodes, counted once for each use; the limits are {LARK_MAX_BYTES} and {JSON_MAX_EXPANSION}: send fewer tools, shorter lists or shorter definitions"
+            )),
+            false => Ok(()),
+        };
+        for (name, params) in tools {
+            for (k, schema) in own(params) {
+                let form = super::value_form(schema, params);
+                match &form {
+                    // each text in quotes with a separator, and the rule's own words
+                    ValueForm::OneOf(texts) => {
+                        bytes += 64 + texts.iter().map(|t| super::lark_string(t).len() + 3).sum::<usize>();
+                        fits(bytes, nodes)?;
+                    }
+                    ValueForm::Json(_) | ValueForm::Text => {}
+                    ValueForm::TextsBesideJson => {
+                        return Err(format!(
+                            "tool {name:?} cannot be forced: its parameter {k:?} allows listed texts beside numbers, objects or arrays, and a call cannot be held to both. Give the parameter one kind of value, or leave the choice of the tool to the model"
+                        ));
+                    }
+                }
+                let ValueForm::Json(s) = &form else { continue };
+                // The limits hold for the schema as llguidance gets it.
+                let whole = super::with_null(s);
+                let more = matches!(s, Cow::Owned(_)) || whole != super::without_notes(s);
+                if !super::spend(written_out_work(&whole, more)) {
+                    return Ok(());
+                }
+                if more {
+                    json(format_args!("tool {name:?}'s parameter {k:?} schema with the definitions it refers to"), &whole)?;
+                    bytes += serde_json::to_string(&whole).map_or(0, |s| s.len());
+                    nodes = nodes.saturating_add(json_expansion(&whole));
+                }
+                fits(bytes, nodes)?;
             }
         }
         Ok(())
     }
 
-    fn ref_chain(what: &str, v: &Json) -> Result<(), String> {
+    /// The work of llguidance for the JSON schema `s` of a parameter. Nothing where the tool's own schema says it all (`more`
+    /// is false) and joins no definition: [`JSON_MAX_BYTES`] and [`JSON_MAX_EXPANSION`] hold for that.
+    fn written_out_work(s: &Json, more: bool) -> usize {
+        let (beside, joined) = crate::written_out::steps(s);
+        (JOINED_STEP * joined + if more { BESIDE_STEP * beside } else { 0 }) as usize
+    }
+
+    fn ref_chain(what: std::fmt::Arguments, v: &Json) -> Result<(), String> {
+        if !super::spend(super::size(v)) {
+            return Ok(());
+        }
         let r = json_ref_depth(v);
         if r > JSON_MAX_REF_DEPTH {
             return Err(format!(
@@ -554,36 +775,41 @@ pub mod limits {
     /// resolvable `$ref` string is a node weighing its target's nesting ([`json_depth`]), the root is a node weighing
     /// its own, and a node has an edge to every `$ref` string inside its target. The result is the heaviest path from
     /// the root through the graph's strongly connected components, a component weighing all its nodes, so a cycle or
-    /// a chain is never undercounted. Counted without recursion; each distinct target is scanned once.
+    /// a chain is never undercounted. Counted without recursion; each distinct target is scanned once. Each scan and each
+    /// edge counts as work; once that is spent, the answer means nothing: who counts throws it away.
     pub fn json_ref_depth(v: &Json) -> usize {
         let mut ids: HashMap<&str, usize> = HashMap::new();
         let mut body: Vec<&Json> = vec![v];
-        let mut scanned: HashMap<*const Json, Vec<&str>> = HashMap::new();
+        let mut scanned: HashMap<*const Json, (Vec<&str>, usize)> = HashMap::new();
+        let mut w: Vec<usize> = Vec::new();
         let mut edges: Vec<Vec<usize>> = Vec::new();
         let mut i = 0;
         while i < body.len() {
             let t = body[i];
-            let refs = scanned
-                .entry(t as *const Json)
-                .or_insert_with(|| {
-                    let (mut out, mut st) = (Vec::new(), vec![t]);
-                    while let Some(x) = st.pop() {
-                        match x {
-                            Json::Array(a) => st.extend(a.iter()),
-                            Json::Object(o) => {
-                                if let Some(Json::String(r)) = o.get("$ref") {
-                                    out.push(r.as_str());
-                                }
-                                st.extend(o.values());
+            let mut looked = 0;
+            let (refs, depth) = scanned.entry(t as *const Json).or_insert_with(|| {
+                let (mut out, mut st) = (Vec::new(), vec![t]);
+                while let Some(x) = st.pop() {
+                    looked += 1;
+                    match x {
+                        Json::Array(a) => st.extend(a.iter()),
+                        Json::Object(o) => {
+                            if let Some(Json::String(r)) = o.get("$ref") {
+                                out.push(r.as_str());
                             }
-                            _ => {}
+                            st.extend(o.values());
                         }
+                        _ => {}
                     }
-                    out
-                })
-                .clone();
+                }
+                (out, json_depth(t))
+            });
+            if !crate::work::spend(looked + refs.iter().map(|r| 1 + r.len() / 32).sum::<usize>()) {
+                return 0;
+            }
+            w.push(*depth);
             let mut out = Vec::with_capacity(refs.len());
-            for r in refs {
+            for &mut r in refs {
                 if let Some(&id) = ids.get(r) {
                     out.push(id);
                 } else if let Some(target) = resolve_ref(v, r) {
@@ -595,12 +821,11 @@ pub mod limits {
             edges.push(out);
             i += 1;
         }
-        let w: Vec<usize> = body.iter().map(|b| json_depth(b)).collect();
         heaviest_path(&edges, &w)
     }
 
     /// `r` resolved against `root` as llguidance 1.9.1 resolves it without `referencing`; None where it errs.
-    fn resolve_ref<'a>(root: &'a Json, r: &str) -> Option<&'a Json> {
+    pub(crate) fn resolve_ref<'a>(root: &'a Json, r: &str) -> Option<&'a Json> {
         if r == "#" || r == "#/" {
             return Some(root);
         }
@@ -793,7 +1018,7 @@ pub mod limits {
         let mut x = 0u64;
         for (k, _) in src.match_indices("%json") {
             if let Some(Ok(v)) = serde_json::Deserializer::from_str(&src[k + 5..]).into_iter::<Json>().next() {
-                json("a %json schema in the Lark grammar", &v)?;
+                json(format_args!("a %json schema in the Lark grammar"), &v)?;
                 x = x.saturating_add(json_expansion(&v));
             }
         }
@@ -1102,6 +1327,279 @@ fn schema_types(schema: &Json) -> Vec<String> {
     out
 }
 
+/// How a tool parameter's value is written in a forced call. A string is written as it is; every other value is JSON.
+#[derive(Debug, PartialEq)]
+enum ValueForm<'a> {
+    /// Any text without the closing tag. Also for a string beside a type with free values (`anyOf` of an enum and an
+    /// integer), so there the enum is not enforced.
+    Text,
+    /// One of these, written as the chat template writes them: strings raw, everything else as Python's JSON.
+    OneOf(Vec<String>),
+    /// JSON for this schema. Owned: the parameter's schema with the tool's definitions beside it.
+    Json(Cow<'a, Json>),
+    /// Listed texts beside numbers, objects or arrays, with a reference among them. The texts are written without quotes and
+    /// everything else is JSON; no rule here holds a call to both, so [`limits::check`] refuses the request.
+    TextsBesideJson,
+}
+
+/// The most listed texts of one request that [`GrammarCompiler::reads_back`] writes and reads.
+const MAX_DOUBTFUL: usize = 20_000;
+
+/// The `properties` of a tool's parameters schema: the parameters that a forced call can have.
+pub(crate) fn own(parameters: &Json) -> impl Iterator<Item = (&String, &Json)> {
+    parameters.get("properties").and_then(Json::as_object).into_iter().flatten()
+}
+
+fn own_texts(call: &[(&str, &str)]) -> Vec<(String, String)> {
+    call.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// The reader's settings for one tool whose parameters are all free texts. Without `known` names it takes any.
+fn text_tool(name: &str, known: &[&str]) -> crate::parser::ParseOptions {
+    let properties: serde_json::Map<String, Json> = known.iter().map(|k| (k.to_string(), serde_json::json!({"type": "string"}))).collect();
+    let tool = serde_json::json!({"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": properties}}});
+    crate::parser::ParseOptions { tools: vec![tool], ..Default::default() }
+}
+
+/// The parameters of the one call that was read, when it is one.
+fn texts_of(read: crate::parser::Parsed) -> Option<Vec<(String, String)>> {
+    let [call] = &read.tool_calls?[..] else { return None };
+    let arguments: serde_json::Map<String, Json> = serde_json::from_str(call.sent_arguments()).ok()?;
+    arguments.into_iter().map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect()
+}
+
+/// The form of a parameter with the schema `schema` in a tool whose `parameters` are `root`.
+fn value_form<'a>(schema: &'a Json, root: &'a Json) -> ValueForm<'a> {
+    let free = names_text(schema);
+    // A list goes to llguidance as JSON when that says the same. It does not for a string, which JSON puts in quotes that
+    // the template does not write and the parser keeps.
+    if let Some(values) = crate::parser::listed(schema, root).filter(|l| !l.is_empty() && (free || l.iter().any(|v| v.is_string()))) {
+        // Many references can bring the same long text: it is copied once.
+        let mut seen = HashSet::new();
+        let more = if free { other_spellings(&values, schema, root) } else { Vec::new() };
+        let text = |v: &'a Json| v.as_str().map_or_else(|| Cow::Owned(crate::parser::written(v)), Cow::Borrowed);
+        let texts = values.into_iter().map(text).chain(more.into_iter().map(Cow::Owned));
+        return ValueForm::OneOf(texts.filter(|t| !seen.contains(t) && seen.insert(t.clone())).map(Cow::into_owned).collect());
+    }
+    // No value fits everything that stands beside the list: a list of texts holds by itself.
+    if let Some(texts) = schema.get("enum").and_then(Json::as_array).and_then(|l| l.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()).filter(|l| !l.is_empty()) {
+        return ValueForm::OneOf(texts);
+    }
+    // Where any text is allowed, JSON would put it in quotes, which stay in the value. This text stands in no list.
+    if free || crate::parser::allows(&Json::from("\u{1}"), schema, root) {
+        return ValueForm::Text;
+    }
+    match with_definitions(schema, root) {
+        None => ValueForm::Json(Cow::Borrowed(schema)),
+        Some((_, true)) if crate::parser::allowed_kinds(schema, root) & crate::parser::STRING != 0 => ValueForm::TextsBesideJson,
+        Some((whole, _)) => ValueForm::Json(Cow::Owned(whole)),
+    }
+}
+
+/// The other spellings of null, true and false among `values` that the reader takes for these values. Where a schema names
+/// no type, or text, models may write them so, and every text passed there before lists were enforced.
+fn other_spellings(values: &[&Json], schema: &Json, root: &Json) -> Vec<String> {
+    let of = |v: &Json| match v {
+        // Muse's reader takes JSON's own spelling alone.
+        _ if cfg!(dgx_muse) => &[][..],
+        Json::Null => &["NULL", "Null"][..],
+        Json::Bool(true) => &["True", "TRUE", "1"],
+        Json::Bool(false) => &["False", "FALSE", "0"],
+        _ => &[],
+    };
+    let read = |t: &&&str, v: &Json| crate::parser::reads_as(t, schema, root, v);
+    values.iter().flat_map(|v| of(v).iter().filter(|t| read(t, v)).map(|t| t.to_string())).collect()
+}
+
+/// Whether `schema`, without its references, leaves a parameter's value free text: it names no type, or a string.
+fn names_text(schema: &Json) -> bool {
+    let types = schema_types(schema);
+    types.is_empty() || types.iter().any(|t| t == "string")
+}
+
+/// The Lark of a parameter's value and its closing tag `closer` (a Lark string). `id` is the parameter's own; it names
+/// the terminal of a list, whose definition follows on a line of its own. A list is one terminal together with the
+/// closing tag for two reasons. As terminals of their own, `<` could not be chosen beside `<<`: the lexer takes the
+/// longest match, so it reads the `<` of the closing tag as part of the value. And llguidance allows 2,000 items in a
+/// parser row, of which each value would be one.
+fn value_rule(schema: &Json, root: &Json, id: &str, closer: &str) -> String {
+    match value_form(schema, root) {
+        ValueForm::OneOf(texts) => {
+            let any = texts.iter().map(|t| lark_string(t)).collect::<Vec<_>>().join(" | ");
+            let list = format!("LIST{id}");
+            format!("{list}\n{list}: ({any}) {closer}")
+        }
+        ValueForm::Json(s) if !spend(2 * size(&s)) => "STRBODY".to_string(),
+        ValueForm::Json(s) => format!("%json {} {closer}", serde_json::to_string(&bounded_blanks(&with_null(&s))).unwrap_or_else(|_| "{}".into())),
+        ValueForm::Text | ValueForm::TextsBesideJson => "STRBODY".to_string(),
+    }
+}
+
+/// A copy of `schema` that also holds the definitions of `root` that it refers to: llguidance looks a reference up in the
+/// schema that it is given. Each stands in its table (`$defs` or `definitions`) under the name as the reference writes
+/// it, because llguidance does not resolve `~0` and `~1`. The flag: every reference leads to a definition. Only the places
+/// that llguidance 1.9.1 compiles count (json/schema.rs compile_type, compile_array and compile_object). None when
+/// nothing is missing, and when a name means one definition in `schema` and another in `root`.
+fn with_definitions(schema: &Json, root: &Json) -> Option<(Json, bool)> {
+    let table = |of: &'static str| schema.get(of).and_then(Json::as_object).into_iter().flatten().map(move |d| (of, d));
+    if table("$defs").chain(table("definitions")).any(|(of, (name, own))| root.get(of).and_then(|t| t.get(name)).is_some_and(|t| t != own)) {
+        return None;
+    }
+    let mut missing: Vec<(&str, &str, &Json)> = Vec::new();
+    let (mut names, mut references, mut complete) = (HashSet::new(), HashSet::new(), true);
+    let mut left = vec![schema];
+    while let Some(s) = left.pop() {
+        if !spend(1 + s.as_object().map_or(0, crate::parser::type_names)) {
+            return None;
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            left.extend(s.get(key).and_then(Json::as_array).into_iter().flatten());
+        }
+        if !spend(s.get("$ref").and_then(Json::as_str).map_or(0, |r| r.len() / 32)) {
+            return None;
+        }
+        let is = |kind: &str| match s.get("type") {
+            Some(Json::Array(kinds)) => kinds.iter().any(|k| k == kind),
+            Some(k) => k == kind,
+            None => true,
+        };
+        if is("array") {
+            match (s.get("items"), s.get("additionalItems")) {
+                (Some(Json::Array(first)), rest) => left.extend(first.iter().chain(rest)),
+                (items, Some(_)) => left.extend(items),
+                (items, None) => left.extend(s.get("prefixItems").and_then(Json::as_array).into_iter().flatten().chain(items)),
+            }
+        }
+        if is("object") {
+            for key in ["properties", "patternProperties"] {
+                left.extend(s.get(key).and_then(Json::as_object).into_iter().flat_map(|o| o.values()));
+            }
+            left.extend(s.get("additionalProperties"));
+        }
+        let Some(reference) = s.get("$ref").and_then(Json::as_str).filter(|r| references.insert(*r)) else { continue };
+        let place = reference.strip_prefix("#/").and_then(|r| r.split_once('/')).filter(|(t, _)| matches!(*t, "$defs" | "definitions"));
+        let target = place.and_then(|(table, path)| {
+            let name = path.split('/').next().unwrap_or(path);
+            if schema.get(table).and_then(|t| t.get(name)).is_some() {
+                return limits::resolve_ref(schema, reference);
+            }
+            let definition = root.pointer(&format!("/{table}/{name}"))?;
+            if names.insert((table, name)) {
+                missing.push((table, name, definition));
+            }
+            root.pointer(&reference[1..])
+        });
+        complete &= target.is_some();
+        left.extend(target);
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    if !spend(size(schema) + missing.iter().map(|(_, _, d)| size(d)).sum::<usize>()) {
+        return None;
+    }
+    let mut whole = schema.clone();
+    for (table, name, definition) in missing {
+        if let Some(t) = whole.as_object_mut()?.entry(table).or_insert_with(|| serde_json::json!({})).as_object_mut() {
+            t.insert(name.into(), definition.clone());
+        }
+    }
+    Some((whole, complete))
+}
+
+/// Keywords of OpenAPI and JSON Schema that say nothing about a value and that llguidance does not know as such. Beside a
+/// reference it would write the definition out again for each of the six types.
+fn is_note(key: &str) -> bool {
+    matches!(key, "nullable" | "deprecated" | "example" | "externalDocs" | "discriminator" | "xml") || (key.starts_with("x-") && key != "x-guidance")
+}
+
+/// The keys on the way to what the references in `schema` name. What stands directly in a table of schemas, as in
+/// `#/$defs/NAME`, is no keyword and not among them.
+fn on_a_way(schema: &Json) -> Keys<'_> {
+    let (mut keys, mut rest) = (Keys::new(), vec![schema]);
+    while let Some(v) = rest.pop() {
+        match v {
+            Json::Array(a) => rest.extend(a),
+            Json::Object(o) => {
+                if let Some(way) = o.get("$ref").and_then(Json::as_str).and_then(|r| r.strip_prefix("#/")) {
+                    let mut table = false;
+                    for key in way.split('/') {
+                        if !table && is_note(key) {
+                            keys.insert(key);
+                        }
+                        table = !table && matches!(key, "properties" | "patternProperties" | "$defs" | "definitions");
+                    }
+                }
+                rest.extend(o.values());
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// A copy of `schema` without notes ([`is_note`]).
+fn without_notes(schema: &Json) -> Json {
+    fn change(schema: &Json, keep: &Keys) -> Json {
+        match schema {
+            Json::Object(s) => Json::Object(within(s, keep, change)),
+            _ => schema.clone(),
+        }
+    }
+    change(schema, &on_a_way(schema))
+}
+
+type Keys<'a> = std::collections::HashSet<&'a str>;
+
+/// A copy of the schema `s` without the notes that are not in `keep`, with `change` done to each schema in it.
+fn within(s: &serde_json::Map<String, Json>, keep: &Keys, change: fn(&Json, &Keys) -> Json) -> serde_json::Map<String, Json> {
+    let change = |v: &Json| change(v, keep);
+    let each = |(key, value): (&String, &Json)| {
+        let value = match (key.as_str(), value) {
+            ("properties" | "patternProperties" | "$defs" | "definitions", Json::Object(o)) => Json::Object(o.iter().map(|(k, v)| (k.clone(), change(v))).collect()),
+            ("anyOf" | "oneOf" | "allOf" | "prefixItems" | "items", Json::Array(a)) => Json::Array(a.iter().map(&change).collect()),
+            ("items" | "additionalItems" | "additionalProperties", _) => change(value),
+            _ => value.clone(),
+        };
+        (key.clone(), value)
+    };
+    s.iter().filter(|(k, _)| !is_note(k) || keep.contains(k.as_str())).map(each).collect()
+}
+
+/// `schema` for llguidance: without notes, and with OpenAPI's `nullable: true` written as JSON Schema writes it, since
+/// llguidance does not know the keyword: null among the types and in the list of values, or as a second option where the
+/// schema names no type.
+fn with_null(schema: &Json) -> Json {
+    null_in(schema, &on_a_way(schema))
+}
+
+fn null_in(schema: &Json, keep: &Keys) -> Json {
+    let Json::Object(s) = schema else { return schema.clone() };
+    let mut out = within(s, keep, null_in);
+    if s.get("nullable") != Some(&Json::Bool(true)) {
+        return Json::Object(out);
+    }
+    let null = |l: &mut Vec<Json>, v: Json| if !l.contains(&v) { l.push(v) };
+    let mut kinds = match out.get("type") {
+        Some(Json::Array(kinds)) => kinds.clone(),
+        Some(kind) => vec![kind.clone()],
+        None => Vec::new(),
+    };
+    // `const` and the options of `anyOf` and its like hold beside the type, so null needs an option of its own
+    if kinds.is_empty() || ["const", "anyOf", "oneOf", "allOf", "$ref"].iter().any(|k| out.contains_key(*k)) {
+        let tables: Vec<(String, Json)> = ["$defs", "definitions"].iter().filter_map(|t| Some((t.to_string(), out.remove(*t)?))).collect();
+        let mut whole = serde_json::Map::from_iter([("anyOf".to_string(), serde_json::json!([out, {"type": "null"}]))]);
+        whole.extend(tables);
+        return Json::Object(whole);
+    }
+    null(&mut kinds, Json::from("null"));
+    out.insert("type".into(), Json::Array(kinds));
+    if let Some(Json::Array(values)) = out.get_mut("enum") {
+        null(values, Json::Null);
+    }
+    Json::Object(out)
+}
+
 /// The most blank characters in a row between two parts of constrained JSON: enough to indent the deepest schema that
 /// `limits` accepts (64 levels) by two spaces. Without a limit, a model that starts to write line breaks where the grammar
 /// allows them can go on until the token limit, and the reply never closes.
@@ -1284,12 +1782,28 @@ impl GrammarMatcher {
     }
 }
 
+/// llguidance turns a failed assertion of its own into an error whose text holds a backtrace (panic_utils.rs).
+fn is_panic(error: &str) -> bool {
+    error.starts_with("panic: ") || error.starts_with("grammar: panic: ") || error.contains("\n<backtrace>\n")
+}
+
+/// What a client is told of an error of llguidance: the error itself, but one sentence for a panic, whose text goes to the
+/// log.
+fn told(error: String) -> String {
+    if !is_panic(&error) {
+        return error;
+    }
+    eprintln!("dgx-server: the grammar library failed: {error}");
+    "the grammar library cannot work with this grammar: send fewer or simpler tools, schemas or rules".to_string()
+}
+
 /// The event for a request whose matcher failed while generating; `msg` is "grammar: " and the matcher's error.
 /// A grammar over one of llguidance's run-time limits is the client's ([`EngineEvent::Grammar`], 400). Every other
 /// failure, above all a token that the grammar does not allow although the mask should have kept it out, is the
 /// server's ([`EngineEvent::Error`], 500). The matcher drops its typed stop reason when it fails, so this reads the
 /// start of its text: llguidance is pinned to an exact version, and tests/grammar_limits.rs checks both kinds.
 pub fn failure_event(msg: String) -> EngineEvent {
+    let msg = told(msg);
     const LIMITS: [&str; 3] = ["Parser Error: Current row has ", "parser error: Too many items ", "lexer error: "];
     let own = msg.strip_prefix("grammar: ").unwrap_or(&msg);
     if LIMITS.iter().any(|l| own.starts_with(l)) { EngineEvent::Grammar(msg) } else { EngineEvent::Error(msg) }
@@ -1432,6 +1946,96 @@ mod tests {
         assert_eq!(d(&json!({"$defs": ring, "$ref": "#/$defs/d0"})), 53);
         // far past any limit, without recursion (this test thread has the default stack)
         assert_eq!(d(&bare_ref_chain(200_000)), 200_003);
+    }
+
+    /// A parameter that is no list and refers to nothing outside itself is free text or its own JSON.
+    #[test]
+    fn a_parameter_that_no_value_fits_is_named() {
+        use serde_json::json;
+        let tool = |v: Json| [("t".to_string(), json!({"type": "object", "$defs": {"C": {"enum": ["red", "green"]}}, "properties": {"v": v}, "required": ["v"]}))];
+        let c = json!({"$ref": "#/$defs/C"});
+        assert_eq!(limits::no_value_fits(&tool(json!({"oneOf": [c, c]}))), ["\"v\" of \"t\""]);
+        assert!(limits::no_value_fits(&tool(json!({"oneOf": [c, {"type": "null"}]}))).is_empty());
+        assert!(limits::no_value_fits(&tool(json!({"type": "integer", "enum": ["a"]}))).is_empty());
+    }
+
+    /// The log names the tools whose forced calls come without the parameters that stand somewhere else in the schema.
+    #[test]
+    fn a_tool_that_gets_no_parameters_is_named() {
+        use serde_json::json;
+        let part = json!({"properties": {"id": {"type": "integer"}}});
+        let tool = |name: &str, p: Json| (name.to_string(), p);
+        let tools = [
+            tool("parts", json!({"type": "object", "properties": {}, "allOf": [part]})), tool("free", json!({"additionalProperties": {"type": "string"}})),
+            tool("own", json!({"properties": {"n": {}}, "anyOf": [part]})), tool("none", json!({"type": "object", "properties": {}, "additionalProperties": false})), tool("empty", json!({})),
+        ];
+        assert_eq!(limits::without_parameters(&tools), ["\"parts\"", "\"free\""]);
+    }
+
+    #[test]
+    fn other_parameters_are_free_text_or_json() {
+        use serde_json::json;
+        let root = json!({"$defs": {"Item": {"type": "object"}, "A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}});
+        let rule = |v: Json| value_rule(&v, &root, "0_0", "END");
+        for free in [
+            json!({}), json!(true), json!({"type": "string"}), json!({"type": ["string", "null"]}), json!({"anyOf": [{"enum": ["a"]}, {"type": "string"}]}),
+            json!({"$ref": "#/$defs/Item"}), json!({"$ref": "#/$defs/A"}), json!({"$ref": "#/$defs/None"}), json!({"enum": []}),
+            json!({"anyOf": [{"type": "integer"}, {"description": "any value"}]}),
+        ] {
+            assert_eq!(rule(free.clone()), "STRBODY", "{free}");
+        }
+        for own in [json!({"type": "integer"}), json!({"type": "integer", "enum": [1, 2]}), json!({"type": "boolean"}), json!({"type": "array", "items": {"$ref": "#/$defs/None"}})] {
+            assert_eq!(rule(own.clone()), format!("%json {} END", bounded_blanks(&own)));
+        }
+        let own = json!({"$defs": {"C": {"enum": [5]}}, "type": "array", "items": {"$ref": "#/$defs/C"}});
+        assert_eq!(rule(own.clone()), format!("%json {} END", bounded_blanks(&own)));
+        assert_eq!(rule(json!({"type": "string", "enum": ["a", "b \"c\""]})), "LIST0_0\nLIST0_0: (\"a\" | \"b \\\"c\\\"\") END");
+    }
+
+    /// `nullable: true` adds null and nothing else, wherever a schema stands; a value or a name that looks like it stays.
+    #[test]
+    fn nullable_becomes_a_null_that_llguidance_knows() {
+        use serde_json::json;
+        for (schema, want) in [
+            (json!({"type": "integer", "nullable": true}), json!({"type": ["integer", "null"]})),
+            (json!({"type": ["integer", "null"], "enum": [1], "nullable": true}), json!({"type": ["integer", "null"], "enum": [1, null]})),
+            (json!({"$defs": {"I": {"type": "integer"}}, "allOf": [{"$ref": "#/$defs/I"}], "nullable": true}), json!({"$defs": {"I": {"type": "integer"}}, "anyOf": [{"allOf": [{"$ref": "#/$defs/I"}]}, {"type": "null"}]})),
+            (json!({"type": "array", "items": {"type": "integer", "nullable": true}}), json!({"type": "array", "items": {"type": ["integer", "null"]}})),
+            (json!({"type": "object", "properties": {"nullable": {"type": "boolean", "nullable": false}}, "default": {"type": "x", "nullable": true}}), json!({"type": "object", "properties": {"nullable": {"type": "boolean"}}, "default": {"type": "x", "nullable": true}})),
+            // Notes go, except where they are the name of a parameter; the library's own keyword stays.
+            (json!({"$ref": "#/$defs/I", "deprecated": true, "x-order": 1, "x-guidance": {}}), json!({"$ref": "#/$defs/I", "x-guidance": {}})),
+            (json!({"properties": {"x-order": {"type": "integer", "example": 5}}, "enum": [{"deprecated": true}]}), json!({"properties": {"x-order": {"type": "integer"}}, "enum": [{"deprecated": true}]})),
+        ] {
+            assert_eq!(with_null(&schema), want, "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_gets_the_tools_definitions_it_refers_to() {
+        use serde_json::json;
+        let root = json!({"$defs": {"Color": {"type": "string", "enum": ["red"]}, "Item": {"type": "object", "properties": {"c": {"$ref": "#/$defs/Color"}}}, "A/B": {"type": "integer"}, "Unused": {"type": "null"}}});
+        let r = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+        let list = |items: Json| json!({"type": "array", "items": items});
+        let whole = |v: Json| match value_form(&v, &root) {
+            ValueForm::Json(Cow::Owned(whole)) => whole,
+            other => panic!("{v}: {other:?}"),
+        };
+        // the definition, those that it refers to, and no other; a name as the reference writes it
+        assert_eq!(whole(list(r("Item")))["$defs"], json!({"Color": root["$defs"]["Color"], "Item": root["$defs"]["Item"]}));
+        assert_eq!(whole(list(r("A~1B")))["$defs"], json!({"A~1B": {"type": "integer"}}));
+        // a class of texts beside null is a list; beside a number it is refused, because its texts are written without quotes
+        assert_eq!(value_form(&json!({"anyOf": [r("Color"), {"type": "null"}]}), &root), ValueForm::OneOf(vec!["red".into(), "null".into()]));
+        assert_eq!(value_form(&json!({"anyOf": [r("Color"), {"type": "number"}]}), &root), ValueForm::TextsBesideJson);
+        // these stay as they are: nothing refers to the tool, a value only looks like a reference, no such definition, a name with two meanings
+        for own in [
+            json!({"type": "integer"}), list(json!({"const": r("Color")})), json!({"type": "array", "items": {"type": "integer"}, "default": [r("Color")]}), list(r("None")),
+            json!({"$defs": {"Color": {"type": "integer"}}, "type": "array", "items": r("Color")}),
+            // llguidance does not look at these places, so they compile as they are
+            json!({"type": "integer", "items": r("Color")}), json!({"type": "array", "properties": {"a": r("Color")}}), json!({"type": "array", "prefixItems": [r("Color")], "additionalItems": false}),
+            json!({"$defs": {"Own": {"properties": {"a": {"type": "integer"}, "b": r("Color")}}}, "type": "array", "items": {"$ref": "#/$defs/Own/properties/a"}}),
+        ] {
+            assert!(matches!(value_form(&own, &root), ValueForm::Json(Cow::Borrowed(s)) if *s == own), "{own}");
+        }
     }
 
     #[test]
@@ -1625,6 +2229,29 @@ mod tests {
             .collect();
         let e = limits::check(&GrammarSpec::Lark(format!("start: r0\n{}\n", rules.join("\n")))).err().expect("refused");
         assert!(e.to_string().contains("levels deep"), "{e}");
+    }
+
+    /// What the tools of recorded requests cost of [`limits::MAX_WORK`]: DGX_TOOL_LISTS, a file with one JSON list of
+    /// parameters schemas on each line. Prints the cost of each list and its time.
+    #[test]
+    #[ignore = "a measurement: set DGX_TOOL_LISTS"]
+    fn measure_the_work_of_tool_lists() {
+        let gc = GrammarCompiler::new(&Tokenizer::from_file(&tokenizer_path().expect("a tokenizer")).unwrap()).unwrap();
+        let file = std::env::var("DGX_TOOL_LISTS").expect("DGX_TOOL_LISTS");
+        let mut most = (0, 0);
+        for (i, line) in std::fs::read_to_string(file).unwrap().lines().enumerate() {
+            let list: Vec<Json> = serde_json::from_str(line).unwrap();
+            let bytes = line.len();
+            let spec = GrammarSpec::OneOfTools(list.into_iter().enumerate().map(|(i, p)| (format!("t{i}"), p)).collect());
+            let (t0, mut word) = (std::time::Instant::now(), String::new());
+            let cost = work::cost(|| {
+                let done = limits::check(&spec).map_err(|e| anyhow::anyhow!(e)).and_then(|()| gc.reads_back(&spec)).map(|()| limits::log_not_enforced(&spec));
+                word = done.and_then(|()| gc.grammar(&spec, false)).map_or_else(|e| e.to_string().chars().take(60).collect(), |_| "ok".into());
+            });
+            most = most.max((cost, i));
+            println!("list {i}: {bytes} bytes, {cost} steps, {:.1} ms, {word}", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("most: {} steps, list {}; the limit is {}", most.0, most.1, limits::MAX_WORK);
     }
 
     /// Peak memory of 8 compiles of a near-cap schema (expansion just under [`limits::JSON_MAX_EXPANSION`]), run at

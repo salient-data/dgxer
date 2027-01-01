@@ -206,6 +206,10 @@ pub struct RunRecord {
     /// Container backend: the image id the container was started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<String>,
+    /// Container backend: the sha256 of the options of its `docker run` ([`StartPlan::docker_options`](crate::plan::StartPlan::docker_options)).
+    /// None in records written before v1.13.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_options: Option<String>,
     /// The `dgxer start` arguments (argv after the program name), for `dgxer update --restart`. Only argv: an API key
     /// file's path may appear in it, never a file's contents or an environment value. None in records written
     /// before v1.5.
@@ -214,9 +218,9 @@ pub struct RunRecord {
     /// The directory `dgxer start` ran in, so relative paths in `args` resolve the same way on a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Native backend: the environment variable that gave the server its API key or its key file, never the value; empty
-    /// when none did. The server started again without it would have another key, or none. None in a container's record
-    /// and in records written before v1.12.2 ([`key_variable`](Self::key_variable)).
+    /// The environment variable without which the server, started again, would have another API key or none ([`key_needs`]):
+    /// its name, never the value; empty when there is none. None in records written before v1.12.2, and in a container's
+    /// record without such a variable ([`key_variable`](Self::key_variable)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_from: Option<String>,
 }
@@ -305,11 +309,36 @@ pub fn record_args(args: Vec<String>) -> Option<Vec<String>> {
     (!bad).then_some(args)
 }
 
+/// The `--set` values in recorded start arguments, in their order.
+pub fn set_args(args: &[String]) -> Vec<String> {
+    let after = |i: usize| i > 0 && args[i - 1] == "--set";
+    args.iter().enumerate().filter_map(|(i, a)| if after(i) { Some(a.clone()) } else { a.strip_prefix("--set=").map(String::from) }).collect()
+}
+
 /// The environment variable that gives a server with these settings its API key, as `--print-config` names the origins.
 /// A key file counts before a key, as in the server.
 pub fn key_from(printed: &[crate::settings::Printed]) -> Option<String> {
     let of = |name: &str| printed.iter().find(|x| x.name == name && x.source != "default");
     of("api_key_file").or_else(|| of("api_key"))?.source.strip_prefix("env ").map(String::from)
+}
+
+/// The environment variable without which a start of `r` would have another API key: the one that gave it (`from`, of
+/// [`key_from`]), or, when the recipe itself names the key file, the one in that file's path (`${XDG_CONFIG_HOME}` and the
+/// like) that leads to another path than its default. `read`: the key file that the server reads.
+pub fn key_needs(r: &crate::recipe::Resolved, from: Option<String>, read: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let Some(toml::Value::String(file)) = r.get("serve", "api_key_file") else { return from };
+    let path = |env: &dyn Fn(&str) -> Option<String>| crate::plan::expand_path(file.trim(), env).ok();
+    let real = |p: &str| std::fs::canonicalize(p).ok();
+    let own = match from.as_deref() {
+        None => true,
+        // The variable names the recipe's own file: a start without it reads the same key.
+        Some("DGX_API_KEY_FILE") => path(env).and_then(|p| real(&p)).is_some_and(|p| read.and_then(real) == Some(p)),
+        Some(_) => false,
+    };
+    if !own {
+        return from;
+    }
+    ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"].into_iter().find(|v| path(&|k| if k == *v { None } else { env(k) }) != path(env)).map(String::from)
 }
 
 impl RunRecord {
@@ -322,11 +351,26 @@ impl RunRecord {
         let tmp = p.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(self)? + "\n")?;
         std::fs::rename(&tmp, &p)?;
+        // It runs again, so no update owes it a start.
+        let mut owed = owed_starts(dir);
+        if owed.iter().any(|r| r.recipe == self.recipe) {
+            owed.retain(|r| r.recipe != self.recipe);
+            write_owed_starts(dir, &owed)?;
+        }
         Ok(p)
     }
     pub fn read(path: &Path) -> Result<RunRecord> {
         let t = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         serde_json::from_str(&t).with_context(|| format!("{} is not a dgxer run record", path.display()))
+    }
+    /// Removes this server's record in `dir`, and no other: by the time a start gives up, a newer start of the recipe can have
+    /// written its own. A start or a stop that holds the lock sees to the record itself.
+    pub fn forget(&self, dir: &Path) {
+        let Ok(_held) = start_lock(dir, &self.recipe) else { return };
+        let p = Self::path(dir, &self.recipe);
+        if RunRecord::read(&p).is_ok_and(|r| (r.pid, &r.container, r.started) == (self.pid, &self.container, self.started)) {
+            let _ = std::fs::remove_file(&p);
+        }
     }
     /// Every record in `dir`, by recipe name.
     pub fn all(dir: &Path) -> Vec<(PathBuf, Result<RunRecord>)> {
@@ -339,6 +383,31 @@ impl RunRecord {
             (p, r)
         }).collect()
     }
+}
+
+/// The file that names the servers `dgxer update --restart` stopped and has not started again: an update that is cut off
+/// leaves it behind. Beside the directory of the run records, `dir`.
+pub fn owed_starts_file(dir: &Path) -> PathBuf {
+    dir.with_file_name("update-restart.json")
+}
+
+/// The run records in [`owed_starts_file`]; none when it is missing or no such list.
+pub fn owed_starts(dir: &Path) -> Vec<RunRecord> {
+    std::fs::read(owed_starts_file(dir)).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+}
+
+/// Writes [`owed_starts_file`]; an empty list removes it.
+pub fn write_owed_starts(dir: &Path, owed: &[RunRecord]) -> Result<()> {
+    let p = owed_starts_file(dir);
+    if owed.is_empty() {
+        return match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", p.display())),
+            _ => Ok(()),
+        };
+    }
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(owed)? + "\n").with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))
 }
 
 /// What `/proc/<pid>` says about a recorded server.
@@ -443,10 +512,11 @@ pub fn liveness(rec: &RunRecord) -> Liveness {
 /// an error. "No such object" means the container is gone (Ok(None)); any other failure (the daemon down, no
 /// permission) is an error, so a record is never dropped because docker could not answer.
 pub fn inspect_container(id: &str) -> Result<Option<String>> {
-    let out = std::process::Command::new("docker")
-        .args(["inspect", "-f", "{{.State.Running}} {{.Image}} {{index .Config.Labels \"dgxer.run\"}} {{.State.Pid}}", id])
-        .output()
-        .map_err(|e| anyhow!("running docker inspect: {e}"))?;
+    let mut inspect = std::process::Command::new("docker");
+    inspect.args(["inspect", "-f", "{{.State.Running}} {{.Image}} {{index .Config.Labels \"dgxer.run\"}} {{.State.Pid}}", id]);
+    let out = output_within(&mut inspect, ANSWER_LIMIT)
+        .map_err(|e| anyhow!("running docker inspect: {e}"))?
+        .ok_or_else(|| anyhow!("docker inspect {id} did not answer within {} s", ANSWER_LIMIT.as_secs()))?;
     if out.status.success() {
         return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()));
     }
@@ -545,6 +615,50 @@ pub fn start_lock(dir: &Path, recipe: &str) -> Result<std::fs::File> {
         Ok(()) => Ok(f),
         Err(std::fs::TryLockError::WouldBlock) => bail!("another dgxer start of recipe {} is under way, or a dgxer stop: wait for it, then dgxer status", store::names().shown(recipe)),
         Err(std::fs::TryLockError::Error(e)) => Err(anyhow!(e).context(format!("locking {}", p.display()))),
+    }
+}
+
+/// Waits until no other recipe's server loads its weights or exits, up to `timeout`, and returns the lock that keeps other
+/// starts out of this wait; hold it as long as the [`start_lock`], and take it first. Two servers that load at the same
+/// time each find memory that the other one still takes, and then both can run out of it. After the load, the second
+/// server's own check sees what is left. A server listens on its port only once it has loaded.
+pub fn wait_for_loads(dir: &Path, recipe: &str, timeout: Duration) -> Result<std::fs::File> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let p = dir.with_file_name("load-lock");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("opening {}", p.display()))?;
+    let names = store::names();
+    let t0 = Instant::now();
+    let mut said = String::new();
+    let mut locked = false;
+    loop {
+        if !locked {
+            locked = match f.try_lock() {
+                Ok(()) => true,
+                Err(std::fs::TryLockError::WouldBlock) => false,
+                Err(std::fs::TryLockError::Error(e)) => return Err(anyhow!(e).context(format!("locking {}", p.display()))),
+            };
+        }
+        let busy = if locked {
+            RunRecord::all(dir).into_iter().filter_map(|(_, r)| r.ok()).filter(|r| r.recipe != recipe).find_map(|r| {
+                let what = match liveness(&r) {
+                    Liveness::Running if !port_in_use(&r.host, r.port) => "still loads its weights",
+                    Liveness::Exiting => "is still exiting",
+                    _ => return None,
+                };
+                Some(format!("the {} server ({}) {what}", names.shown(&r.recipe), r.process()))
+            })
+        } else {
+            Some("another dgxer start is under way".to_string())
+        };
+        let Some(busy) = busy else { return Ok(f) };
+        if t0.elapsed() >= timeout {
+            bail!("{busy}, and two servers that load at the same time can run out of memory. Waited {} s: start this one when dgxer status shows the other one's health as 200, or stop the other one first", timeout.as_secs());
+        }
+        if busy != said {
+            eprintln!("dgxer: {busy}; this start waits for it");
+            said = busy;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -871,12 +985,7 @@ pub fn gpu_checks(smi: Option<&str>) -> Vec<Check> {
     } else {
         v.push(Check::new(Level::Fail, "gpu", format!("{} has compute capability {}; dgxer's kernels need 12.1 (GB10, sm_121a)", g.name, g.compute_cap)));
     }
-    let major: Option<u32> = g.driver.split('.').next().and_then(|m| m.parse().ok());
-    match major {
-        Some(m) if m >= DRIVER_MIN => v.push(Check::new(Level::Ok, "driver", g.driver.clone())),
-        Some(_) => v.push(Check::new(Level::Fail, "driver", format!("{} is below {DRIVER_MIN}", g.driver))),
-        None => v.push(Check::new(Level::Warn, "driver", format!("cannot read the version {:?}", g.driver))),
-    }
+    v.push(crate::syscheck::driver(&g.driver).check());
     v
 }
 
@@ -914,9 +1023,81 @@ pub fn image_memory_check(available_gib: Option<f64>, needed: u64, refusal: Opti
     }
 }
 
-/// Runs a command and returns its stdout when it exits 0.
+/// How long a question to the driver, to Docker or to a small tool of the system may take. `nvidia-smi` needs some
+/// seconds when nothing holds the driver open.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+
+/// How long a container that only checks something may take: its image can have to come from a cold disk first.
+pub const CHECK_LIMIT: Duration = Duration::from_secs(120);
+
+/// `cmd`'s output, as [`std::process::Command::output`] gives it, or None when it has not ended and closed its output
+/// within `limit`. The process is killed then; a program that it started itself is not.
+pub fn output_within(cmd: &mut std::process::Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::process::Stdio;
+    let end = Instant::now() + limit;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Nobody waits for the killed process here: one that hangs in the driver does not end by a signal.
+    let give_up = |mut child: std::process::Child| {
+        let _ = child.kill();
+        std::thread::spawn(move || child.wait());
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // One reader for each pipe, so that a full pipe never stops the process. They are not joined: a pipe that another
+    // program still holds would keep them.
+    let pipes: [Option<Box<dyn std::io::Read + Send>>; 2] = [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
+    for (i, p) in pipes.into_iter().enumerate() {
+        let (tx, mut p) = (tx.clone(), p.expect("a piped stream"));
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let r = std::io::Read::read_to_end(&mut p, &mut b).map(|_| b);
+            let _ = tx.send((i, r));
+        });
+    }
+    let mut got = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok((i, r)) => got[i] = r?,
+            Err(_) => {
+                give_up(child);
+                return Ok(None);
+            }
+        }
+    }
+    // Both pipes are closed; the exit follows at once, except in a process that closed them itself and goes on.
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() >= end {
+            give_up(child);
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let [stdout, stderr] = got;
+    Ok(Some(std::process::Output { status, stdout, stderr }))
+}
+
+/// Asks a program of the system: its output, also when it fails, or None when it does not run or does not answer within
+/// [`ANSWER_LIMIT`]. A program that did not answer is not asked again for a minute: `dgxer report` has several questions
+/// for Docker and for the driver, and each would take the whole limit.
+pub fn ask(argv: &[&str]) -> Option<std::process::Output> {
+    static SILENT: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+    let silent = || SILENT.lock().unwrap_or_else(|e| e.into_inner());
+    if silent().iter().any(|(p, since)| p == argv[0] && since.elapsed() < Duration::from_secs(60)) {
+        return None;
+    }
+    let out = output_within(std::process::Command::new(argv[0]).args(&argv[1..]), ANSWER_LIMIT).ok()?;
+    if out.is_none() {
+        eprintln!("dgxer: {} did not answer within {} s", argv[0], ANSWER_LIMIT.as_secs());
+        silent().push((argv[0].to_string(), Instant::now()));
+    }
+    out
+}
+
+/// Asks a program ([`ask`]) and returns its stdout when it exits 0.
 pub fn output_of(argv: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(argv[0]).args(&argv[1..]).output().ok()?;
+    let out = ask(argv)?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
@@ -1298,8 +1479,37 @@ mod tests {
         assert_eq!(state_dir(&e).unwrap(), Path::new("/h/.local/state/dgxer/run"));
     }
 
+    #[test]
+    fn a_start_takes_the_server_off_the_list_of_owed_starts() {
+        let d = tmp("owed").join("run");
+        std::fs::create_dir_all(&d).unwrap();
+        let named = |r: &str| RunRecord { recipe: r.into(), ..record_for(1, "/x") };
+        write_owed_starts(&d, &[named("a"), named("b")]).unwrap();
+        assert!(RunRecord::all(&d).is_empty());
+        named("a").write(&d).unwrap();
+        assert_eq!(owed_starts(&d).iter().map(|r| r.recipe.as_str()).collect::<Vec<_>>(), ["b"]);
+        named("b").write(&d).unwrap();
+        assert!(!owed_starts_file(&d).exists() && owed_starts(&d).is_empty());
+    }
+
+    #[test]
+    fn a_start_that_gives_up_removes_its_own_record_alone() {
+        let d = tmp("forget").join("run");
+        let (mine, newer) = (record_for(1, "/x"), record_for(2, "/x"));
+        let p = newer.write(&d).unwrap();
+        mine.forget(&d);
+        assert_eq!(RunRecord::read(&p).unwrap(), newer, "the newer server keeps its record");
+        mine.write(&d).unwrap();
+        let held = start_lock(&d, "r").unwrap();
+        mine.forget(&d);
+        assert!(p.exists(), "whoever holds the lock sees to the record");
+        drop(held);
+        mine.forget(&d);
+        assert!(!p.exists());
+    }
+
     fn record_for(pid: u32, exe: &str) -> RunRecord {
-        RunRecord { recipe: "r".into(), pid, exe: exe.into(), host: "127.0.0.1".into(), port: 1, log: None, config: "/c".into(), started: 0, container: None, image_id: None, args: None, cwd: None, key_from: None }
+        RunRecord { recipe: "r".into(), pid, exe: exe.into(), host: "127.0.0.1".into(), port: 1, log: None, config: "/c".into(), started: 0, container: None, image_id: None, docker_options: None, args: None, cwd: None, key_from: None }
     }
 
     #[test]
@@ -1311,6 +1521,51 @@ mod tests {
         assert_eq!(from(&format!("api_key_file = \"/k\" # env DGX_API_KEY_FILE\n{env}")).as_deref(), Some("DGX_API_KEY_FILE"));
         assert_eq!(from(&format!("{none}# api_key = <set> # file /s.toml:4\n")), None);
         assert_eq!(from(&format!("{none}# api_key = (unset) # default\n")), None);
+    }
+
+    /// The variable that a start needs for the same key: DGX_API_KEY_FILE counts only when it names another file than the
+    /// recipe does, and then the variable in the path of the recipe's own file counts.
+    #[test]
+    fn a_variable_that_names_the_recipes_own_key_file_is_not_needed() {
+        let d = tmp("key-needs");
+        let own = d.join(".local/share/key");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "k").unwrap();
+        std::fs::write(d.join("another"), "k").unwrap();
+        std::os::unix::fs::symlink(&own, d.join("link")).unwrap();
+        let store = crate::store::Store::load(None).unwrap();
+        let recipe = |serve: &str| {
+            let text = format!("[recipe]\nname = \"mine\"\nextends = \"qwen4\"\n[serve]\n{serve}");
+            store.resolve_file(&crate::recipe::RecipeFile::parse(&text, "/cfg/mine.toml", None).unwrap()).unwrap()
+        };
+        let (names, plain) = (recipe("api_key_file = \"${XDG_DATA_HOME}/key\"\n"), recipe("port = 8101\n"));
+        let at = |name: &str| d.join(name).display().to_string();
+        let needs = |r: &crate::recipe::Resolved, from: Option<&str>, read: Option<String>, data: Option<String>| {
+            let env = |v: &str| match v {
+                "HOME" => Some(d.display().to_string()),
+                "XDG_DATA_HOME" => data.clone(),
+                _ => None,
+            };
+            key_needs(r, from.map(String::from), read.as_deref(), &env)
+        };
+        const VAR: Option<&str> = Some("DGX_API_KEY_FILE");
+        assert_eq!(needs(&names, VAR, Some(at(".local/share/key")), None), None, "the recipe's own file");
+        assert_eq!(needs(&names, VAR, Some(at("link")), None), None, "the same file by another path");
+        assert_eq!(needs(&names, VAR, Some(at("another")), None).as_deref(), VAR);
+        assert_eq!(needs(&names, VAR, Some(at("gone")), None).as_deref(), VAR);
+        assert_eq!(needs(&plain, VAR, Some(at(".local/share/key")), None).as_deref(), VAR, "a recipe without a key file");
+        // The recipe's file, with and without the variable in its path.
+        assert_eq!(needs(&names, None, None, None), None);
+        assert_eq!(needs(&names, None, None, Some(at("data"))).as_deref(), Some("XDG_DATA_HOME"));
+        assert_eq!(needs(&names, None, None, Some(at(".local/share"))), None, "the variable has its default value");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_settings_of_a_start_are_read_from_its_arguments() {
+        let args = ["start", "--recipe", "qwen4", "--set", "port=1", "--detach", "--set=api_key_file=/k", "--set", "host=::1"].map(String::from);
+        assert_eq!(set_args(&args), ["port=1", "api_key_file=/k", "host=::1"]);
+        assert!(set_args(&["start".to_string(), "--set".into()]).is_empty());
     }
 
     /// Every spelling that a release up to v1.12.1 took as a secret setting.
@@ -1376,8 +1631,14 @@ mod tests {
     /// A process that takes `linger` seconds to exit after SIGTERM, like a server that gives back 100 GiB: its main
     /// thread ends at once, which makes /proc/PID/exe unreadable, and another thread lives on. Returns once it is ready.
     fn slow_to_exit(linger: f32) -> (std::process::Child, RunRecord) {
+        slow_to_exit_as("", linger)
+    }
+
+    /// With `name` as its command name, unless that is empty.
+    fn slow_to_exit_as(name: &str, linger: f32) -> (std::process::Child, RunRecord) {
         let script = format!(
             "import ctypes, os, platform, signal, threading, time\n\
+             if '{name}': ctypes.CDLL(None).prctl(15, b'{name}', 0, 0, 0)\n\
              go = threading.Event()\n\
              def rest():\n    go.wait(); time.sleep({linger}); os._exit(0)\n\
              threading.Thread(target=rest).start()\n\
@@ -1436,6 +1697,30 @@ mod tests {
         assert!(!p.exists());
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A server that is exiting can still hold its memory: it counts as a running one until its last thread has ended.
+    #[test]
+    fn a_server_that_is_exiting_is_found_until_it_has_ended() {
+        let (mut child, rec) = slow_to_exit_as("dgx-serve-cuda", 1.5);
+        let found = || running_servers().into_iter().find(|(pid, _)| *pid == rec.pid).map(|(_, exe)| exe);
+        // As long as its executable can be read, that counts, and not the command name.
+        assert_eq!(found(), None);
+        signal(rec.pid, "TERM").unwrap();
+        let t0 = Instant::now();
+        while pid_exe(rec.pid).is_ok() {
+            assert!(t0.elapsed() < Duration::from_secs(1), "its main thread did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (seen, states) = (found(), thread_states(rec.pid));
+        assert!(states.chars().any(|c| c != 'Z'), "it ended too early for this test: {states}");
+        assert_eq!(seen.as_deref(), Some("dgx-serve-cuda (exiting)"));
+        while thread_states(rec.pid).chars().any(|c| c != 'Z') {
+            assert!(t0.elapsed() < Duration::from_secs(20), "it did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(found(), None, "not collected yet, and without a thread");
+        let _ = child.wait();
     }
 
     #[test]
